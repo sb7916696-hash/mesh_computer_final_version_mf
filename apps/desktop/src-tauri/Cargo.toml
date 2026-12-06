@@ -27,3 +27,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
+socket2 = "0.5"
+mesh-discovery = { path = "../../../crates/mesh-discovery" }

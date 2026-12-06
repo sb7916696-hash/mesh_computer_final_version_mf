@@ -17,7 +17,9 @@
 //! on [`agent_identity`]; it is never placed in a URL, in the window's location,
 //! or in web storage.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,27 @@ const SESSION_TOKEN_ENV: &str = "MESH_DASHBOARD_SESSION";
 pub const DEFAULT_RESERVE_CPU_PERCENT: f32 = 25.0;
 pub const DEFAULT_RESERVE_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_RESERVE_VRAM_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const DEFAULT_ACCEPT_REMOTE_WORK: bool = true;
+pub const DEFAULT_ALLOW_ON_BATTERY: bool = true;
+pub const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 2;
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_max_concurrent() -> u32 {
+    DEFAULT_MAX_CONCURRENT_TASKS
+}
+
+fn default_network_role() -> String {
+    "STANDALONE".to_string()
+}
+
+fn default_device_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Mesh-PC".to_string())
+}
 
 /// Operator preferences for this shell. Persisted as `settings.json` in the
 /// application data directory; nothing here is inferred from the network.
@@ -55,6 +78,16 @@ pub struct Settings {
     pub reserve_cpu_percent: f32,
     pub reserve_memory_bytes: u64,
     pub reserve_vram_bytes: u64,
+    #[serde(default = "default_network_role")]
+    pub network_role: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "default_true_bool")]
+    pub accept_remote_work: bool,
+    #[serde(default = "default_true_bool")]
+    pub allow_on_battery: bool,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_tasks: u32,
 }
 
 impl Default for Settings {
@@ -68,6 +101,11 @@ impl Default for Settings {
             reserve_cpu_percent: DEFAULT_RESERVE_CPU_PERCENT,
             reserve_memory_bytes: DEFAULT_RESERVE_MEMORY_BYTES,
             reserve_vram_bytes: DEFAULT_RESERVE_VRAM_BYTES,
+            network_role: default_network_role(),
+            display_name: default_device_hostname(),
+            accept_remote_work: DEFAULT_ACCEPT_REMOTE_WORK,
+            allow_on_battery: DEFAULT_ALLOW_ON_BATTERY,
+            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
         }
     }
 }
@@ -108,6 +146,19 @@ fn sanitize(mut settings: Settings) -> Settings {
         _ => DEFAULT_CONFLICT_POLICY.to_string(),
     };
     settings.reserve_cpu_percent = settings.reserve_cpu_percent.clamp(0.0, 100.0);
+    settings.network_role = match settings.network_role.trim().to_uppercase().as_str() {
+        "ADMIN" => "ADMIN".to_string(),
+        "WORKER" => "WORKER".to_string(),
+        _ => "STANDALONE".to_string(),
+    };
+    if settings.display_name.trim().is_empty() {
+        settings.display_name = default_device_hostname();
+    } else {
+        settings.display_name = settings.display_name.trim().to_string();
+    }
+    if settings.max_concurrent_tasks == 0 {
+        settings.max_concurrent_tasks = 1;
+    }
     settings
 }
 
@@ -121,6 +172,33 @@ fn normalize_coordinator(raw: &str) -> String {
     } else {
         format!("http://{trimmed}")
     }
+}
+
+fn normalize_join_host(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_COORDINATOR.to_string();
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if let Some(after_scheme) = with_scheme
+        .strip_prefix("http://")
+        .or_else(|| with_scheme.strip_prefix("https://"))
+    {
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        if !authority.contains(':') && !authority.is_empty() && !with_scheme.starts_with("https://") {
+            return format!("{with_scheme}:8080");
+        }
+    }
+    with_scheme
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("::1")
 }
 
 fn home_dir() -> PathBuf {
@@ -365,30 +443,163 @@ fn settings_load(state: State<'_, DesktopState>) -> SettingsView {
     state.view()
 }
 
+fn save_settings_to_disk(dir: &Path, clean: &Settings) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let raw = serde_json::to_string_pretty(clean).map_err(|e| e.to_string())?;
+    std::fs::write(settings_path(dir), raw)
+        .map_err(|e| format!("cannot write {}: {e}", settings_path(dir).display()))?;
+    Ok(())
+}
+
+fn write_agent_json_settings(data_dir: &Path, settings: &Settings, override_name: Option<&str>) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("agent.json");
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+        .unwrap_or_default();
+
+    obj.insert("coordinator_url".into(), Value::String(settings.coordinator_url.clone()));
+    let name = override_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.display_name.clone());
+    obj.insert("display_name".into(), Value::String(name));
+    obj.insert("control_port".into(), json!(settings.agent_port));
+    obj.insert("accept_remote_work".into(), json!(settings.accept_remote_work));
+    obj.insert("run_worker_loop".into(), json!(true));
+
+    let mut policy = obj
+        .get("policy")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    policy.insert("reserve_cpu_percent".into(), json!(settings.reserve_cpu_percent));
+    policy.insert("reserve_memory_bytes".into(), json!(settings.reserve_memory_bytes));
+    policy.insert("reserve_vram_bytes".into(), json!(settings.reserve_vram_bytes));
+    policy.insert("allow_on_battery".into(), json!(settings.allow_on_battery));
+    policy.insert("max_concurrent_tasks".into(), json!(settings.max_concurrent_tasks));
+    obj.insert("policy".into(), Value::Object(policy));
+
+    let mut donation = obj
+        .get("donation")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    donation.insert("enabled".into(), json!(settings.accept_remote_work));
+    donation.insert("allow_on_battery".into(), json!(settings.allow_on_battery));
+    donation.insert("max_concurrent_tasks".into(), json!(settings.max_concurrent_tasks));
+    obj.insert("donation".into(), Value::Object(donation));
+
+    if let Ok(raw) = serde_json::to_string_pretty(&Value::Object(obj)) {
+        let _ = std::fs::write(&path, raw);
+    }
+}
+
+async fn restart_local_agent(settings: &Settings) {
+    let data_dir = resolve_data_dir(settings);
+    write_agent_json_settings(&data_dir, settings, None);
+
+    let exe_dir = match std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        Some(p) => p,
+        None => return,
+    };
+    let agent_bin = exe_dir.join(if cfg!(windows) { "mesh-agent.exe" } else { "mesh-agent" });
+    if !agent_bin.exists() {
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/F", "/IM", "mesh-agent.exe", "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill").args(["-f", "mesh-agent"]).output();
+    }
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let mut cmd = std::process::Command::new(&agent_bin);
+    cmd.args([
+        "--coordinator",
+        &settings.coordinator_url,
+        "--name",
+        &settings.display_name,
+        "--control-port",
+        &settings.agent_port.to_string(),
+    ]);
+    if !settings.accept_remote_work {
+        cmd.arg("--no-donation");
+    }
+    if settings.allow_on_battery {
+        cmd.arg("--allow-on-battery");
+    }
+    cmd.current_dir(&exe_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+
+    // Wait briefly for loopback control port to answer health check
+    let health_url = format!("http://127.0.0.1:{}/v1/health", settings.agent_port);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+        .unwrap_or_default();
+    for _ in 0..16 {
+        if let Ok(r) = client.get(&health_url).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 #[tauri::command]
 async fn settings_save(state: State<'_, DesktopState>, settings: Settings) -> Result<SettingsView, String> {
+    let prev = state.settings();
     let clean = sanitize(settings);
-    let path = settings_path(&state.dir);
-    std::fs::create_dir_all(&state.dir).map_err(|e| format!("cannot create {}: {e}", state.dir.display()))?;
-    let raw = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-    std::fs::write(&path, raw).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    save_settings_to_disk(&state.dir, &clean)?;
 
-    // Synchronize policy with running agent if reachable
-    let agent_url = format!("{}/v1/policy", agent_base(&clean));
-    let token = agent_token(&state);
-    let policy_payload = json!({
-        "reserve_cpu_percent": clean.reserve_cpu_percent,
-        "reserve_memory_bytes": clean.reserve_memory_bytes,
-        "reserve_vram_bytes": clean.reserve_vram_bytes,
-    });
-    let _ = send(
-        &state.client,
-        reqwest::Method::PUT,
-        &agent_url,
-        token.as_deref(),
-        Some(policy_payload),
-    )
-    .await;
+    let needs_restart = prev.coordinator_url != clean.coordinator_url
+        || prev.accept_remote_work != clean.accept_remote_work
+        || prev.allow_on_battery != clean.allow_on_battery
+        || prev.max_concurrent_tasks != clean.max_concurrent_tasks
+        || prev.display_name != clean.display_name
+        || prev.agent_port != clean.agent_port;
+
+    if needs_restart {
+        restart_local_agent(&clean).await;
+    } else {
+        // Synchronize policy with running agent if reachable
+        let agent_url = format!("{}/v1/policy", agent_base(&clean));
+        let token = agent_token(&state);
+        let policy_payload = json!({
+            "reserve_cpu_percent": clean.reserve_cpu_percent,
+            "reserve_memory_bytes": clean.reserve_memory_bytes,
+            "reserve_vram_bytes": clean.reserve_vram_bytes,
+            "accept_remote_work": clean.accept_remote_work,
+            "allow_on_battery": clean.allow_on_battery,
+            "max_concurrent_tasks": clean.max_concurrent_tasks,
+        });
+        let _ = send(
+            &state.client,
+            reqwest::Method::PUT,
+            &agent_url,
+            token.as_deref(),
+            Some(policy_payload),
+        )
+        .await;
+    }
 
     Ok(state.view())
 }
@@ -467,6 +678,87 @@ async fn agent_policy_set(state: State<'_, DesktopState>, policy: Value) -> Resu
     .await)
 }
 
+fn safety_reason_body(reason: Option<String>) -> Value {
+    match reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) {
+        Some(r) => json!({ "reason": r }),
+        None => json!({}),
+    }
+}
+
+fn decisions_path(limit: Option<usize>) -> String {
+    match limit {
+        Some(n) if n > 0 => format!("/v1/decisions?limit={n}"),
+        _ => "/v1/decisions".to_string(),
+    }
+}
+
+#[tauri::command]
+async fn agent_decide(state: State<'_, DesktopState>, request: Value) -> Result<Reply, String> {
+    let body = if request.is_object() {
+        request
+    } else {
+        json!({})
+    };
+    Ok(agent_call(&state, "/v1/decide", Some(body)).await)
+}
+
+#[tauri::command]
+async fn agent_decisions(
+    state: State<'_, DesktopState>,
+    limit: Option<usize>,
+) -> Result<Reply, String> {
+    let path = decisions_path(limit);
+    Ok(agent_call(&state, &path, None).await)
+}
+
+#[tauri::command]
+async fn agent_coverage(state: State<'_, DesktopState>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/coverage", None).await)
+}
+
+#[tauri::command]
+async fn agent_pause(
+    state: State<'_, DesktopState>,
+    reason: Option<String>,
+) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/pause", Some(safety_reason_body(reason))).await)
+}
+
+#[tauri::command]
+async fn agent_resume(
+    state: State<'_, DesktopState>,
+    reason: Option<String>,
+) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/resume", Some(safety_reason_body(reason))).await)
+}
+
+#[tauri::command]
+async fn agent_panic(
+    state: State<'_, DesktopState>,
+    reason: Option<String>,
+) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/panic", Some(safety_reason_body(reason))).await)
+}
+
+#[tauri::command]
+async fn coordinator_ha_status(state: State<'_, DesktopState>) -> Result<Reply, String> {
+    let reply = coordinator_call(&state, "/api/v1/ha/status", None, true).await;
+    if !reply.ok && (reply.status == 404 || reply.status == 405 || reply.status == 501) {
+        return Ok(Reply {
+            ok: true,
+            status: 200,
+            body: json!({
+                "available": false,
+                "mode": "single_coordinator",
+                "reason": format!("coordinator returned HTTP {} for /api/v1/ha/status", reply.status),
+            }),
+            error: None,
+            unauthorized: false,
+        });
+    }
+    Ok(reply)
+}
+
 /// One line of an agent run, delivered on the `agent-run://<id>` event.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -485,13 +777,26 @@ async fn agent_run(
     app: tauri::AppHandle,
     state: State<'_, DesktopState>,
     id: String,
-    body: Value,
+    mut body: Value,
 ) -> Result<(), String> {
     let settings = state.settings();
     let token = agent_token(&state);
     let url = format!("{}/v1/run", agent_base(&settings));
     let event = format!("agent-run://{id}");
     let port = settings.agent_port;
+
+    if let Some(obj) = body.as_object_mut() {
+        let missing_cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_cwd {
+            let clean_dir = std::env::temp_dir().join("mesh-ui-runs").join(&id);
+            let _ = std::fs::create_dir_all(&clean_dir);
+            obj.insert("cwd".into(), Value::String(clean_dir.to_string_lossy().to_string()));
+        }
+    }
 
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
@@ -653,15 +958,471 @@ async fn coordinator_pairing(state: State<'_, DesktopState>) -> Result<Reply, St
     Ok(coordinator_call(&state, "/api/v1/pairing", Some(json!({})), true).await)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredRoom {
+    pub cluster_id: String,
+    pub room_name: String,
+    pub endpoint: String,
+    pub network_mode: String,
+    pub status: String,
+    pub node_count: usize,
+    pub online_nodes: usize,
+    pub is_local: bool,
+}
+
+async fn probe_coordinator_endpoint(client: &reqwest::Client, ip: &str, port: u16, is_local: bool) -> Option<DiscoveredRoom> {
+    let endpoint = format!("http://{ip}:{port}");
+    probe_coordinator_url(client, &endpoint, is_local).await
+}
+
+/// Probe an endpoint exactly as announced, keeping its real port.
+///
+/// Discovery replies carry the coordinator's actual `control_endpoint`; the old
+/// code discarded it and re-probed port 8080, so a host that had fallen back to
+/// another port was announced but never discovered.
+async fn probe_coordinator_url(client: &reqwest::Client, endpoint: &str, is_local: bool) -> Option<DiscoveredRoom> {
+    let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+        None => (authority.to_string(), if endpoint.starts_with("https://") { 443 } else { 80 }),
+    };
+    let addr: SocketAddr = format!("{host}:{port}").parse().ok()?;
+    match tokio::time::timeout(Duration::from_millis(260), tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_stream)) => {}
+        _ => return None,
+    }
+    let cluster_resp = client.get(format!("{endpoint}/api/v1/cluster")).send().await.ok()?;
+    if !cluster_resp.status().is_success() {
+        return None;
+    }
+    let cluster: Value = cluster_resp.json().await.ok()?;
+    let cluster_id = cluster.get("cluster_id")?.as_str()?.to_string();
+    let room_name = cluster
+        .get("room_name")
+        .and_then(Value::as_str)
+        .unwrap_or("Mesh Room")
+        .to_string();
+    let network_mode = cluster
+        .get("network_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("MULTIPLE")
+        .to_string();
+    let status = cluster
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("running")
+        .to_string();
+    let node_count = cluster.get("node_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let online_nodes = cluster.get("online_nodes").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    Some(DiscoveredRoom {
+        cluster_id,
+        room_name,
+        endpoint,
+        network_mode,
+        status,
+        node_count,
+        online_nodes,
+        is_local,
+    })
+}
+
+fn udp_listen_coordinators(duration: Duration) -> Vec<String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let mut endpoints = Vec::new();
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(s) => s,
+        Err(_) => return endpoints,
+    };
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_broadcast(true);
+    let bind_50000: SocketAddr = "0.0.0.0:50000".parse().unwrap();
+    if sock.bind(&bind_50000.into()).is_err() {
+        let ephem: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        if sock.bind(&ephem.into()).is_err() {
+            return endpoints;
+        }
+    }
+    let _ = sock.set_nonblocking(true);
+    let udp: std::net::UdpSocket = sock.into();
+
+    // Actively trigger `MESH_DISCOVER` so online hosts reply immediately without waiting for the periodic tick.
+    let probe = b"MESH_DISCOVER";
+    let _ = udp.send_to(probe, SocketAddr::from(([255, 255, 255, 255], 50000)));
+    for cidr in collect_lan_cidrs() {
+        if let Some((ip_s, plen_s)) = cidr.split_once('/') {
+            if let (Ok(v4), Ok(plen)) = (ip_s.parse::<std::net::Ipv4Addr>(), plen_s.parse::<u32>()) {
+                let mask = !0u32 << (32 - plen.clamp(16, 30));
+                let bcast = std::net::Ipv4Addr::from(u32::from(v4) | !mask);
+                let _ = udp.send_to(probe, SocketAddr::new(std::net::IpAddr::V4(bcast), 50000));
+            }
+        }
+    }
+
+    let deadline = std::time::Instant::now() + duration;
+    let mut buf = [0u8; 4096];
+    while std::time::Instant::now() < deadline {
+        match udp.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) {
+                    if let Some(ep) = v.get("control_endpoint").and_then(Value::as_str) {
+                        let s = ep.trim().trim_end_matches('/').to_string();
+                        if !s.is_empty() && !endpoints.contains(&s) {
+                            endpoints.push(s);
+                        }
+                    } else {
+                        let s = format!("http://{}:8080", src.ip());
+                        if !endpoints.contains(&s) {
+                            endpoints.push(s);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    endpoints
+}
+
+fn collect_lan_candidate_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    let mut push_ip = |ip: String| {
+        if ip != "127.0.0.1" && !ip.starts_with("169.254.") && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 1. Active ARP neighbors (instant cross-subnet peers on /20 / /16 Wi-Fi)
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.State -in @('Reachable','Stale','Delay','Probe') -and $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '224.*' -and $_.IPAddress -notlike '239.*' -and $_.IPAddress -ne '255.255.255.255' }).IPAddress",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let t = line.trim();
+                    if t.parse::<std::net::Ipv4Addr>().is_ok() {
+                        push_ip(t.to_string());
+                    }
+                }
+            }
+        }
+
+        // 2. Real subnet sweep using actual PrefixLength (supports /20, /22, /24)
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    if let Some((ip_s, plen_s)) = line.trim().split_once('/') {
+                        if let (Ok(v4), Ok(plen)) = (ip_s.parse::<std::net::Ipv4Addr>(), plen_s.parse::<u32>()) {
+                            let capped = plen.clamp(20, 30); // Cap at /20 (4096 hosts max) for < 2.5s scan
+                            let mask = !0u32 << (32 - capped);
+                            let base = u32::from(v4) & mask;
+                            let bcast = u32::from(v4) | !mask;
+                            for addr_u32 in (base + 1)..bcast {
+                                push_ip(std::net::Ipv4Addr::from(addr_u32).to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ip in host_ips() {
+        if ip == "127.0.0.1" {
+            continue;
+        }
+        if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+            let octets = v4.octets();
+            for last in 1..=254u8 {
+                push_ip(format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], last));
+            }
+        }
+    }
+
+    for extra in ["192.168.137.1", "192.168.43.1", "192.168.42.129"] {
+        push_ip(extra.to_string());
+    }
+    ips
+}
+
+fn collect_lan_cidrs() -> Vec<String> {
+    let mut cidrs = Vec::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    if let Some((ip_s, plen_s)) = line.trim().split_once('/') {
+                        if let (Ok(v4), Ok(plen)) =
+                            (ip_s.parse::<std::net::Ipv4Addr>(), plen_s.parse::<u32>())
+                        {
+                            let capped = plen.clamp(20, 30);
+                            let mask = !0u32 << (32 - capped);
+                            let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+                            let cidr = format!("{net}/{capped}");
+                            if !cidrs.contains(&cidr) {
+                                cidrs.push(cidr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cidrs.is_empty() {
+        for ip in host_ips() {
+            if ip == "127.0.0.1" {
+                continue;
+            }
+            if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+                let o = v4.octets();
+                let cidr = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+                if !cidrs.contains(&cidr) {
+                    cidrs.push(cidr);
+                }
+            }
+        }
+    }
+    cidrs
+}
+
+async fn scan_lan_rooms(exclude_local: bool) -> Vec<DiscoveredRoom> {
+    let my_ips = host_ips();
+
+    let (udp_endpoints, nmap_ips, candidate_ips) = tokio::join!(
+        tokio::task::spawn_blocking(|| udp_listen_coordinators(Duration::from_millis(1200))),
+        tokio::task::spawn_blocking(|| {
+            let cidrs = collect_lan_cidrs();
+            mesh_discovery::nmap_scan_open_hosts(&cidrs, &[8080, 50051])
+        }),
+        tokio::task::spawn_blocking(collect_lan_candidate_ips),
+    );
+    let udp_endpoints = udp_endpoints.unwrap_or_default();
+    let nmap_ips = nmap_ips.unwrap_or_default();
+    let candidate_ips = candidate_ips.unwrap_or_default();
+
+    let client = Arc::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(750))
+            .build()
+            .unwrap_or_default(),
+    );
+
+    let mut rooms: Vec<DiscoveredRoom> = Vec::new();
+    let mut seen_endpoints = std::collections::HashSet::new();
+
+    // 1. Probe UDP discovery endpoints + Nmap open-port hosts first (highest signal).
+    //    A UDP announcement carries the coordinator's exact endpoint, so probe it
+    //    as announced. Falling back to port 8080 here hid every host that had to
+    //    run on another port.
+    let mut priority_ips: Vec<String> = Vec::new();
+    let mut priority_endpoints: Vec<String> = Vec::new();
+    for ep in udp_endpoints {
+        let host_part = ep
+            .strip_prefix("http://")
+            .or_else(|| ep.strip_prefix("https://"))
+            .unwrap_or(&ep);
+        let ip = host_part
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if ip.is_empty() {
+            continue;
+        }
+        if !priority_ips.contains(&ip) {
+            priority_ips.push(ip);
+        }
+        if !priority_endpoints.contains(&ep) {
+            priority_endpoints.push(ep);
+        }
+    }
+    for ep in &priority_endpoints {
+        let host_part = ep
+            .strip_prefix("http://")
+            .or_else(|| ep.strip_prefix("https://"))
+            .unwrap_or(ep);
+        let ip = host_part.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+        let is_local = my_ips.iter().any(|m| m == ip);
+        if exclude_local && is_local {
+            continue;
+        }
+        if let Some(room) = probe_coordinator_url(&client, ep, is_local).await {
+            if seen_endpoints.insert(room.endpoint.clone()) {
+                rooms.push(room);
+            }
+        }
+    }
+    for ip in nmap_ips {
+        if !priority_ips.contains(&ip) {
+            priority_ips.push(ip);
+        }
+    }
+    for ip in &priority_ips {
+        if priority_endpoints
+            .iter()
+            .any(|ep| ep.trim_start_matches("http://").trim_start_matches("https://").starts_with(&format!("{ip}:")))
+        {
+            continue;
+        }
+        let is_local = my_ips.iter().any(|m| m == ip);
+        if exclude_local && is_local {
+            continue;
+        }
+        if let Some(room) = probe_coordinator_endpoint(&client, ip, 8080, is_local).await {
+            if seen_endpoints.insert(room.endpoint.clone()) {
+                rooms.push(room);
+            }
+        }
+    }
+
+    // 2. Fast TCP pre-filter across ARP + subnet candidates (/20../24), then HTTP probe ONLY open ports.
+    let sem = Arc::new(tokio::sync::Semaphore::new(512));
+    let mut tcp_handles = Vec::with_capacity(candidate_ips.len());
+    for ip in candidate_ips {
+        if priority_ips.contains(&ip) {
+            continue;
+        }
+        let is_local = my_ips.contains(&ip);
+        if exclude_local && is_local {
+            continue;
+        }
+        let permit = sem.clone().acquire_owned().await;
+        tcp_handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(ip_addr) = ip.parse::<std::net::IpAddr>() {
+                let addr = SocketAddr::new(ip_addr, 8080);
+                if tokio::time::timeout(
+                    Duration::from_millis(220),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok())
+                {
+                    return Some((ip, is_local));
+                }
+            }
+            None
+        }));
+    }
+    let mut open_ips = Vec::new();
+    for h in tcp_handles {
+        if let Ok(Some(found)) = h.await {
+            open_ips.push(found);
+        }
+    }
+    for (ip, is_local) in open_ips {
+        if let Some(room) = probe_coordinator_endpoint(&client, &ip, 8080, is_local).await {
+            if seen_endpoints.insert(room.endpoint.clone()) {
+                rooms.push(room);
+            }
+        }
+    }
+
+    // Deduplicate by cluster_id while keeping active rooms and same-subnet endpoints first.
+    let my_prefixes: Vec<String> = my_ips
+        .iter()
+        .filter(|ip| *ip != "127.0.0.1" && !ip.starts_with("169.254."))
+        .filter_map(|ip| {
+            let mut parts = ip.split('.');
+            Some(format!("{}.{}.", parts.next()?, parts.next()?))
+        })
+        .collect();
+    let endpoint_rank = |ep: &str| -> u8 {
+        let host = ep
+            .strip_prefix("http://")
+            .or_else(|| ep.strip_prefix("https://"))
+            .unwrap_or(ep)
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if my_prefixes.iter().any(|p| host.starts_with(p)) {
+            0
+        } else {
+            1
+        }
+    };
+    let mut deduped: Vec<DiscoveredRoom> = Vec::new();
+    let mut seen_clusters = std::collections::HashSet::new();
+    rooms.sort_by(|a, b| {
+        let a_active = a.status.eq_ignore_ascii_case("running");
+        let b_active = b.status.eq_ignore_ascii_case("running");
+        b_active
+            .cmp(&a_active)
+            .then_with(|| endpoint_rank(&a.endpoint).cmp(&endpoint_rank(&b.endpoint)))
+            .then_with(|| a.room_name.cmp(&b.room_name))
+    });
+    for room in rooms {
+        if seen_clusters.insert(room.cluster_id.clone()) {
+            deduped.push(room);
+        }
+    }
+    deduped
+}
+
+#[tauri::command]
+async fn discover_network_rooms() -> Result<Vec<DiscoveredRoom>, String> {
+    Ok(scan_lan_rooms(true).await)
+}
+
 #[tauri::command]
 async fn coordinator_network_create(
     state: State<'_, DesktopState>,
     room_name: String,
     network_mode: Option<String>,
 ) -> Result<Reply, String> {
+    let mut settings = state.settings();
+    let was_remote = !is_loopback_url(&settings.coordinator_url) || settings.network_role != "ADMIN";
+    settings.coordinator_url = DEFAULT_COORDINATOR.to_string();
+    settings.network_role = "ADMIN".to_string();
+    let clean = sanitize(settings);
+    save_settings_to_disk(&state.dir, &clean)?;
+
+    if was_remote {
+        restart_local_agent(&clean).await;
+    }
+
+    let admin_node_id = read_identity(&resolve_data_dir(&clean)).node_id;
     let body = json!({
         "room_name": room_name,
-        "network_mode": network_mode.unwrap_or_else(|| "SINGLE".into())
+        "admin_name": clean.display_name,
+        "admin_node_id": admin_node_id,
+        "network_mode": network_mode.unwrap_or_else(|| "MULTIPLE".into())
     });
     Ok(coordinator_call(&state, "/api/v1/network/create", Some(body), true).await)
 }
@@ -671,22 +1432,193 @@ async fn coordinator_network_join(
     state: State<'_, DesktopState>,
     code: String,
     display_name: String,
+    coordinator_url: Option<String>,
 ) -> Result<Reply, String> {
-    let body = json!({
-        "code": code,
-        "display_name": display_name
+    let clean_code = code.trim().to_string();
+    let resolve_by_code = || async {
+        let rooms = scan_lan_rooms(true).await;
+        if rooms.is_empty() {
+            return Err(Reply::failure(
+                "No Mesh-Compute host was found on your local Wi-Fi/LAN. Make sure both laptops are on the same network, the Host has created a room, and Windows Firewall allows Mesh-Compute (or enter the Host IP manually).",
+            ));
+        }
+        for room in &rooms {
+            let verify_url = format!("{}/api/v1/pairing/verify", room.endpoint);
+            let verify_reply = send(
+                &state.client,
+                reqwest::Method::POST,
+                &verify_url,
+                None,
+                Some(json!({ "code": clean_code })),
+            )
+            .await;
+            if verify_reply.ok
+                && verify_reply
+                    .body
+                    .get("accepted")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            {
+                return Ok(room.endpoint.clone());
+            }
+        }
+        Err(Reply::failure(format!(
+            "Found {} Mesh host(s) on your LAN, but none accepted pairing code '{}'. Check the 6-digit code on the Host's Overview screen.",
+            rooms.len(),
+            clean_code
+        )))
+    };
+
+    let explicit_url = coordinator_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_join_host);
+
+    let mut target_url = if let Some(url) = explicit_url.clone() {
+        // Fast 1s reachability + pairing code check on explicit/prefilled IP;
+        // if unreachable or rejected, auto-resolve across LAN by 6-digit code.
+        let fast_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .unwrap_or_else(|_| state.client.clone());
+        let verify_reply = send(
+            &fast_client,
+            reqwest::Method::POST,
+            &format!("{url}/api/v1/pairing/verify"),
+            None,
+            Some(json!({ "code": clean_code })),
+        )
+        .await;
+        if verify_reply.ok
+            && verify_reply
+                .body
+                .get("accepted")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            url
+        } else {
+            match resolve_by_code().await {
+                Ok(found) => found,
+                Err(err_reply) => return Ok(err_reply),
+            }
+        }
+    } else {
+        match resolve_by_code().await {
+            Ok(found) => found,
+            Err(err_reply) => return Ok(err_reply),
+        }
+    };
+    let _ = &mut target_url;
+
+    let current = state.settings();
+    let agent_status_reply = agent_call(&state, "/v1/status", None).await;
+    let capabilities = agent_status_reply
+        .body
+        .get("capabilities")
+        .cloned()
+        .filter(|v| !v.is_null());
+    let local_node_id = agent_status_reply
+        .body
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| read_identity(&resolve_data_dir(&current)).node_id);
+
+    let clean_name = if display_name.trim().is_empty() {
+        current.display_name.clone()
+    } else {
+        display_name.trim().to_string()
+    };
+
+    let mut body = json!({
+        "code": clean_code,
+        "display_name": clean_name,
     });
-    Ok(coordinator_call(&state, "/api/v1/network/join", Some(body), true).await)
+    if let Some(nid) = &local_node_id {
+        body["node_id"] = Value::String(nid.clone());
+    }
+    if let Some(caps) = capabilities {
+        body["capabilities"] = caps;
+    }
+
+    let token = coordinator_token(&state);
+    let mut reply = send(
+        &state.client,
+        reqwest::Method::POST,
+        &format!("{target_url}/api/v1/network/join"),
+        token.as_deref(),
+        Some(body),
+    )
+    .await;
+
+    if reply.ok {
+        let mut next = current;
+        next.coordinator_url = target_url.clone();
+        next.network_role = "WORKER".to_string();
+        next.display_name = clean_name;
+        let clean = sanitize(next);
+        save_settings_to_disk(&state.dir, &clean)?;
+        restart_local_agent(&clean).await;
+
+        if let Some(obj) = reply.body.as_object_mut() {
+            obj.insert("coordinator_url".into(), Value::String(target_url));
+        }
+    }
+
+    Ok(reply)
 }
 
 #[tauri::command]
 async fn coordinator_network_session(state: State<'_, DesktopState>) -> Result<Reply, String> {
-    Ok(coordinator_call(&state, "/api/v1/network/session", None, true).await)
+    let settings = state.settings();
+    let is_worker = settings.network_role.eq_ignore_ascii_case("WORKER")
+        || !is_loopback_url(&settings.coordinator_url);
+    let path = if is_worker {
+        match read_identity(&resolve_data_dir(&settings)).node_id {
+            Some(nid) => format!("/api/v1/network/session?node_id={nid}"),
+            None => "/api/v1/network/session".to_string(),
+        }
+    } else {
+        "/api/v1/network/session".to_string()
+    };
+    let mut reply = coordinator_call(&state, &path, None, true).await;
+    if reply.ok && is_worker {
+        if let Some(obj) = reply.body.as_object_mut() {
+            obj.insert("is_admin".into(), Value::Bool(false));
+            obj.insert("role".into(), Value::String("MEMBER".to_string()));
+            obj.remove("pairing_code");
+        }
+    }
+    Ok(reply)
+}
+
+#[tauri::command]
+async fn coordinator_network_leave(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    leave_network(&app, &state).await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn coordinator_network_reset(state: State<'_, DesktopState>) -> Result<Reply, String> {
-    Ok(coordinator_call(&state, "/api/v1/network/reset", Some(json!({})), true).await)
+    let mut settings = state.settings();
+    if settings.network_role.eq_ignore_ascii_case("WORKER") || !is_loopback_url(&settings.coordinator_url) {
+        return Ok(Reply::failure("Only the Host Administrator can delete/reset the network room."));
+    }
+    // The daemon only honours a reset from loopback or a registered admin node.
+    // Identify the host so this still works when the shell reaches its own
+    // daemon over a LAN address rather than 127.0.0.1.
+    let path = match read_identity(&resolve_data_dir(&settings)).node_id {
+        Some(nid) => format!("/api/v1/network/reset?node_id={nid}"),
+        None => "/api/v1/network/reset".to_string(),
+    };
+    let reply = coordinator_call(&state, &path, Some(json!({})), true).await;
+    settings.network_role = "STANDALONE".to_string();
+    settings.coordinator_url = DEFAULT_COORDINATOR.to_string();
+    let clean = sanitize(settings);
+    let _ = save_settings_to_disk(&state.dir, &clean);
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -801,15 +1733,18 @@ pub async fn quit_application(_app: &tauri::AppHandle, state: &DesktopState) {
     } else {
         // Fallback: check /api/v1/cluster
         let cluster_reply = coordinator_call(state, "/api/v1/cluster", None, true).await;
+        // If the coordinator cannot be asked, assume the room survives. Falling
+        // back to SINGLE here would tear the whole room down on a transient
+        // network blip, which is the opposite of what a host quitting should do.
         let mode = if cluster_reply.ok {
             cluster_reply
                 .body
                 .get("network_mode")
                 .and_then(Value::as_str)
-                .unwrap_or("SINGLE")
+                .unwrap_or("MULTIPLE")
                 .to_string()
         } else {
-            "SINGLE".to_string()
+            "MULTIPLE".to_string()
         };
         (true, mode)
     };
@@ -820,19 +1755,30 @@ pub async fn quit_application(_app: &tauri::AppHandle, state: &DesktopState) {
         // SINGLE mode: As Admin/Host, quitting completely shuts down the room,
         // calling coordinator reset (DELETE /api/v1/network/room or coordinator_network_reset),
         // terminating the active pairing so connected workers are cleanly evicted with "room no longer exists".
+        // The node id is required: the daemon only honours a reset from a
+        // loopback caller or a registered admin node, and a host quitting over
+        // a LAN address is not loopback.
         eprintln!("[Mesh-Desktop] Host quitting in SINGLE mode: terminating room & active pairing");
+        let reset_path = match local_node_id.as_deref() {
+            Some(nid) => format!("/api/v1/network/room?node_id={nid}"),
+            None => "/api/v1/network/room".to_string(),
+        };
         let _ = send(
             &state.client,
             reqwest::Method::DELETE,
-            &format!("{}/api/v1/network/room", settings.coordinator_url),
+            &format!("{}{}", settings.coordinator_url, reset_path),
             token.as_deref(),
             None,
         )
         .await;
+        let reset_path = match local_node_id.as_deref() {
+            Some(nid) => format!("/api/v1/network/reset?node_id={nid}"),
+            None => "/api/v1/network/reset".to_string(),
+        };
         let _ = send(
             &state.client,
             reqwest::Method::POST,
-            &format!("{}/api/v1/network/reset", settings.coordinator_url),
+            &format!("{}{}", settings.coordinator_url, reset_path),
             token.as_deref(),
             Some(json!({})),
         )
@@ -858,8 +1804,13 @@ pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
     let settings = state.settings();
     let token = coordinator_token(state);
 
+    let is_worker = settings.network_role.eq_ignore_ascii_case("WORKER")
+        || !is_loopback_url(&settings.coordinator_url);
+
     let session_reply = coordinator_call(state, "/api/v1/network/session", None, true).await;
-    let (is_admin, network_mode) = if session_reply.ok {
+    let (is_admin, network_mode) = if is_worker {
+        (false, "MULTIPLE".to_string())
+    } else if session_reply.ok {
         let is_admin = session_reply
             .body
             .get("is_admin")
@@ -875,20 +1826,28 @@ pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
             .body
             .get("network_mode")
             .and_then(Value::as_str)
-            .unwrap_or("SINGLE")
+            .unwrap_or("MULTIPLE")
             .to_string();
         (is_admin, mode)
     } else {
-        (false, "SINGLE".to_string())
+        (false, "MULTIPLE".to_string())
     };
 
     let local_node_id = read_identity(&resolve_data_dir(&settings)).node_id;
 
     if is_admin && network_mode.eq_ignore_ascii_case("SINGLE") {
+        let reset_path = match local_node_id.as_deref() {
+            Some(nid) => format!("/api/v1/network/reset?node_id={nid}"),
+            None => "/api/v1/network/reset".to_string(),
+        };
+        let room_path = match local_node_id.as_deref() {
+            Some(nid) => format!("/api/v1/network/room?node_id={nid}"),
+            None => "/api/v1/network/room".to_string(),
+        };
         let _ = send(
             &state.client,
             reqwest::Method::DELETE,
-            &format!("{}/api/v1/network/room", settings.coordinator_url),
+            &format!("{}{}", settings.coordinator_url, room_path),
             token.as_deref(),
             None,
         )
@@ -896,7 +1855,7 @@ pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
         let _ = send(
             &state.client,
             reqwest::Method::POST,
-            &format!("{}/api/v1/network/reset", settings.coordinator_url),
+            &format!("{}{}", settings.coordinator_url, reset_path),
             token.as_deref(),
             Some(json!({})),
         )
@@ -910,6 +1869,16 @@ pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
             None,
         )
         .await;
+    }
+
+    // Return local shell + local agent back to local standalone coordinator
+    let mut next = settings.clone();
+    next.coordinator_url = DEFAULT_COORDINATOR.to_string();
+    next.network_role = "STANDALONE".to_string();
+    let clean = sanitize(next);
+    let _ = save_settings_to_disk(&state.dir, &clean);
+    if is_worker {
+        restart_local_agent(&clean).await;
     }
 
     let _ = app.emit("mesh://network-changed", ());
@@ -997,7 +1966,11 @@ async fn app_quit(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Resu
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn ensure_background_services() {
+fn ensure_background_services(app_dir: &Path) {
+    let settings = load_settings(app_dir);
+    let data_dir = resolve_data_dir(&settings);
+    write_agent_json_settings(&data_dir, &settings, None);
+
     let current_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
@@ -1007,7 +1980,7 @@ fn ensure_background_services() {
         None => return,
     };
 
-    // 1. Check Coordinator on 127.0.0.1:8080
+    // 1. Check Local Coordinator on 127.0.0.1:8080
     if std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
         std::time::Duration::from_millis(250),
@@ -1016,9 +1989,13 @@ fn ensure_background_services() {
     {
         let daemon_bin = exe_dir.join("mesh-daemon.exe");
         if daemon_bin.exists() {
+            let coord_dir = data_dir.join("coordinator");
+            let _ = std::fs::create_dir_all(&coord_dir);
+            let db_path = coord_dir.join("mesh.db");
             let mut cmd = std::process::Command::new(&daemon_bin);
-            cmd.args(["--coordinator", "--port", "8080", "--no-local-worker"]);
-            cmd.current_dir(exe_dir);
+            cmd.args(["--coordinator", "--port", "8080", "--no-local-worker", "--db"]);
+            cmd.arg(&db_path);
+            cmd.current_dir(&coord_dir);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1028,9 +2005,18 @@ fn ensure_background_services() {
         }
     }
 
-    // 2. Check Local Agent on 127.0.0.1:9797
+    // 2. Check Local Agent on configured control port (9797)
+    let agent_port = settings.agent_port;
+    let target_coordinator = if settings.network_role.eq_ignore_ascii_case("WORKER")
+        && !is_loopback_url(&settings.coordinator_url)
+    {
+        settings.coordinator_url.clone()
+    } else {
+        DEFAULT_COORDINATOR.to_string()
+    };
+
     if std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], 9797)),
+        &std::net::SocketAddr::from(([127, 0, 0, 1], agent_port)),
         std::time::Duration::from_millis(250),
     )
     .is_err()
@@ -1040,12 +2026,18 @@ fn ensure_background_services() {
             let mut cmd = std::process::Command::new(&agent_bin);
             cmd.args([
                 "--coordinator",
-                "http://127.0.0.1:8080",
+                &target_coordinator,
                 "--name",
-                "LocalPC",
+                &settings.display_name,
                 "--control-port",
-                "9797",
+                &agent_port.to_string(),
             ]);
+            if !settings.accept_remote_work {
+                cmd.arg("--no-donation");
+            }
+            if settings.allow_on_battery {
+                cmd.arg("--allow-on-battery");
+            }
             cmd.current_dir(exe_dir);
             #[cfg(windows)]
             {
@@ -1059,8 +2051,6 @@ fn ensure_background_services() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    ensure_background_services();
-
     tauri::Builder::default()
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1074,6 +2064,7 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("mesh-compute"));
             std::fs::create_dir_all(&dir).ok();
+            ensure_background_services(&dir);
             app.manage(DesktopState::new(dir));
 
             // System Tray Menu: "Show Mesh-Compute", "Leave Network", "Quit"
@@ -1143,19 +2134,29 @@ pub fn run() {
             agent_status,
             agent_policy,
             agent_policy_set,
+            agent_decide,
+            agent_decisions,
+            agent_coverage,
+            agent_pause,
+            agent_resume,
+            agent_panic,
             agent_tasks,
             agent_cancel,
             agent_run,
             local_session,
             coordinator_health,
             coordinator_cluster,
+            coordinator_ha_status,
             coordinator_pairing,
             coordinator_network_create,
             coordinator_network_join,
             coordinator_network_session,
+            coordinator_network_leave,
             coordinator_network_reset,
+            discover_network_rooms,
             coordinator_nodes,
             coordinator_tasks,
+            coordinator_task_submit,
             coordinator_task_cancel,
             coordinator_events,
             coordinator_harness,
@@ -1224,5 +2225,22 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings_over.reserve_cpu_percent, 100.0);
+    }
+
+    #[test]
+    fn safety_reason_body_trims_or_defaults_empty() {
+        assert_eq!(safety_reason_body(None), json!({}));
+        assert_eq!(safety_reason_body(Some("   ".into())), json!({}));
+        assert_eq!(
+            safety_reason_body(Some(" operator paused ".into())),
+            json!({ "reason": "operator paused" })
+        );
+    }
+
+    #[test]
+    fn decisions_path_handles_optional_limit() {
+        assert_eq!(decisions_path(None), "/v1/decisions");
+        assert_eq!(decisions_path(Some(0)), "/v1/decisions");
+        assert_eq!(decisions_path(Some(25)), "/v1/decisions?limit=25");
     }
 }
