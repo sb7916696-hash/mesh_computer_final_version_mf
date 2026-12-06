@@ -20,8 +20,8 @@ android {
     }
   }
   compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
   }
   buildFeatures {
     compose = false
@@ -37,8 +37,12 @@ android {
   }
 }
 
+// Match the toolchain to the JDK that is actually installed on the build
+// machine. Pinning 17 here made Gradle demand a JDK 17 toolchain that does not
+// exist, and foojay could not download one, so the build failed before javac
+// ever ran.
 kotlin {
-  jvmToolchain(17)
+  jvmToolchain(21)
 }
 
 dependencies {
