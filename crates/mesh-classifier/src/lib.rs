@@ -545,12 +545,40 @@ fn match_known_tool(stem: &str, input: &ClassifyInput) -> Option<ClassificationR
             }
         }
         "ollama" | "llama-server" | "lmstudio" | "lm-studio" | "vllm"
-        | "text-generation-launcher" | "koboldcpp" => Some(ClassificationResult {
-            class: TaskClass::B,
-            restartability: Restartability::AppCheckpoint,
-            stage: ClassificationStage::KnownTool,
-            reason: format!("known model-serving / LLM runtime ({stem})"),
-        }),
+        | "text-generation-launcher" | "koboldcpp" => {
+            // Two very different shapes share these names:
+            //
+            //   ollama serve                -> a long-lived server holding a model
+            //   ollama run llama3 "prompt"  -> a one-shot generation that exits
+            //
+            // Only the second can be replayed elsewhere. Killing a server to
+            // "offload" it destroys what the user was using, and a worker would
+            // need the same weights already pulled. Classifying both as
+            // AppCheckpoint meant the one-shot case was never offloaded either.
+            let is_server = match stem {
+                "ollama" => args_lower.first().is_some_and(|a| a == "serve"),
+                // llama-server / vllm / koboldcpp are servers by construction;
+                // there is no meaningful one-shot mode to replay.
+                _ => true,
+            };
+            if is_server {
+                Some(ClassificationResult {
+                    class: TaskClass::B,
+                    restartability: Restartability::AppCheckpoint,
+                    stage: ClassificationStage::KnownTool,
+                    reason: format!("known model-serving LLM runtime ({stem})"),
+                })
+            } else {
+                // `ollama run ...` is a batch generation: no interactive stdin,
+                // and it exits with the answer. Safe to restart on a peer.
+                Some(ClassificationResult {
+                    class: TaskClass::A1,
+                    restartability: Restartability::Restartable,
+                    stage: ClassificationStage::KnownTool,
+                    reason: format!("one-shot LLM generation ({stem} run)"),
+                })
+            }
+        }
         "cyberpunk2077" | "eldenring" | "witcher3" | "bg3" | "bg3_dx11" | "starfield"
         | "hogwartslegacy" | "rdr2" | "gta5" | "dota2" | "forzahorizon5" | "flightsimulator"
         | "factorio" | "satisfactory" | "acad" | "solidworks" | "sldworks" | "maya"
@@ -827,7 +855,13 @@ mod tests {
             (ClassifyInput::for_exe("python.exe").with_args(vec!["train.py".into()]), TaskClass::A1, Restartability::Restartable),
             (ClassifyInput::for_exe("python.exe").with_args(vec!["--mesh-map".into(), "process.py".into()]), TaskClass::A2, Restartability::Chunkable(PlannerKind::PythonMap)),
             // --- Known Class B Model Servers ---
-            (ClassifyInput::for_exe("ollama.exe"), TaskClass::B, Restartability::AppCheckpoint),
+            // `ollama serve` holds a model in memory: restarted elsewhere it would
+            // need the same weights and would lose warm state, so it stays local.
+            (ClassifyInput::for_exe("ollama.exe").with_args(vec!["serve".into()]), TaskClass::B, Restartability::AppCheckpoint),
+            // `ollama run ...` is a one-shot generation that exits with the
+            // answer, so it *can* be replayed on a peer. Both used to be
+            // AppCheckpoint, which meant no LLM work was ever offloaded.
+            (ClassifyInput::for_exe("ollama.exe").with_args(vec!["run".into(), "llama3".into(), "hi".into()]), TaskClass::A1, Restartability::Restartable),
             (ClassifyInput::for_exe("llama-server.exe"), TaskClass::B, Restartability::AppCheckpoint),
             (ClassifyInput::for_exe("lmstudio.exe"), TaskClass::B, Restartability::AppCheckpoint),
             (ClassifyInput::for_exe("vllm.exe"), TaskClass::B, Restartability::AppCheckpoint),

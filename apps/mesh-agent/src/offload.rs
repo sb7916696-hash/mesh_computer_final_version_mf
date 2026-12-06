@@ -756,6 +756,15 @@ pub fn notification_for(
         }
         body.push_str(error);
     }
+
+    // Without this the origin kills the process and shows only "Completed",
+    // with the work the user actually asked for nowhere in sight. A short tail
+    // of stdout is the difference between a usable notification and a mystery.
+    if body.is_empty() {
+        if let Some(stdout) = report.stdout.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body.push_str(&clip_for_notification(stdout, 400));
+        }
+    }
     if body.is_empty() {
         body.push_str("the task finished with no files to bring back");
     }
@@ -790,6 +799,20 @@ fn count(n: usize, noun: &str) -> String {
     } else {
         format!("{n} {noun}s")
     }
+}
+
+/// Shorten captured stdout to something a toast can show: keep the tail (where
+/// errors normally are) and mark the elision so nobody mistakes it for the whole
+/// output.
+fn clip_for_notification(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let tail: String = {
+        let chars: Vec<char> = text.chars().collect();
+        chars[chars.len() - limit..].iter().collect()
+    };
+    format!("…{tail}")
 }
 
 /// Binary-unit size for a notification body. Deliberately short: a toast has
@@ -1160,5 +1183,20 @@ mod tests {
         let prepared = prepared(&req);
         assert_eq!(workload_type(&prepared), "python");
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A killed origin process must still show the user what the remote worker
+    /// produced. The tail is kept because errors land at the end of output.
+    #[test]
+    fn stdout_tail_is_clipped_for_the_notification() {
+        let short = "done: 42 files";
+        assert_eq!(clip_for_notification(short, 400), short);
+
+        let long: String = (0..2000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let clipped = clip_for_notification(&long, 400);
+        assert!(clipped.starts_with('…'), "elision must be marked: {clipped}");
+        assert_eq!(clipped.chars().count(), 401);
+        // The tail is what survives, not the head.
+        assert!(clipped.ends_with(&long[long.len() - 400..]), "kept the wrong end");
     }
 }

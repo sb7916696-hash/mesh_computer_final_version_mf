@@ -155,6 +155,10 @@ pub fn extract_restartable_run_request(
         "rustc".to_string()
     } else if exe_name == "cargo.exe" {
         "cargo".to_string()
+    } else if exe_name == "ollama.exe" {
+        // Replay by name, not by absolute path: the worker has its own ollama
+        // install and its own model store.
+        "ollama".to_string()
     } else {
         exe_path.to_string_lossy().to_string()
     };
@@ -164,6 +168,19 @@ pub fn extract_restartable_run_request(
     } else {
         Vec::new()
     };
+
+    // `ollama serve` is a server, not a job. Classifying it as Restartable is
+    // the only way it reaches this function, so guard it here too: a server
+    // has no replayable invocation.
+    if exe_name == "ollama.exe" && args.first().is_some_and(|a| a.eq_ignore_ascii_case("serve")) {
+        return None;
+    }
+
+    // Shells and whole-string commands cannot be replayed safely: the remote
+    // end would not have the same quoting, variables or builtins.
+    if matches!(exe_name.as_str(), "cmd.exe" | "powershell.exe" | "pwsh.exe") {
+        return None;
+    }
 
     // For interpreters (python/node), require a script or -c/-m argument so we
     // never hijack an interactive REPL.
@@ -420,6 +437,12 @@ pub fn spawn(
                                     let (cancel_tx, cancel_rx) = watch::channel(false);
                                     tokio::spawn(async move {
                                         let _keep_cancel = cancel_tx;
+                                        // The remote worker streams chunks back; keep
+                                        // draining so the pipe never blocks, but keep
+                                        // the final report's stdout/stderr too. Those
+                                        // used to be dropped here, so a user whose
+                                        // process was killed saw "Completed" and
+                                        // nothing else.
                                         let drain = tokio::spawn(async move {
                                             while rx.recv().await.is_some() {}
                                         });
@@ -432,6 +455,26 @@ pub fn spawn(
                                             device = ?report.device,
                                             "auto-offloaded external process finished"
                                         );
+                                        // Leave a durable record on the origin so the
+                                        // result outlives the toast.
+                                        match (&report.stdout, &report.stderr) {
+                                            (Some(out), stderr) => {
+                                                tracing::info!(
+                                                    task = %report.remote_task_id,
+                                                    stdout = %out,
+                                                    stderr = ?stderr,
+                                                    "auto-offload result"
+                                                );
+                                            }
+                                            (None, Some(err)) => {
+                                                tracing::warn!(
+                                                    task = %report.remote_task_id,
+                                                    stderr = %err,
+                                                    "auto-offload finished with no stdout"
+                                                );
+                                            }
+                                            _ => {}
+                                        }
                                     });
                                     continue;
                                 }
@@ -522,5 +565,50 @@ mod tests {
         .expect("should build RunRequest");
         assert_eq!(req.args, vec!["heavy.py"]);
         assert_eq!(req.memory_bytes, Some(512 * 1024 * 1024));
+    }
+
+    #[test]
+    fn ollama_one_shot_is_replayable_but_server_is_not() {
+        let ollama = Path::new(r"C:\Users\u\AppData\Local\Programs\Ollama\ollama.exe");
+        // `ollama run ...` is a batch generation: replay it by name, not by the
+        // origin's absolute path, so the worker uses its own install.
+        let req = extract_restartable_run_request(
+            ollama,
+            &["ollama.exe".into(), "run".into(), "llama3".into(), "hi".into()],
+            None,
+            1_000,
+        )
+        .expect("one-shot ollama run should be offloadable");
+        assert_eq!(req.program, "ollama");
+        assert_eq!(req.args, vec!["run", "llama3", "hi"]);
+
+        // `ollama serve` holds a model in memory. Killing it to replay elsewhere
+        // destroys what the user was using, so it must never be turned into a job.
+        assert!(extract_restartable_run_request(
+            ollama,
+            &["ollama.exe".into(), "serve".into()],
+            None,
+            1_000,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn shells_are_never_replayed_on_a_peer() {
+        // A shell command's meaning depends on the origin's quoting, variables
+        // and builtins; replaying the string elsewhere is not the same work.
+        for exe in ["cmd.exe", "powershell.exe", "pwsh.exe"] {
+            let path = PathBuf::from(format!(r"C:\Windows\System32\{exe}"));
+            assert!(
+                extract_restartable_run_request(
+                    &path,
+                    &[exe.into(), "/c".into(), "echo".into(), "hi".into()],
+                    None,
+                    1_000,
+                )
+                .is_none(),
+                "{exe} must not be offloaded"
+            );
+        }
     }
 }
