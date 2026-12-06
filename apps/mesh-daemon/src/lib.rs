@@ -12,6 +12,8 @@ pub mod grpc;
 pub mod harness;
 pub mod jobs;
 pub mod llm;
+pub mod llm_cluster;
+pub mod llm_gateway;
 pub mod state;
 pub mod transfer;
 pub mod worker;

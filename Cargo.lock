@@ -2764,6 +2764,7 @@ dependencies = [
  "mesh-discovery",
  "mesh-exec",
  "mesh-ha",
+ "mesh-llm",
  "mesh-net",
  "mesh-proto",
  "mesh-runtime-api",

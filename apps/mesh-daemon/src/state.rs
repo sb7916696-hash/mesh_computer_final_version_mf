@@ -547,6 +547,10 @@ pub struct AppState {
     /// Files staged in for, and collected out of, every task.
     pub artifacts: crate::artifacts::ArtifactStore,
     pub started_at_ms: i64,
+    /// The REST port this coordinator actually bound. Used by the LLM gateway to
+    /// call back into its own task API; it is learned after binding, so it is
+    /// set at start-up rather than in the constructor.
+    pub http_port: std::sync::atomic::AtomicU16,
 }
 
 impl AppState {
@@ -700,6 +704,8 @@ impl AppState {
             network_mode: RwLock::new(network_mode),
             artifacts: crate::artifacts::ArtifactStore::new(artifacts_root),
             started_at_ms: now,
+            // Overwritten once the REST listener has a real port.
+            http_port: std::sync::atomic::AtomicU16::new(0),
         });
 
         state.load_tasks_from_db()?;

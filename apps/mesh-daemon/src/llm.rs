@@ -341,7 +341,13 @@ pub struct LlmView {
 pub async fn discover(cfg: &LlmConfig) -> (Vec<ModelEntry>, String) {
     let mut all: Vec<ModelEntry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    let targets = discovery_targets(cfg);
+    // The mesh's own gateway answers on the same ports discovery probes. Listing
+    // ourselves as a model source would advertise models that only exist because
+    // a request would be turned into another task.
+    let targets: Vec<String> = discovery_targets(cfg)
+        .into_iter()
+        .filter(|t| !crate::llm_gateway::is_gateway_endpoint(t))
+        .collect();
 
     let mut set = tokio::task::JoinSet::new();
     for target in targets {
@@ -382,7 +388,6 @@ pub async fn view() -> LlmView {
     let cfg = load();
     let probe = probe_endpoint(&cfg.endpoint, cfg.api_key.as_deref()).await;
     let (all_models, discovery_detail) = discover(&cfg).await;
-
     let selected = all_models
         .iter()
         .find(|m| m.id == cfg.model)
@@ -807,6 +812,13 @@ pub async fn chat_with_policy(
     // Pick the first reachable OpenAI-compatible LLM server.
     let mut chosen: Option<(String, Option<String>, String)> = None;
     for ep in &candidates {
+        // Never call back into this process's own gateway. It binds the same
+        // well-known ports that discovery probes, so without this a worker on a
+        // coordinator host would answer its own request by submitting another
+        // task, forever. A real model has to be found somewhere else.
+        if crate::llm_gateway::is_gateway_endpoint(ep) {
+            continue;
+        }
         let key = if *ep == cfg.endpoint {
             cfg.api_key.clone()
         } else {

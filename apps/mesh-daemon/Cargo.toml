@@ -33,6 +33,9 @@ mesh-cas = { path = "../../crates/mesh-cas" }
 mesh-exec = { path = "../../crates/mesh-exec" }
 mesh-adapters = { path = "../../crates/mesh-adapters" }
 mesh-ha = { path = "../../crates/mesh-ha" }
+# The OpenAI/Ollama-compatible gateway. Serving it is what lets an existing
+# harness reach the cluster without being reconfigured or triggered.
+mesh-llm = { path = "../../crates/mesh-llm" }
 tonic = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

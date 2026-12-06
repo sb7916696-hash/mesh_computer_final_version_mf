@@ -48,6 +48,14 @@ pub enum LlmError {
     Unauthorized(String),
     #[error("rpc tunnel error: {0}")]
     Tunnel(String),
+    /// An inference backend failed while serving a request. The gateway turns
+    /// this into a `502` for the caller rather than an empty answer, so a
+    /// cluster that could not run the prompt is never reported as success.
+    #[error("backend error: {0}")]
+    Backend(String),
+    /// The caller went away before the answer arrived.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

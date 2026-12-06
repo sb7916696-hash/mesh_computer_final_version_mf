@@ -69,6 +69,11 @@ impl ControlPlane {
             [127, 0, 0, 1]
         };
         let (listener, http_port) = bind_with_fallback(bind_ip, opts.http_port, 20).await?;
+        // The LLM gateway calls back into this same task API, so it needs the
+        // port that was actually bound — which can differ from the requested one.
+        state
+            .http_port
+            .store(http_port, std::sync::atomic::Ordering::Relaxed);
         tracing::info!("REST API listening on http://{}:{}", std::net::Ipv4Addr::from(bind_ip), http_port);
 
         let router = api::router(state.clone());
@@ -251,6 +256,25 @@ impl ControlPlane {
         // --- events feed and automatic job intake -------------------------
         crate::events::spawn_tracker(state.clone(), shutdown_rx.clone());
         crate::jobs::spawn(state.clone(), shutdown_rx.clone());
+
+        // --- the mesh's own LLM endpoint ----------------------------------
+        //
+        // Started unconditionally, with the mesh, before anyone asks for it.
+        // This is what makes LLM offload automatic: a harness or chat client
+        // already pointed at the well-known local port reaches the cluster
+        // without being reconfigured, and without any trigger in this app.
+        // If a real local server owns that port, the gateway steps aside and
+        // only the stable second port comes up.
+        {
+            let cluster = std::sync::Arc::new(crate::llm_cluster::StateCluster::new(
+                state.clone(),
+            ));
+            let ports = crate::llm_gateway::spawn(cluster, shutdown_rx.clone());
+            tracing::info!(
+                ports = ?ports,
+                "mesh LLM endpoint started (Ollama + OpenAI compatible)"
+            );
+        }
 
         let tasks = vec![rest_task, grpc_task];
 
