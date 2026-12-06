@@ -1,0 +1,58 @@
+;
+; mesh-gate.inf -- Mesh-Compute v2 Kernel Pre-Launch Gate Driver (Phase 9)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = mesh-gate.cat
+DriverVer   = 12/04/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+mesh-gate.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = MeshGate_CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%, 0x00000002, MeshGate_Service_Inst, MeshGate_EventLog_Inst
+
+[DefaultUninstall.NTamd64]
+DelFiles = MeshGate_CopyFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%, 0x00000200
+
+[MeshGate_CopyFiles]
+mesh-gate.sys
+
+[MeshGate_Service_Inst]
+DisplayName    = %ServiceDisplayName%
+Description    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\mesh-gate.sys
+
+[MeshGate_EventLog_Inst]
+AddReg = MeshGate_EventLog_AddReg
+
+[MeshGate_EventLog_AddReg]
+HKR,,EventMessageFile,0x00020000,"%SystemRoot%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,0x00010001,7
+
+[Strings]
+ManufacturerName   = "Mesh-Compute Contributors"
+DiskName           = "Mesh-Compute Gate Driver Installation Disk"
+ServiceName        = "MeshGate"
+ServiceDisplayName = "Mesh-Compute Pre-Launch Gate Driver"
+ServiceDesc        = "Fail-open pre-launch process notification gate for Mesh-Compute v2."
