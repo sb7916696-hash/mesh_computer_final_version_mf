@@ -228,6 +228,12 @@ export interface CoordinatorTask {
   submitted_by_name: string | null
   estimated_ms: number | null
   plan_reason: string | null
+  /**
+   * How the task travels, chosen by the mechanism router: `local`,
+   * `remote_single`, `distributed`, `layer_split` or `remote_session`.
+   * Null until the coordinator has scheduled it.
+   */
+  mechanism: string | null
   payload: unknown
   result: unknown
   error: string | null

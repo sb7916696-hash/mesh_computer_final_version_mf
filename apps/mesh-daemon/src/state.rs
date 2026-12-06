@@ -164,6 +164,8 @@ pub struct TaskView {
     pub submitted_by_name: Option<String>,
     pub estimated_ms: Option<u64>,
     pub plan_reason: Option<String>,
+    /// How the task travels, chosen by the mechanism router.
+    pub mechanism: Option<String>,
     pub payload: Value,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -264,6 +266,10 @@ pub struct TaskEntry {
     pub submitter_node_name: Option<String>,
     pub estimated_ms: Option<u64>,
     pub plan_reason: Option<String>,
+    /// How this task travels: `local`, `remote_single`, `distributed`,
+    /// `layer_split` or `remote_session`. Chosen by the mechanism router from
+    /// the workload's shape, not from where the scheduler happened to place it.
+    pub mechanism: Option<String>,
     pub payload: Value,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -303,10 +309,11 @@ impl TaskEntry {
             completed_at_ms: self.completed_at_ms,
             assigned_node_id: self.assigned_node_id.clone(),
             assigned_node_name: self.assigned_node_name.clone(),
+            plan_reason: self.plan_reason.clone(),
+            mechanism: self.mechanism.clone(),
             submitted_by: self.submitter_node_id.clone(),
             submitted_by_name: self.submitter_node_name.clone(),
             estimated_ms: self.estimated_ms,
-            plan_reason: self.plan_reason.clone(),
             payload: self.payload.clone(),
             result: self.result.clone(),
             error: self.error.clone(),
@@ -988,6 +995,7 @@ impl AppState {
             submitter_node_name: submitter_node_name.clone(),
             estimated_ms: req.estimated_ms,
             plan_reason: None,
+            mechanism: None,
             payload,
             result: None,
             error: None,
@@ -1228,6 +1236,19 @@ impl AppState {
             algorithm_version: format!("mesh-algorithms/{}", VERSION),
         };
 
+        // Decide *how* the task should travel before deciding *where* it goes.
+        // The scheduler picks a node; it cannot know that a game must be
+        // streamed rather than replayed, or that a model too large for one card
+        // must split by layer. Recording the mechanism on the task is what makes
+        // the choice visible instead of implied.
+        let mechanism = self.route_mechanism(&task, &candidates);
+        {
+            let mut tasks = self.tasks.write().unwrap();
+            if let Some(t) = tasks.get_mut(task_id) {
+                t.mechanism = Some(mechanism.mechanism.clone());
+            }
+        }
+
         match self.scheduler.schedule(&profile, &candidates, &ctx) {
             Ok(plan) => {
                 let node_id = plan
@@ -1282,6 +1303,53 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Decide how this task should travel, using the mechanism router.
+    ///
+    /// The router needs the task's *shape*, which the coordinator does not
+    /// otherwise track: an `llm` task whose model fits one device is served
+    /// there, a game is streamed, and a chunk plan is only honoured when the
+    /// payload actually carries one. Classification is not re-run here — a
+    /// directly submitted framework job was never classified, and inventing a
+    /// verdict for it would be worse than treating it as one indivisible unit.
+    fn route_mechanism(
+        &self,
+        task: &TaskEntry,
+        candidates: &[NodeCandidate],
+    ) -> mesh_algorithms::MechanismDecision {
+        let vram_required_bytes = task.requirements.vram_bytes;
+        let shape = mesh_algorithms::TaskShape {
+            class: None,
+            restartability: None,
+            workload: task.workload_type.clone(),
+            has_chunk_plan: task
+                .payload
+                .get("chunks")
+                .and_then(Value::as_array)
+                .is_some_and(|chunks| !chunks.is_empty()),
+            vram_required_bytes,
+            memory_required_bytes: task.requirements.memory_bytes,
+            interactive: matches!(
+                task.workload_type.as_str(),
+                "remote_session" | "gaming" | "interactive_3d"
+            ),
+        };
+
+        let view: Vec<(String, mesh_types::NodeCapabilities)> = candidates
+            .iter()
+            .map(|c| (c.node_id.0.clone(), c.capabilities.clone()))
+            .collect();
+
+        mesh_algorithms::route(&shape, &self.local_node_id, &view).unwrap_or_else(|_| {
+            mesh_algorithms::MechanismDecision {
+                mode: mesh_types::ExecutionMode::Local,
+                mechanism: "local".into(),
+                target_node: Some(self.local_node_id.clone()),
+                reason: "no candidate device reported capabilities; running here".into(),
+                blocked: false,
+            }
+        })
     }
 
     /// Hand back tasks that sit in `ASSIGNED` on a device which stopped polling.
@@ -1375,8 +1443,22 @@ impl AppState {
             .filter(|n| n.role != "COORDINATOR" && Self::node_is_live(n, now))
             .map(|n| {
                 let c = &n.capabilities;
-                let cpu_millis = (c.cpu.logical_cores.max(1) as u64) * 1000;
+                // CPU headroom, floored so momentary load cannot make a capable
+                // device permanently unusable.
+                //
+                // `utilization_percent` is a *sample*, and the coordinator keeps
+                // whatever it last received. A single 100% reading — taken while
+                // the mesh was starting, or during a compile — used to set free
+                // CPU to zero, and eligibility is a hard filter, so a 16-core box
+                // then refused even a 0.1-core task until the next heartbeat
+                // happened to land in an idle moment. A busy machine still has
+                // time to slice, so it always offers at least one core's worth.
+                // Requirements larger than that still fail here, which is what
+                // keeps genuinely oversized work off a saturated device.
+                let capacity_millis = c.cpu.logical_cores.max(1) as u64 * 1000;
                 let busy = (c.cpu.utilization_percent.clamp(0.0, 100.0) / 100.0) as f64;
+                let free_millis = (capacity_millis as f64 * (1.0 - busy)) as u64;
+                let cpu_millis = free_millis.max(capacity_millis.min(1_000));
                 // A freshly registered node may not have reported available
                 // memory yet. Fall back to installed capacity so the scheduler
                 // does not reject it on a transient zero.
@@ -1386,7 +1468,7 @@ impl AppState {
                     c.memory.total_bytes
                 };
                 let available = ResourceVector {
-                    cpu_millis: (cpu_millis as f64 * (1.0 - busy)) as u64,
+                    cpu_millis,
                     memory_bytes,
                     vram_bytes: c.gpus.iter().map(|g| g.available_vram_bytes).sum(),
                     storage_bytes: c.storage.available_bytes,
@@ -2327,6 +2409,9 @@ impl AppState {
                     submitter_node_name,
                     estimated_ms: estimated_ms.map(|v| v as u64),
                     plan_reason: reason,
+                    // Not persisted as a column; it is re-derived on the next
+                    // schedule, so a reloaded task never claims a stale mechanism.
+                    mechanism: None,
                     payload: serde_json::from_str(&input_json).unwrap_or_else(|_| json!({})),
                     result: serde_json::from_str(&output_json).ok(),
                     error: None,
@@ -2830,6 +2915,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp.state, "ASSIGNED");
+
         assert_eq!(
             resp.assigned_node_id.as_deref(),
             Some(s.local_node_id.as_str())
@@ -3345,6 +3431,63 @@ mod tests {
             .origin_node_id = admin.clone();
         let a = s.claim_next(&admin).expect("local origin is claimable");
         assert_eq!(a.task_id, resp.task_id);
+    }
+
+    #[test]
+    fn a_busy_machine_still_accepts_small_work() {
+        // A single 100% CPU sample used to set free CPU to zero. Eligibility is
+        // a hard filter, so the machine then refused even a 0.1-core task until
+        // some later heartbeat happened to catch it idle — which is exactly what
+        // made placement intermittently fail on a loaded test runner.
+        let s = state();
+        {
+            let mut nodes = s.nodes.write().unwrap();
+            let local = nodes.get_mut(&s.local_node_id).unwrap();
+            local.capabilities.cpu.logical_cores = 16;
+            local.capabilities.cpu.utilization_percent = 100.0;
+        }
+
+        let resp = s.submit_task(submit("one small step")).unwrap();
+        assert_eq!(
+            resp.state, "ASSIGNED",
+            "a saturated but capable device must still be offered a small task"
+        );
+
+        // The floor is one core, not "everything": a task that genuinely needs
+        // more than a single core's worth is still refused while the device is
+        // pinned at 100%.
+        let big = s
+            .submit_task(SubmitTaskRequest {
+                requirements: Some(mesh_types::TaskRequirements {
+                    cpu_millis: 8_000,
+                    ..Default::default()
+                }),
+                ..submit("eight cores")
+            })
+            .unwrap();
+        assert_eq!(
+            big.state, "PENDING",
+            "a task needing eight cores must not be placed on a device offering one"
+        );
+    }
+
+    #[test]
+    fn an_idle_machine_offers_its_full_capacity() {
+        let s = state();
+        {
+            let mut nodes = s.nodes.write().unwrap();
+            let local = nodes.get_mut(&s.local_node_id).unwrap();
+            local.capabilities.cpu.logical_cores = 8;
+            local.capabilities.cpu.utilization_percent = 0.0;
+        }
+        let offered = s
+            .candidates()
+            .into_iter()
+            .find(|c| c.node_id.0 == s.local_node_id)
+            .expect("local node is a candidate")
+            .available
+            .cpu_millis;
+        assert_eq!(offered, 8_000);
     }
 
     #[test]

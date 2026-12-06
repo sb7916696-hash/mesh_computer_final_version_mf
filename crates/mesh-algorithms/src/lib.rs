@@ -9,6 +9,7 @@ pub mod completion;
 pub mod eligibility;
 pub mod ewma;
 pub mod failure;
+pub mod mechanism;
 pub mod placement;
 pub mod priority;
 
@@ -27,6 +28,7 @@ pub use completion::CompletionEstimator;
 pub use eligibility::EligibilityFilter;
 pub use ewma::{EwmaEstimator, RuntimeHistory};
 pub use failure::HeartbeatFailureDetector;
+pub use mechanism::{device_fits, device_score, route, MechanismDecision, RouteError, SplitShape, TaskShape};
 pub use placement::PlacementEngine;
 pub use priority::PriorityAgingQueue;
 
