@@ -141,11 +141,10 @@ fn client() -> reqwest::Client {
 /// therefore does not need a model installed to execute the task, so `llm` is
 /// always advertised.
 ///
-/// This entry is load-bearing: `AppState::claim_next` only hands a `PENDING`
-/// task to a node whose reported runtimes contain the workload name (or
-/// `native`), and the default telemetry report is `["native"]` only. Without
-/// `llm` here, a task the scheduler has not already assigned is never claimed
-/// and so never produces output.
+/// This is a declaration of capability, not a gate. `node_matches_runtime`
+/// already accepts any workload for a node advertising `native`, so an `llm`
+/// task was never blocked by its absence; this makes the report truthful and
+/// keeps the gate meaningful if the `native` wildcard is ever tightened.
 fn advertised_capabilities(
     mut caps: mesh_types::NodeCapabilities,
 ) -> mesh_types::NodeCapabilities {
@@ -1295,9 +1294,8 @@ mod tests {
         assert!(t.len() < s.len());
     }
 
-    /// The coordinator only claims a `llm` task for a node whose reported
-    /// runtimes contain `llm`. The daemon's default telemetry says `native`
-    /// only, so without this the task is never handed out.
+    /// The daemon executes `llm` tasks, so it must say so rather than relying on
+    /// the `native` wildcard in `node_matches_runtime`.
     #[test]
     fn llm_runtime_is_advertised_once() {
         let caps = mesh_types::NodeCapabilities::default();
