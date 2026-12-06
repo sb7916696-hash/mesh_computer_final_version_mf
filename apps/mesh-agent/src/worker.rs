@@ -65,21 +65,47 @@ pub async fn start(
     config: Arc<AgentConfig>,
     identity: Arc<Identity>,
     capabilities: Arc<tokio::sync::RwLock<NodeCapabilities>>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let Some(base) = config.coordinator_url.clone() else {
         tracing::info!("no coordinator configured; worker duty disabled");
         return Ok(());
     };
-    if !config.accept_remote_work {
+    if !config.accept_remote_work || !config.donation.enabled || config.donation.max_concurrent_tasks == 0 {
         tracing::info!("remote work disabled by configuration; worker duty disabled");
         return Ok(());
     }
 
-    let snapshot = capabilities.read().await.clone();
-    if let Err(reason) = donation_gate(&config.donation, &snapshot) {
-        tracing::info!(reason = %reason, "worker duty not started");
-        return Ok(());
+    let mut last_reason: Option<String> = None;
+    loop {
+        let snapshot = capabilities.read().await.clone();
+        match donation_gate(&config.donation, &snapshot) {
+            Ok(()) => break,
+            Err(reason) => {
+                // This is why a machine that looks online in the dashboard can
+                // accept no work: it is registered, but this gate stops it from
+                // ever polling. Report it at `info` the first time and then only
+                // when the reason changes, so the cause is visible in logs.
+                if last_reason.as_deref() != Some(reason.as_str()) {
+                    tracing::info!(
+                        reason = %reason,
+                        "worker duty waiting on the donation gate; this device will not accept remote work"
+                    );
+                    last_reason = Some(reason);
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+        }
+        if *shutdown.borrow() {
+            return Ok(());
+        }
     }
 
     let mut agent = mesh_daemon::worker::AgentConfig::new(base, config.display_name.clone());

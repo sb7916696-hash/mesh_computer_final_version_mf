@@ -59,6 +59,9 @@ pub enum Commands {
     /// Join a room with a pairing code
     JoinRoom(coordinator::JoinRoomArgs),
 
+    /// Engage the panic kill switch (observe-only mode, cancel active tasks)
+    Panic(status::PanicArgs),
+
     /// Print the client version
     Version,
 }
@@ -75,6 +78,7 @@ pub async fn dispatch(global: GlobalArgs, command: Commands) -> Result<u8, CliEr
         Commands::Nodes(args) => coordinator::nodes(&global, args).await,
         Commands::CreateRoom(args) => coordinator::create_room(&global, args).await,
         Commands::JoinRoom(args) => coordinator::join_room(&global, args).await,
+        Commands::Panic(args) => status::panic(&global, args).await,
         Commands::Version => version(),
     }
 }

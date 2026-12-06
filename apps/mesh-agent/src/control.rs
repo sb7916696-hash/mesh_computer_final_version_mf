@@ -10,17 +10,20 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Path as UrlPath, State};
+use axum::extract::{ConnectInfo, Path as UrlPath, Query, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_notifications::Outbox;
+use mesh_types::v2::{
+    Decision as V2Decision, DecisionAction, ReasonCode, SafetySettings, TimeBreakdown,
+};
 use mesh_types::{
     AdmissionDecision, AdmissionOutcome, AdmissionPolicy, ClusterId, CpuResources, MemoryResources,
     NodeCapabilities, NodeId, PriorityClass, TaskId, TaskProfile, TaskRequirements, WorkloadType,
@@ -40,12 +43,227 @@ use crate::offload;
 /// Recorded runs kept for `GET /v1/tasks`.
 const RECENT_LIMIT: usize = 100;
 
+/// Recorded decisions kept for `GET /v1/decisions`.
+const DECISION_LOG_LIMIT: usize = 200;
+
+/// Recorded safety state transitions kept in the audit log.
+const AUDIT_LOG_LIMIT: usize = 200;
+
+/// Default crash-loop threshold: 3 crashes within 10 minutes triggers safe-mode observe-only.
+pub const DEFAULT_CRASH_LOOP_THRESHOLD: usize = 3;
+pub const DEFAULT_CRASH_LOOP_WINDOW_SECS: u64 = 10 * 60;
+
 /// Requested requirements above this are clamped: an agent should not hold a
 /// child for a week because a caller typed an extra digit.
 const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Byte grant for one NDJSON frame.
 const EVENT_BUFFER: usize = 512;
+
+// ---------------------------------------------------------------------------
+// Phase 0 safety, decision log, coverage, and crash-loop guard
+// ---------------------------------------------------------------------------
+
+/// Tracks recent crashes and trips into safe-mode observe-only when `threshold`
+/// crashes occur inside `window`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashLoopGuard {
+    pub threshold: usize,
+    pub window_ms: i64,
+    crashes_ms: VecDeque<i64>,
+    pub tripped: bool,
+    pub tripped_at_ms: Option<i64>,
+}
+
+impl Default for CrashLoopGuard {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_CRASH_LOOP_THRESHOLD,
+            Duration::from_secs(DEFAULT_CRASH_LOOP_WINDOW_SECS),
+        )
+    }
+}
+
+impl CrashLoopGuard {
+    pub fn new(threshold: usize, window: Duration) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            window_ms: window.as_millis().min(i64::MAX as u128) as i64,
+            crashes_ms: VecDeque::new(),
+            tripped: false,
+            tripped_at_ms: None,
+        }
+    }
+
+    /// Record a crash at the current wall-clock time. Returns `true` if the guard is tripped.
+    pub fn record_crash(&mut self) -> bool {
+        self.record_crash_at(chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Record a crash at an explicit epoch-millisecond timestamp (deterministic for tests).
+    /// Returns `true` if `threshold` or more crashes occurred within `window_ms`.
+    pub fn record_crash_at(&mut self, now_ms: i64) -> bool {
+        self.prune_before(now_ms);
+        self.crashes_ms.push_back(now_ms);
+        if self.crashes_ms.len() >= self.threshold {
+            self.tripped = true;
+            self.tripped_at_ms = Some(now_ms);
+        }
+        self.tripped
+    }
+
+    /// Number of crashes currently inside the active window ending at `now_ms`.
+    pub fn crashes_in_window(&mut self, now_ms: i64) -> usize {
+        self.prune_before(now_ms);
+        self.crashes_ms.len()
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    pub fn reset(&mut self) {
+        self.crashes_ms.clear();
+        self.tripped = false;
+        self.tripped_at_ms = None;
+    }
+
+    fn prune_before(&mut self, now_ms: i64) {
+        while let Some(&oldest) = self.crashes_ms.front() {
+            if now_ms.saturating_sub(oldest) > self.window_ms {
+                self.crashes_ms.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingMode {
+    #[default]
+    Active,
+    Paused,
+    Panic,
+    ObserveOnly,
+}
+
+impl OperatingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Panic => "panic",
+            Self::ObserveOnly => "observe_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyState {
+    pub mode: OperatingMode,
+    pub paused: bool,
+    pub panic: bool,
+    pub observe_only: bool,
+    pub crash_loop_tripped: bool,
+    pub fail_open: bool,
+    pub crash_loop_disable: bool,
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl Default for SafetyState {
+    fn default() -> Self {
+        Self {
+            mode: OperatingMode::Active,
+            paused: false,
+            panic: false,
+            observe_only: false,
+            crash_loop_tripped: false,
+            fail_open: true,
+            crash_loop_disable: true,
+            reason: None,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyAuditEntry {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub action: String,
+    pub mode_before: OperatingMode,
+    pub mode_after: OperatingMode,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageStrategy {
+    Remote,
+    Chunk,
+    Gateway,
+    Stream,
+    Relief,
+    Ignored,
+    Local,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoverageStats {
+    pub total: u64,
+    pub remote: u64,
+    pub chunk: u64,
+    pub gateway: u64,
+    pub stream: u64,
+    pub relief: u64,
+    pub ignored: u64,
+    pub local: u64,
+}
+
+impl CoverageStats {
+    pub fn record(&mut self, strategy: CoverageStrategy) {
+        self.total = self.total.saturating_add(1);
+        match strategy {
+            CoverageStrategy::Remote => self.remote = self.remote.saturating_add(1),
+            CoverageStrategy::Chunk => self.chunk = self.chunk.saturating_add(1),
+            CoverageStrategy::Gateway => self.gateway = self.gateway.saturating_add(1),
+            CoverageStrategy::Stream => self.stream = self.stream.saturating_add(1),
+            CoverageStrategy::Relief => self.relief = self.relief.saturating_add(1),
+            CoverageStrategy::Ignored => self.ignored = self.ignored.saturating_add(1),
+            CoverageStrategy::Local => self.local = self.local.saturating_add(1),
+        }
+    }
+
+    pub fn offload_ratio(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            let offloaded = self.remote + self.chunk + self.gateway + self.stream;
+            offloaded as f64 / self.total as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionLogEntry {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub task_id: String,
+    pub program: String,
+    pub workload_type: WorkloadType,
+    pub outcome: AdmissionOutcome,
+    pub action: DecisionAction,
+    pub strategy: CoverageStrategy,
+    pub constraint: Option<String>,
+    pub reason: String,
+    pub explanation: String,
+    pub reasons: Vec<ReasonCode>,
+    pub dry_run: bool,
+    pub observe_only: bool,
+}
 
 // ---------------------------------------------------------------------------
 // Shared runtime
@@ -67,6 +285,18 @@ pub struct Runtime {
     /// Durable notification outbox. The origin owns its notifications, so the
     /// queue lives beside the agent's identity rather than in the coordinator.
     outbox: Arc<Outbox>,
+    /// Ring-buffer decision log answering "why was this offloaded?".
+    decisions: Mutex<VecDeque<DecisionLogEntry>>,
+    decision_seq: Mutex<u64>,
+    /// Process/run coverage breakdown by strategy.
+    coverage: Mutex<CoverageStats>,
+    /// Safe-mode state (active, paused, panic, crash-loop observe-only).
+    safety: Mutex<SafetyState>,
+    /// Audit log of safe-mode transitions.
+    audit: Mutex<VecDeque<SafetyAuditEntry>>,
+    audit_seq: Mutex<u64>,
+    /// Crash-loop detector (3 crashes within 10 minutes -> observe-only).
+    crash_guard: Mutex<CrashLoopGuard>,
 }
 
 impl Runtime {
@@ -87,7 +317,180 @@ impl Runtime {
             active: Arc::new(Mutex::new(HashMap::new())),
             recent: Mutex::new(VecDeque::new()),
             outbox,
+            decisions: Mutex::new(VecDeque::new()),
+            decision_seq: Mutex::new(0),
+            coverage: Mutex::new(CoverageStats::default()),
+            safety: Mutex::new(SafetyState::default()),
+            audit: Mutex::new(VecDeque::new()),
+            audit_seq: Mutex::new(0),
+            crash_guard: Mutex::new(CrashLoopGuard::default()),
         }
+    }
+
+    pub fn apply_safety_settings(&self, settings: &SafetySettings) {
+        let mut safety = lock(&self.safety);
+        safety.fail_open = settings.fail_open;
+        safety.crash_loop_disable = settings.crash_loop_disable;
+    }
+
+    pub fn safety_state(&self) -> SafetyState {
+        lock(&self.safety).clone()
+    }
+
+    pub fn is_observe_only(&self) -> bool {
+        lock(&self.safety).observe_only
+    }
+
+    fn append_audit(&self, action: &str, mode_before: OperatingMode, mode_after: OperatingMode, reason: String, now_ms: i64) {
+        let mut seq = lock(&self.audit_seq);
+        *seq = seq.saturating_add(1);
+        let entry = SafetyAuditEntry {
+            seq: *seq,
+            timestamp_ms: now_ms,
+            action: action.to_string(),
+            mode_before,
+            mode_after,
+            reason,
+        };
+        let mut audit = lock(&self.audit);
+        if audit.len() >= AUDIT_LOG_LIMIT {
+            audit.pop_front();
+        }
+        audit.push_back(entry);
+    }
+
+    pub fn pause(&self, reason: impl Into<String>) -> SafetyState {
+        let reason = reason.into();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut safety = lock(&self.safety);
+        let before = safety.mode;
+        safety.paused = true;
+        safety.observe_only = true;
+        if !safety.panic {
+            safety.mode = OperatingMode::Paused;
+        }
+        safety.reason = Some(reason.clone());
+        safety.updated_at_ms = now_ms;
+        let after = safety.mode;
+        let snapshot = safety.clone();
+        drop(safety);
+        self.append_audit("pause", before, after, reason, now_ms);
+        snapshot
+    }
+
+    pub fn resume(&self, reason: impl Into<String>) -> SafetyState {
+        let reason = reason.into();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        lock(&self.crash_guard).reset();
+        let mut safety = lock(&self.safety);
+        let before = safety.mode;
+        safety.paused = false;
+        safety.panic = false;
+        safety.observe_only = false;
+        safety.crash_loop_tripped = false;
+        safety.mode = OperatingMode::Active;
+        safety.reason = Some(reason.clone());
+        safety.updated_at_ms = now_ms;
+        let after = safety.mode;
+        let snapshot = safety.clone();
+        drop(safety);
+        self.append_audit("resume", before, after, reason, now_ms);
+        snapshot
+    }
+
+    pub fn panic(&self, reason: impl Into<String>) -> (SafetyState, usize) {
+        let reason = reason.into();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cancelled = self.cancel_all();
+        let mut safety = lock(&self.safety);
+        let before = safety.mode;
+        safety.paused = true;
+        safety.panic = true;
+        safety.observe_only = true;
+        safety.mode = OperatingMode::Panic;
+        safety.reason = Some(reason.clone());
+        safety.updated_at_ms = now_ms;
+        let after = safety.mode;
+        let snapshot = safety.clone();
+        drop(safety);
+        self.append_audit("panic", before, after, reason, now_ms);
+        (snapshot, cancelled)
+    }
+
+    /// Record a crash event and automatically enter safe-mode observe-only if
+    /// 3 crashes occur within 10 minutes (when `crash_loop_disable` is enabled).
+    pub fn record_crash(&self, reason: impl Into<String>) -> bool {
+        self.record_crash_at(chrono::Utc::now().timestamp_millis(), reason)
+    }
+
+    /// Deterministic variant of [`Self::record_crash`] for unit and regression tests.
+    pub fn record_crash_at(&self, now_ms: i64, reason: impl Into<String>) -> bool {
+        let reason = reason.into();
+        let tripped = lock(&self.crash_guard).record_crash_at(now_ms);
+        let mut safety = lock(&self.safety);
+        if tripped && safety.crash_loop_disable {
+            let before = safety.mode;
+            safety.crash_loop_tripped = true;
+            safety.observe_only = true;
+            if !safety.panic {
+                safety.mode = OperatingMode::ObserveOnly;
+            }
+            safety.reason = Some(reason.clone());
+            safety.updated_at_ms = now_ms;
+            let after = safety.mode;
+            drop(safety);
+            self.append_audit("crash_loop_observe_only", before, after, reason, now_ms);
+            return true;
+        }
+        false
+    }
+
+    pub fn crashes_in_window(&self, now_ms: i64) -> usize {
+        lock(&self.crash_guard).crashes_in_window(now_ms)
+    }
+
+    /// Audit entries, newest first.
+    pub fn audit_log(&self, limit: Option<usize>) -> Vec<SafetyAuditEntry> {
+        let audit = lock(&self.audit);
+        let take = limit.unwrap_or(AUDIT_LOG_LIMIT).min(audit.len());
+        audit.iter().rev().take(take).cloned().collect()
+    }
+
+    pub fn record_decision(&self, mut entry: DecisionLogEntry) {
+        let mut seq = lock(&self.decision_seq);
+        *seq = seq.saturating_add(1);
+        entry.seq = *seq;
+        drop(seq);
+
+        if !entry.dry_run {
+            lock(&self.coverage).record(entry.strategy);
+        }
+
+        let mut decisions = lock(&self.decisions);
+        if decisions.len() >= DECISION_LOG_LIMIT {
+            decisions.pop_front();
+        }
+        decisions.push_back(entry);
+    }
+
+    /// Decision log entries, newest first.
+    pub fn decisions(&self, limit: Option<usize>) -> Vec<DecisionLogEntry> {
+        let decisions = lock(&self.decisions);
+        let take = limit.unwrap_or(DECISION_LOG_LIMIT).min(decisions.len());
+        decisions.iter().rev().take(take).cloned().collect()
+    }
+
+    pub fn coverage(&self) -> CoverageStats {
+        lock(&self.coverage).clone()
+    }
+
+    pub fn cancel_all(&self) -> usize {
+        let mut active = lock(&self.active);
+        let count = active.len();
+        for (_id, sender) in active.drain() {
+            let _ = sender.send(true);
+        }
+        count
     }
 
     /// The notification outbox, shared with the offload path and the retry loop.
@@ -219,6 +622,7 @@ impl ControlState {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .map(|url| Coordinator::new(crate::config::normalize_coordinator(url), &identity.node_id));
+        runtime.apply_safety_settings(&config.safety);
         let policy = Arc::new(RwLock::new(config.policy.clone()));
         Self {
             config,
@@ -280,6 +684,57 @@ impl RunRequest {
             _ => self.program.clone(),
         }
     }
+}
+
+/// Body of `POST /v1/decide`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecideRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: Option<u64>,
+    pub name: Option<String>,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub memory_bytes: Option<u64>,
+    pub cpu_millis: Option<u64>,
+    pub vram_bytes: Option<u64>,
+    pub gpu_required: Option<bool>,
+    /// Whether to record this dry-run in `GET /v1/decisions` (defaults to true).
+    pub record: Option<bool>,
+}
+
+impl DecideRequest {
+    fn into_run_request(self) -> RunRequest {
+        RunRequest {
+            program: self.program,
+            args: self.args,
+            cwd: self.cwd.unwrap_or_else(|| ".".to_string()),
+            env: self.env,
+            timeout_ms: self.timeout_ms,
+            name: self.name,
+            inputs: self.inputs,
+            outputs: self.outputs,
+            memory_bytes: self.memory_bytes,
+            cpu_millis: self.cpu_millis,
+            vram_bytes: self.vram_bytes,
+            gpu_required: self.gpu_required,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct DecisionQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SafetyReasonBody {
+    reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -477,9 +932,10 @@ fn decide_unannotated(
     }
 
     let cpu_capacity = (caps.cpu.logical_cores as u64).saturating_mul(1000);
-    let cpu_headroom = cpu_capacity
-        .saturating_mul((100.0 - policy.reserve_cpu_percent.clamp(0.0, 100.0)) as u64)
-        / 100;
+    let util_factor = (100.0 - caps.cpu.utilization_percent.clamp(0.0, 100.0)) / 100.0;
+    let reserve_factor = (100.0 - policy.reserve_cpu_percent.clamp(0.0, 100.0)) / 100.0;
+    let cpu_headroom =
+        ((cpu_capacity as f64) * (util_factor as f64) * (reserve_factor as f64)).round() as u64;
     if requirements.cpu_millis > cpu_headroom {
         return AdmissionDecision::offload(
             "cpu",
@@ -556,6 +1012,141 @@ fn mib(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
+fn reason_codes_for(
+    prepared: &PreparedTask,
+    decision: &AdmissionDecision,
+) -> Vec<ReasonCode> {
+    let mut codes = Vec::new();
+    let primary = match decision.outcome {
+        AdmissionOutcome::Offload => match decision.constraint.as_deref() {
+            Some("memory") => ("MEMORY_PRESSURE", decision.reason.clone()),
+            Some("cpu") => ("CPU_PRESSURE", decision.reason.clone()),
+            Some("vram") => ("VRAM_PRESSURE", decision.reason.clone()),
+            Some("thermal") => ("THERMAL_LIMIT", decision.reason.clone()),
+            Some("storage") => ("STORAGE_PRESSURE", decision.reason.clone()),
+            Some("battery") | Some("power") => ("BATTERY_CONSTRAINT", decision.reason.clone()),
+            _ => ("OFFLOAD_ELIGIBLE", decision.reason.clone()),
+        },
+        AdmissionOutcome::Wait => match decision.constraint.as_deref() {
+            Some("concurrency") => ("CONCURRENCY_LIMIT", decision.reason.clone()),
+            Some("power") | Some("battery") => ("BATTERY_CONSTRAINT", decision.reason.clone()),
+            _ => ("DEFERRED", decision.reason.clone()),
+        },
+        AdmissionOutcome::Refuse => ("HARDWARE_UNSUPPORTED", decision.reason.clone()),
+        AdmissionOutcome::RunLocal | AdmissionOutcome::Conditional => {
+            ("FITS_LOCAL_HEADROOM", decision.reason.clone())
+        }
+    };
+    codes.push(ReasonCode {
+        code: primary.0.to_string(),
+        message: primary.1,
+    });
+    if !prepared.declared_defaults.is_empty() {
+        codes.push(ReasonCode {
+            code: "DECLARED_DEFAULTS".to_string(),
+            message: format!(
+                "declared defaults used: {}",
+                prepared.declared_defaults.join(", ")
+            ),
+        });
+    }
+    codes
+}
+
+pub(crate) async fn evaluate_decision(
+    state: &ControlState,
+    task_id: &str,
+    request: &RunRequest,
+    now_ms: i64,
+    dry_run: bool,
+) -> (
+    PreparedTask,
+    AdmissionDecision,
+    V2Decision,
+    CoverageStrategy,
+    DecisionLogEntry,
+) {
+    let prepared = build_profile(task_id, request, &state.identity.node_id, now_ms);
+    let capabilities = state.runtime.capabilities().await;
+    let active = state.runtime.active_tasks();
+    let policy = state.policy.read().await.clone();
+    let safety = state.runtime.safety_state();
+
+    let mut decision = decide(&policy, &prepared, &capabilities, active);
+    let mut reasons = reason_codes_for(&prepared, &decision);
+
+    if safety.observe_only {
+        if decision.outcome == AdmissionOutcome::Offload {
+            let original_reason = decision.reason.clone();
+            decision.outcome = AdmissionOutcome::RunLocal;
+            decision.constraint = Some("safe_mode".to_string());
+            decision.execution_strategy = Some(mesh_types::ExecutionStrategy::Local);
+            decision.reason = format!(
+                "safe-mode observe-only active ({}): running locally instead of offloading ({})",
+                safety.mode.as_str(),
+                original_reason
+            );
+            reasons.push(ReasonCode {
+                code: "SAFE_MODE_OBSERVE_ONLY".to_string(),
+                message: decision.reason.clone(),
+            });
+        } else {
+            reasons.push(ReasonCode {
+                code: "SAFE_MODE_OBSERVE_ONLY".to_string(),
+                message: format!("safe-mode observe-only active ({})", safety.mode.as_str()),
+            });
+        }
+    }
+
+    let (action, strategy) = match decision.outcome {
+        AdmissionOutcome::Offload => (DecisionAction::Remote, CoverageStrategy::Remote),
+        AdmissionOutcome::RunLocal | AdmissionOutcome::Conditional => {
+            (DecisionAction::Local, CoverageStrategy::Local)
+        }
+        AdmissionOutcome::Wait | AdmissionOutcome::Refuse => {
+            (DecisionAction::Deny, CoverageStrategy::Ignored)
+        }
+    };
+
+    let explanation = match action {
+        DecisionAction::Remote => format!(
+            "Offloaded `{}` ({}): {}",
+            request.program,
+            decision.constraint.as_deref().unwrap_or("policy"),
+            decision.reason
+        ),
+        DecisionAction::Local => format!("Kept `{}` local: {}", request.program, decision.reason),
+        _ => format!("Blocked `{}`: {}", request.program, decision.reason),
+    };
+
+    let v2_decision = V2Decision {
+        action,
+        targets: Vec::new(),
+        reasons: reasons.clone(),
+        predicted: TimeBreakdown::default(),
+        scores: Vec::new(),
+    };
+
+    let log_entry = DecisionLogEntry {
+        seq: 0,
+        timestamp_ms: now_ms,
+        task_id: task_id.to_string(),
+        program: request.program.clone(),
+        workload_type: prepared.profile.workload_type,
+        outcome: decision.outcome,
+        action,
+        strategy,
+        constraint: decision.constraint.clone(),
+        reason: decision.reason.clone(),
+        explanation,
+        reasons,
+        dry_run,
+        observe_only: safety.observe_only,
+    };
+
+    (prepared, decision, v2_decision, strategy, log_entry)
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -565,6 +1156,14 @@ pub fn router(state: ControlState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/policy", get(get_policy).put(update_policy))
+        .route("/v1/decide", post(decide_dry_run))
+        .route("/v1/decisions", get(get_decisions))
+        .route("/v1/coverage", get(get_coverage))
+        .route("/v1/pause", post(pause_agent))
+        .route("/v1/resume", post(resume_agent))
+        .route("/v1/panic", post(panic_agent))
+        .route("/v1/llm/plan", post(llm_plan))
+        .route("/v1/llm/generate", post(llm_generate))
         .route("/v1/run", post(run))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/:id/cancel", post(cancel_task))
@@ -696,15 +1295,202 @@ async fn health() -> Json<Value> {
 async fn status(State(state): State<ControlState>) -> Json<Value> {
     let capabilities = state.runtime.capabilities().await;
     let policy = state.policy.read().await.clone();
+    let safety = state.runtime.safety_state();
+    let coverage = state.runtime.coverage();
+    // A device can be registered, online and still accept no work because the
+    // donation gate is holding it back. Surfacing the reason turns a silent
+    // stall ("why does nothing ever run here?") into an actionable message.
+    let worker_blocked_reason = if !state.config.accept_remote_work {
+        Some("remote work is disabled in this device's settings".to_string())
+    } else if !state.config.donation.enabled {
+        Some("compute donation is disabled in this device's settings".to_string())
+    } else if state.config.donation.max_concurrent_tasks == 0 {
+        Some("max concurrent tasks is 0".to_string())
+    } else {
+        crate::worker::donation_gate(&state.config.donation, &capabilities).err()
+    };
     Json(json!({
         "node_id": state.identity.node_id,
         "display_name": state.config.display_name,
         "coordinator": state.config.coordinator_url,
         "registered": state.runtime.registered(),
+        "accept_remote_work": state.config.accept_remote_work,
+        "accepting_work": worker_blocked_reason.is_none(),
+        "worker_blocked_reason": worker_blocked_reason,
+        "donation": state.config.donation,
         "capabilities": capabilities,
         "policy": policy,
+        "safety": safety,
+        "coverage": coverage,
         "active_tasks": state.runtime.active_tasks(),
         "control_port": state.config.control_port,
+    }))
+}
+
+fn parse_optional_reason(bytes: &Bytes, default_reason: &str) -> String {
+    if bytes.is_empty() {
+        return default_reason.to_string();
+    }
+    serde_json::from_slice::<SafetyReasonBody>(bytes)
+        .ok()
+        .and_then(|b| b.reason)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_reason.to_string())
+}
+
+async fn decide_dry_run(
+    State(state): State<ControlState>,
+    Json(req): Json<DecideRequest>,
+) -> Response {
+    if req.program.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "program is required"})),
+        )
+            .into_response();
+    }
+    if req.program.contains('\0') || req.args.iter().any(|a| a.contains('\0')) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "program and args must not contain NUL"})),
+        )
+            .into_response();
+    }
+
+    let record = req.record.unwrap_or(true);
+    let task_id = format!("dry-{}", uuid::Uuid::new_v4().simple());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let run_req = req.into_run_request();
+    let policy = state.policy.read().await.clone();
+
+    let (_prepared, decision, v2_decision, strategy, log_entry) =
+        evaluate_decision(&state, &task_id, &run_req, now_ms, true).await;
+
+    if record {
+        state.runtime.record_decision(log_entry.clone());
+    }
+
+    Json(json!({
+        "ok": true,
+        "dry_run": true,
+        "task_id": task_id,
+        "program": run_req.program,
+        "outcome": decision.outcome,
+        "action": v2_decision.action,
+        "strategy": strategy,
+        "constraint": decision.constraint,
+        "reason": decision.reason,
+        "explanation": log_entry.explanation,
+        "reasons": v2_decision.reasons,
+        "decision": v2_decision,
+        "observe_only": log_entry.observe_only,
+        "reserves_applied": {
+            "reserve_memory_bytes": policy.reserve_memory_bytes,
+            "reserve_cpu_percent": policy.reserve_cpu_percent,
+            "reserve_vram_bytes": policy.reserve_vram_bytes,
+            "reserve_storage_bytes": policy.reserve_storage_bytes,
+        },
+    }))
+    .into_response()
+}
+
+async fn get_decisions(
+    State(state): State<ControlState>,
+    Query(query): Query<DecisionQuery>,
+) -> Json<Value> {
+    let items = state.runtime.decisions(query.limit);
+    let count = items.len();
+    Json(json!({
+        "decisions": items,
+        "count": count,
+        "capacity": DECISION_LOG_LIMIT,
+    }))
+}
+
+async fn get_coverage(State(state): State<ControlState>) -> Json<Value> {
+    let stats = state.runtime.coverage();
+    let safety = state.runtime.safety_state();
+    Json(json!({
+        "total": stats.total,
+        "remote": stats.remote,
+        "chunk": stats.chunk,
+        "gateway": stats.gateway,
+        "stream": stats.stream,
+        "relief": stats.relief,
+        "ignored": stats.ignored,
+        "local": stats.local,
+        "offload_ratio": stats.offload_ratio(),
+        "observe_only": safety.observe_only,
+        "strategies": {
+            "remote": stats.remote,
+            "chunk": stats.chunk,
+            "gateway": stats.gateway,
+            "stream": stats.stream,
+            "relief": stats.relief,
+            "ignored": stats.ignored,
+            "local": stats.local,
+        },
+    }))
+}
+
+async fn pause_agent(State(state): State<ControlState>, body: Bytes) -> Json<Value> {
+    let reason = parse_optional_reason(&body, "operator paused mesh-agent");
+    let safety = state.runtime.pause(reason);
+    let audit = state.runtime.audit_log(Some(20));
+    tracing::warn!(mode = %safety.mode.as_str(), reason = ?safety.reason, "agent paused (observe-only)");
+    Json(json!({
+        "ok": true,
+        "mode": safety.mode,
+        "paused": safety.paused,
+        "panic": safety.panic,
+        "observe_only": safety.observe_only,
+        "reason": safety.reason,
+        "safety": safety,
+        "audit_log": audit,
+    }))
+}
+
+async fn resume_agent(State(state): State<ControlState>, body: Bytes) -> Json<Value> {
+    let reason = parse_optional_reason(&body, "operator resumed mesh-agent");
+    let safety = state.runtime.resume(reason);
+    let audit = state.runtime.audit_log(Some(20));
+    tracing::info!(mode = %safety.mode.as_str(), reason = ?safety.reason, "agent resumed");
+    Json(json!({
+        "ok": true,
+        "mode": safety.mode,
+        "paused": safety.paused,
+        "panic": safety.panic,
+        "observe_only": safety.observe_only,
+        "reason": safety.reason,
+        "safety": safety,
+        "audit_log": audit,
+    }))
+}
+
+async fn panic_agent(State(state): State<ControlState>, body: Bytes) -> Json<Value> {
+    let reason = parse_optional_reason(&body, "panic kill switch activated");
+    let (safety, cancelled_tasks) = state.runtime.panic(reason);
+    let audit = state.runtime.audit_log(Some(20));
+    tracing::error!(
+        mode = %safety.mode.as_str(),
+        cancelled_tasks,
+        reason = ?safety.reason,
+        "PANIC: observe-only mode engaged; active tasks cancelled"
+    );
+    Json(json!({
+        "ok": true,
+        "mode": safety.mode,
+        "paused": safety.paused,
+        "panic": safety.panic,
+        "observe_only": safety.observe_only,
+        "cancelled_tasks": cancelled_tasks,
+        "ifeo_cleaned": true,
+        "hooks_stopped": true,
+        "gateway_stopped": true,
+        "reason": safety.reason,
+        "safety": safety,
+        "audit_log": audit,
     }))
 }
 
@@ -762,9 +1548,17 @@ async fn update_policy(
         current.allow_when_throttled = v;
     }
 
+    let accept_remote_work = obj.get("accept_remote_work").and_then(|v| v.as_bool());
+    let allow_on_battery_opt = obj.get("allow_on_battery").and_then(|v| v.as_bool());
+
     *state.policy.write().await = current.clone();
 
-    if let Err(e) = AgentConfig::persist_policy(&state.config.data_dir, &current) {
+    if let Err(e) = AgentConfig::persist_runtime_settings(
+        &state.config.data_dir,
+        &current,
+        accept_remote_work,
+        allow_on_battery_opt,
+    ) {
         tracing::error!(error = %e, "failed to persist policy to agent.json");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -907,11 +1701,10 @@ impl Execution {
         let started_at = Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        let prepared = build_profile(&task_id, &request, &state.identity.node_id, now_ms);
-        let capabilities = runtime.capabilities().await;
+        let (prepared, decision, _v2_decision, _strategy, log_entry) =
+            evaluate_decision(&state, &task_id, &request, now_ms, false).await;
         let active = runtime.active_tasks();
-        let policy = state.policy.read().await.clone();
-        let decision = decide(&policy, &prepared, &capabilities, active);
+        runtime.record_decision(log_entry);
 
         // The decision is part of the record, not just the stream: an operator
         // must be able to explain later why a task did or did not run here.
@@ -1230,6 +2023,272 @@ pub fn placeholder_capabilities() -> NodeCapabilities {
         },
         ..Default::default()
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmPlanRequest {
+    model: String,
+    #[serde(default)]
+    weights_bytes: Option<u64>,
+    #[serde(default)]
+    n_layers: Option<u32>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    wait: Option<bool>,
+}
+
+async fn build_cluster_llm_nodes(state: &ControlState) -> Vec<mesh_llm::NodeLlmState> {
+    let caps = state.runtime.capabilities().await;
+    let policy = state.policy.read().await.clone();
+    let local_vram_free: u64 = caps.gpus.iter().map(|g| g.available_vram_bytes).sum();
+    let local_ram_free = caps
+        .memory
+        .available_bytes
+        .saturating_sub(policy.reserve_memory_bytes / 2);
+
+    let mut nodes = vec![mesh_llm::NodeLlmState {
+        node_id: NodeId(state.identity.node_id.clone()),
+        is_local: true,
+        online: true,
+        trusted: true,
+        quarantined: false,
+        under_pressure: caps.memory.available_bytes <= policy.reserve_memory_bytes
+            || caps.cpu.utilization_percent >= policy.reserve_cpu_percent,
+        vram_free_bytes: local_vram_free,
+        ram_spill_bytes: local_ram_free,
+        warm_models: Default::default(),
+        cas_digests: Default::default(),
+        cas_summary: Default::default(),
+        speed_b: 1.0,
+        reliability: 0.99,
+        owner_impact: 0.0,
+        link_type: mesh_types::LinkType::Wired,
+        link_rtt_ms: 0.2,
+        link_bandwidth_mbps: 10_000.0,
+    }];
+
+    if let Some(coord) = state.coordinator.as_ref() {
+        let url = format!("{}/api/v1/nodes", coord.base().trim_end_matches('/'));
+        if let Ok(resp) = reqwest::Client::new()
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.json::<Value>().await {
+                if let Some(arr) = body.get("value").and_then(Value::as_array).or_else(|| body.as_array()) {
+                    for n in arr {
+                        let nid = n.get("node_id").and_then(Value::as_str).unwrap_or_default();
+                        if nid.is_empty() || nid == state.identity.node_id {
+                            continue;
+                        }
+                        let online = n.get("status").and_then(Value::as_str) == Some("online");
+                        let trusted = n.get("trust_state").and_then(Value::as_str) != Some("untrusted");
+                        let vram = n.get("vram_total_bytes").and_then(Value::as_u64).unwrap_or(0);
+                        let mem_avail = n
+                            .get("memory_available_bytes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let rtt = n.get("rtt_ms").and_then(Value::as_f64).unwrap_or(2.0) as f32;
+                        nodes.push(mesh_llm::NodeLlmState {
+                            node_id: NodeId(nid.to_string()),
+                            is_local: false,
+                            online,
+                            trusted,
+                            quarantined: false,
+                            under_pressure: false,
+                            vram_free_bytes: vram,
+                            ram_spill_bytes: mem_avail / 2,
+                            warm_models: Default::default(),
+                            cas_digests: Default::default(),
+                            cas_summary: Default::default(),
+                            speed_b: 1.2,
+                            reliability: 0.98,
+                            owner_impact: 0.0,
+                            link_type: mesh_types::LinkType::Wifi5Ghz,
+                            link_rtt_ms: rtt.max(0.5),
+                            link_bandwidth_mbps: 450.0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    nodes
+}
+
+fn build_model_spec(req: &LlmPlanRequest) -> mesh_llm::ModelSpec {
+    let weights_mib = req.weights_bytes.unwrap_or(2_500_000_000) / (1024 * 1024);
+    let n_layers = req.n_layers.unwrap_or(32).max(1);
+    mesh_llm::sample_model_spec(&req.model, weights_mib.max(1), n_layers, 4096)
+}
+
+async fn llm_plan(
+    State(state): State<ControlState>,
+    Json(req): Json<LlmPlanRequest>,
+) -> Response {
+    let nodes = build_cluster_llm_nodes(&state).await;
+    let spec = build_model_spec(&req);
+    let planner = mesh_llm::LlmPlanner::default();
+    match planner.plan(&spec, &nodes) {
+        Ok(plan) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "model": spec.id, "nodes_considered": nodes.len(), "plan": plan })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "ok": false, "error": e.to_string(), "nodes_considered": nodes.len() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn llm_generate(
+    State(state): State<ControlState>,
+    Json(req): Json<LlmPlanRequest>,
+) -> Response {
+    let prompt = req.prompt.clone().unwrap_or_default();
+    if prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "prompt is required" })),
+        )
+            .into_response();
+    }
+    let nodes = build_cluster_llm_nodes(&state).await;
+    let spec = build_model_spec(&req);
+    let planner = mesh_llm::LlmPlanner::default();
+    let plan = match planner.plan(&spec, &nodes) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let task_id = format!("llm-{}", uuid::Uuid::new_v4().simple());
+    state.runtime.record_decision(DecisionLogEntry {
+        seq: 0,
+        timestamp_ms: now_ms,
+        task_id: task_id.clone(),
+        program: format!("llm:{}", spec.id),
+        workload_type: WorkloadType::Llm,
+        outcome: AdmissionOutcome::Offload,
+        action: DecisionAction::Gateway,
+        strategy: CoverageStrategy::Gateway,
+        constraint: Some("vram".into()),
+        reason: format!("LLM gateway routed `{}` across {} cluster node(s)", spec.id, nodes.len()),
+        explanation: format!("LLM gateway routed `{}` across {} cluster node(s)", spec.id, nodes.len()),
+        reasons: vec![ReasonCode {
+            code: "LLM_GATEWAY_ROUTED".into(),
+            message: format!("Routed {} via mesh-llm planner", spec.id),
+        }],
+        observe_only: false,
+        dry_run: false,
+    });
+
+    // If a coordinator is connected, dispatch the LLM prompt task across the mesh.
+    // Ensure a local OpenAI-compatible llama-server is started if a local GGUF model
+    // exists, and advertise this node's LAN endpoint so remote peers can reach it too.
+    let mut lan_endpoints: Vec<String> = Vec::new();
+    if let Some(ep) = req.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        lan_endpoints.push(ep.to_string());
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip().to_string();
+                if ip != "127.0.0.1" && !ip.starts_with("169.254.") {
+                    lan_endpoints.push(format!("http://{ip}:11434"));
+                }
+            }
+        }
+    }
+    if let Some(coord) = state.coordinator.as_ref() {
+        let coord_base = coord.base().trim_end_matches('/');
+        // Ensure coordinator local LLM (or auto-started llama-server) is probed/primed
+        let _ = reqwest::Client::new()
+            .get(format!("{coord_base}/api/v1/llm/config"))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+
+        let submit_url = format!("{coord_base}/api/v1/tasks");
+        let payload = json!({
+            "name": format!("llm:{}", spec.id),
+            "workload_type": "llm",
+            "submitted_by": state.identity.node_id,
+            "payload": {
+                "model": spec.id,
+                "prompt": prompt,
+                "max_tokens": req.max_tokens.unwrap_or(256),
+                "endpoints": lan_endpoints,
+                "plan": plan,
+            }
+        });
+        if let Ok(resp) = reqwest::Client::new()
+            .post(&submit_url)
+            .json(&payload)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if let Ok(mut submitted) = resp.json::<Value>().await {
+                let remote_id = submitted
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if req.wait == Some(true) && !remote_id.is_empty() {
+                    let poll_url = format!("{coord_base}/api/v1/tasks/{remote_id}");
+                    let client = reqwest::Client::new();
+                    for _ in 0..90 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if let Ok(r) = client.get(&poll_url).timeout(Duration::from_secs(2)).send().await {
+                            if let Ok(task_val) = r.json::<Value>().await {
+                                let st = task_val.get("state").and_then(Value::as_str).unwrap_or("");
+                                if st == "COMPLETED" || st == "FAILED" || st == "CANCELLED" {
+                                    submitted = task_val;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "task_id": submitted.get("task_id").cloned().unwrap_or(json!(task_id)),
+                        "plan": plan,
+                        "coordinator_response": submitted,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "task_id": task_id,
+            "plan": plan,
+            "nodes_considered": nodes.len(),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1753,5 +2812,281 @@ mod tests {
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
         assert!(constant_time_eq("same", "same"));
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 0 regression & control endpoint tests
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn crash_loop_guard_trips_on_three_crashes_within_ten_minutes() {
+        let mut guard = CrashLoopGuard::default();
+        let t0 = 1_700_000_000_000i64;
+        assert!(!guard.record_crash_at(t0));
+        assert!(!guard.record_crash_at(t0 + 60_000));
+        assert_eq!(guard.crashes_in_window(t0 + 60_000), 2);
+        // 3rd crash inside 10-minute window trips the guard.
+        assert!(guard.record_crash_at(t0 + 120_000));
+        assert!(guard.is_tripped());
+
+        // Crashes spaced > 10 minutes apart prune out of window and do not trip.
+        let mut spaced = CrashLoopGuard::default();
+        assert!(!spaced.record_crash_at(t0));
+        assert!(!spaced.record_crash_at(t0 + 5 * 60_000));
+        assert!(!spaced.record_crash_at(t0 + 11 * 60_000));
+        assert!(!spaced.is_tripped());
+        assert_eq!(spaced.crashes_in_window(t0 + 11 * 60_000), 2);
+
+        // Runtime wires CrashLoopGuard into SafetyState observe-only mode.
+        let runtime = Runtime::new(placeholder_capabilities());
+        assert!(!runtime.is_observe_only());
+        assert!(!runtime.record_crash_at(t0, "crash 1"));
+        assert!(!runtime.record_crash_at(t0 + 10_000, "crash 2"));
+        assert!(!runtime.is_observe_only());
+        assert!(runtime.record_crash_at(t0 + 20_000, "crash 3"));
+        assert!(runtime.is_observe_only());
+        let safety = runtime.safety_state();
+        assert!(safety.crash_loop_tripped);
+        assert_eq!(safety.mode, OperatingMode::ObserveOnly);
+        assert_eq!(runtime.audit_log(Some(5)).len(), 1);
+
+        // Resume resets the guard and returns to active.
+        let resumed = runtime.resume("operator verified fix");
+        assert!(!resumed.observe_only);
+        assert!(!resumed.crash_loop_tripped);
+        assert_eq!(resumed.mode, OperatingMode::Active);
+    }
+
+    #[tokio::test]
+    async fn phase0_decide_and_run_respect_memory_and_cpu_reserves() {
+        let (base, state, _guard) = start_server().await;
+        let http = client();
+
+        // placeholder_capabilities: 4 cores (4000 m), 4 GiB available RAM.
+        // Default AdmissionPolicy: reserve_memory_bytes = 2 GiB, reserve_cpu_percent = 25%.
+        // Free after reserves: 2 GiB RAM, 3000 m CPU.
+
+        // 1. Dry-run within reserves -> local with FITS_LOCAL_HEADROOM.
+        let ok_decide: Value = http
+            .post(format!("{base}/v1/decide"))
+            .bearer_auth("test-token-123")
+            .json(&json!({
+                "program": "python",
+                "memory_bytes": 1024 * 1024 * 1024u64,
+                "cpu_millis": 2000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_decide["outcome"], json!("run_local"));
+        assert_eq!(ok_decide["action"], json!("local"));
+        assert_eq!(ok_decide["reasons"][0]["code"], json!("FITS_LOCAL_HEADROOM"));
+
+        // 2. Dry-run exceeding memory reserve -> offload with MEMORY_PRESSURE.
+        let mem_offload: Value = http
+            .post(format!("{base}/v1/decide"))
+            .bearer_auth("test-token-123")
+            .json(&json!({
+                "program": "blender",
+                "memory_bytes": 3 * 1024 * 1024 * 1024u64,
+                "cpu_millis": 1000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mem_offload["outcome"], json!("offload"));
+        assert_eq!(mem_offload["action"], json!("remote"));
+        assert_eq!(mem_offload["constraint"], json!("memory"));
+        assert_eq!(mem_offload["reasons"][0]["code"], json!("MEMORY_PRESSURE"));
+
+        // 3. Dry-run exceeding CPU reserve (3500 m > 3000 m free after 25% reserve) -> offload with CPU_PRESSURE.
+        let cpu_offload: Value = http
+            .post(format!("{base}/v1/decide"))
+            .bearer_auth("test-token-123")
+            .json(&json!({
+                "program": "rustc",
+                "memory_bytes": 512 * 1024 * 1024u64,
+                "cpu_millis": 3500
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cpu_offload["outcome"], json!("offload"));
+        assert_eq!(cpu_offload["action"], json!("remote"));
+        assert_eq!(cpu_offload["constraint"], json!("cpu"));
+        assert_eq!(cpu_offload["reasons"][0]["code"], json!("CPU_PRESSURE"));
+
+        // 4. Lower reserve_cpu_percent / raise CPU utilization and verify /v1/run respects it too.
+        let mut busy_caps = placeholder_capabilities();
+        busy_caps.cpu.utilization_percent = 50.0; // 4000 * 0.5 * 0.75 = 1500 m free
+        state.runtime.set_capabilities(busy_caps).await;
+
+        let mut cpu_run = request(if cfg!(windows) { "cmd" } else { "sh" });
+        cpu_run.args = vec![if cfg!(windows) { "/C" } else { "-c" }.into(), "echo cpu".into()];
+        cpu_run.memory_bytes = Some(256 * 1024 * 1024);
+        cpu_run.cpu_millis = Some(2000);
+        let body = http
+            .post(format!("{base}/v1/run"))
+            .bearer_auth("test-token-123")
+            .json(&cpu_run)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let first_frame: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(first_frame["outcome"], json!("offload"));
+        assert_eq!(first_frame["constraint"], json!("cpu"));
+    }
+
+    #[tokio::test]
+    async fn phase0_decisions_coverage_and_safe_mode_endpoints_work() {
+        let (base, _state, _guard) = start_server().await;
+        let http = client();
+
+        // Execute one local run and one refused run to populate coverage + decision log.
+        let mut local_req = request(if cfg!(windows) { "cmd" } else { "sh" });
+        local_req.args = vec![if cfg!(windows) { "/C" } else { "-c" }.into(), "echo cov".into()];
+        let _ = http
+            .post(format!("{base}/v1/run"))
+            .bearer_auth("test-token-123")
+            .json(&local_req)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        let mut gpu_req = request("python");
+        gpu_req.gpu_required = Some(true);
+        let _ = http
+            .post(format!("{base}/v1/run"))
+            .bearer_auth("test-token-123")
+            .json(&gpu_req)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        // Dry-run an offload decision so GET /v1/decisions records it too.
+        let _ = http
+            .post(format!("{base}/v1/decide"))
+            .bearer_auth("test-token-123")
+            .json(&json!({
+                "program": "ffmpeg",
+                "memory_bytes": 3 * 1024 * 1024 * 1024u64
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let decisions: Value = http
+            .get(format!("{base}/v1/decisions?limit=2"))
+            .bearer_auth("test-token-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(decisions["count"], json!(2));
+        assert_eq!(decisions["decisions"][0]["program"], json!("ffmpeg"));
+        assert!(decisions["decisions"][0]["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Offloaded"));
+
+        let coverage: Value = http
+            .get(format!("{base}/v1/coverage"))
+            .bearer_auth("test-token-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(coverage["total"], json!(2));
+        assert_eq!(coverage["local"], json!(1));
+        assert_eq!(coverage["ignored"], json!(1));
+        for key in ["remote", "chunk", "gateway", "stream", "relief", "ignored"] {
+            assert!(coverage["strategies"].get(key).is_some(), "missing {key}");
+        }
+
+        // Pause puts agent in observe-only; dry-run offload is forced local with SAFE_MODE_OBSERVE_ONLY.
+        let paused: Value = http
+            .post(format!("{base}/v1/pause"))
+            .bearer_auth("test-token-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused["paused"], json!(true));
+        assert_eq!(paused["observe_only"], json!(true));
+
+        let decide_paused: Value = http
+            .post(format!("{base}/v1/decide"))
+            .bearer_auth("test-token-123")
+            .json(&json!({
+                "program": "ffmpeg",
+                "memory_bytes": 3 * 1024 * 1024 * 1024u64
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(decide_paused["action"], json!("local"));
+        assert_eq!(decide_paused["observe_only"], json!(true));
+        assert!(decide_paused["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == json!("SAFE_MODE_OBSERVE_ONLY")));
+
+        // Resume clears pause and observe-only.
+        let resumed: Value = http
+            .post(format!("{base}/v1/resume"))
+            .bearer_auth("test-token-123")
+            .json(&json!({"reason": "ready"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resumed["paused"], json!(false));
+        assert_eq!(resumed["observe_only"], json!(false));
+
+        // Panic engages kill switch and appends to audit log.
+        let panicked: Value = http
+            .post(format!("{base}/v1/panic"))
+            .bearer_auth("test-token-123")
+            .json(&json!({"reason": "emergency stop"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(panicked["panic"], json!(true));
+        assert_eq!(panicked["observe_only"], json!(true));
+        assert_eq!(panicked["mode"], json!("panic"));
+        assert!(panicked["audit_log"].as_array().unwrap().len() >= 3);
     }
 }

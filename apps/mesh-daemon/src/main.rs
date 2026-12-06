@@ -84,10 +84,22 @@ async fn main() -> Result<()> {
         config.node.role = "COORDINATOR".into();
     }
 
-    let db_path = args
-        .db
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&config.database.path));
+    let db_path = args.db.clone().unwrap_or_else(|| {
+        let configured = config.database.path.trim();
+        if configured.is_empty() {
+            let base = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("LOCALAPPDATA"))
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            base.join(".mesh").join("coordinator").join("mesh.db")
+        } else {
+            PathBuf::from(configured)
+        }
+    });
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
 
     // Remote worker mode: no local servers, only an agent against a coordinator.
     if args.worker && !args.coordinator {

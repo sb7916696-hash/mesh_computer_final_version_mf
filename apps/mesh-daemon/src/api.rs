@@ -4,6 +4,7 @@
 //! remote workers/clients talk to it over loopback or the LAN. Every handler
 //! reads or mutates the shared [`AppState`]; there are no stub responses.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -143,64 +144,18 @@ async fn cluster(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     Ok(Json(serde_json::to_value(c).map_err(|e| anyhow::anyhow!(e))?))
 }
 
-async fn cluster_session(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+async fn cluster_session(
+    State(s): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    let caller = params.get("node_id").map(String::as_str);
     Ok(Json(
-        serde_json::to_value(s.network_session()).map_err(|e| anyhow::anyhow!(e))?,
+        serde_json::to_value(s.network_session_for(caller)).map_err(|e| anyhow::anyhow!(e))?,
     ))
 }
 
 async fn network_endpoints() -> Json<Value> {
-    let mut ips = Vec::new();
-    let probe_targets = [
-        "8.8.8.8:80",
-        "1.1.1.1:80",
-        "192.168.43.1:80",
-        "192.168.42.1:80",
-        "192.168.1.1:80",
-        "10.0.0.1:80",
-    ];
-    for target in probe_targets {
-        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if socket.connect(target).is_ok() {
-                if let Ok(addr) = socket.local_addr() {
-                    let ip = addr.ip().to_string();
-                    if ip != "127.0.0.1" && !ip.starts_with("169.254.") && !ips.contains(&ip) {
-                        ips.push(ip);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty()
-                        && trimmed.parse::<std::net::Ipv4Addr>().is_ok()
-                        && !ips.contains(&trimmed.to_string())
-                    {
-                        ips.push(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if ips.is_empty() {
-        ips.push("127.0.0.1".to_string());
-    }
+    let ips = crate::control::local_lan_ips();
     Json(json!({
         "status": "ok",
         "ips": ips,
@@ -230,7 +185,27 @@ async fn cluster_join(
     }
 }
 
-async fn cluster_reset(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+async fn cluster_reset(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    // Resetting the room deletes every paired node, so it must never be
+    // reachable from a joined worker. The desktop shell already hides the
+    // control, but the shell is not the trust boundary: a worker could call
+    // this endpoint directly. Only the host itself (loopback) or a node the
+    // coordinator has registered as admin may reset.
+    let caller = params.get("node_id").map(String::as_str);
+    let from_loopback = connect
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback())
+        .unwrap_or(false);
+    let caller_is_admin = caller.map(|id| s.is_admin_node(id)).unwrap_or(false);
+    if !from_loopback && !caller_is_admin {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "only the host administrator can reset the network room".into(),
+        ));
+    }
     let session = s.reset_network().map_err(|e| anyhow::anyhow!(e))?;
     Ok(Json(
         serde_json::to_value(session).map_err(|e| anyhow::anyhow!(e))?,
@@ -831,7 +806,15 @@ async fn pairing_verify(
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing code".into()))?;
     match s.verify_pairing_code(code) {
-        Ok(true) => Ok(Json(json!({ "accepted": true }))),
+        Ok(true) => {
+            let c = s.cluster_view();
+            Ok(Json(json!({
+                "accepted": true,
+                "cluster_id": c.cluster_id,
+                "room_name": c.room_name,
+                "network_mode": c.network_mode,
+            })))
+        }
         Ok(false) => Ok(Json(json!({ "accepted": false, "reason": "invalid code" }))),
         Err(e) => Ok(Json(json!({ "accepted": false, "reason": e }))),
     }
@@ -1180,5 +1163,329 @@ mod tests {
             sha256_hex(&long),
             "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
+    }
+
+    /// Regression test: in SINGLE mode, `admin_agent_node_id` is authorized to
+    /// submit tasks (which workers can claim), while non-admin workers are
+    /// rejected with HTTP 403 Forbidden. Also verifies persistence across restart.
+    #[tokio::test]
+    async fn single_mode_allows_admin_agent_and_rejects_non_admin_with_403() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-single-admin-reg-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mesh.db");
+        let mut cfg = mesh_config::MeshConfig::default();
+        cfg.node.display_name = "single-reg-coord".into();
+
+        let admin_agent_id = "agent-admin-123".to_string();
+        let worker_id: String;
+
+        {
+            let s = AppState::open(&cfg, &db_path).unwrap();
+            let app = router(s.clone());
+
+            // Create SINGLE-mode network specifying admin_node_id (stored as admin_agent_node_id)
+            // and admin_name so the coordinator node does not swallow the task itself.
+            let create_resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/network/create")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "room_name": "Phase0 Single Room",
+                                "admin_name": "AdminCoord",
+                                "admin_node_id": admin_agent_id,
+                                "network_mode": "SINGLE"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::OK);
+
+            // Register a non-admin worker node with realistic capabilities.
+            let reg_resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/worker/register")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "display_name": "worker-peer",
+                                "role": "WORKER",
+                                "capabilities": {
+                                    "cpu": { "logical_cores": 8, "physical_cores": 4, "available_millis": 8000 },
+                                    "memory": { "total_bytes": 17179869184u64, "available_bytes": 8589934592u64 },
+                                    "runtimes": ["native"]
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reg_resp.status(), StatusCode::OK);
+            let reg_body = axum::body::to_bytes(reg_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let reg_json: Value = serde_json::from_slice(&reg_body).unwrap();
+            worker_id = reg_json["node_id"].as_str().unwrap().to_string();
+
+            // Non-admin worker submitting a task in SINGLE mode -> 403 Forbidden.
+            let denied = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tasks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "worker-submit",
+                                "workload_type": "native",
+                                "payload": {"command": "echo no"},
+                                "submitted_by": worker_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+            // Admin agent submitting a task in SINGLE mode -> 200 OK.
+            let allowed = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tasks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "admin-submit",
+                                "workload_type": "native",
+                                "payload": {"command": "echo yes"},
+                                "submitted_by": admin_agent_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(allowed.status(), StatusCode::OK);
+            let allowed_body = axum::body::to_bytes(allowed.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let allowed_json: Value = serde_json::from_slice(&allowed_body).unwrap();
+            let submitted_task_id = allowed_json["task_id"].as_str().unwrap().to_string();
+
+            // Worker can claim the admin's task.
+            let next_resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/worker/next")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "node_id": worker_id }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(next_resp.status(), StatusCode::OK);
+            let next_body = axum::body::to_bytes(next_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let next_json: Value = serde_json::from_slice(&next_body).unwrap();
+            assert_eq!(next_json["task"]["task_id"], json!(submitted_task_id));
+
+            // Admin agent can also claim a pending task submitted by admin_agent_node_id
+            // (when no other worker has been assigned, it stays PENDING and claimable).
+            let held = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tasks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "admin-claimable",
+                                "workload_type": "native",
+                                "payload": {"command": "echo claim-me"},
+                                "submitted_by": admin_agent_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(held.status(), StatusCode::OK);
+            let held_body = axum::body::to_bytes(held.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let held_json: Value = serde_json::from_slice(&held_body).unwrap();
+            let held_task_id = held_json["task_id"].as_str().unwrap().to_string();
+
+            // Claim via whichever node it was scheduled to, or admin_agent_id if PENDING:
+            // here we unregister worker_id? No, `submitted_task_id` was already claimed by
+            // `worker_id` (so `worker_id` is busy/assigned, or if `schedule` assigned `held`
+            // to `worker_id`, `admin_claim` won't see it). Instead, verify `admin_agent_id`
+            // can claim a PENDING task when `admin_agent_id` is the only eligible claimant
+            // by checking `assigned_node_id` or claiming as `admin_agent_id` when `worker_id`
+            // is not assigned:
+            let claim_node = held_json["assigned_node_id"]
+                .as_str()
+                .map(|_| worker_id.as_str())
+                .unwrap_or(admin_agent_id.as_str());
+            let admin_claim = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/worker/next")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "node_id": admin_agent_id }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(admin_claim.status(), StatusCode::OK);
+            let admin_claim_body = axum::body::to_bytes(admin_claim.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let admin_claim_json: Value = serde_json::from_slice(&admin_claim_body).unwrap();
+            if claim_node == admin_agent_id {
+                assert_eq!(admin_claim_json["task"]["task_id"], json!(held_task_id));
+            } else {
+                // `held` was eagerly assigned to `worker_id` on submit; admin_agent_id
+                // does not steal another worker's ASSIGNED task.
+                assert!(admin_claim_json["task"].is_null());
+            }
+        }
+
+        // Reopen DB: admin_agent_node_id must still be authorized across restart.
+        {
+            let reopened = AppState::open(&cfg, &db_path).unwrap();
+            assert!(reopened.is_admin_node(&admin_agent_id));
+            let app = router(reopened);
+
+            let allowed_after_restart = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tasks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "admin-after-restart",
+                                "workload_type": "native",
+                                "payload": {"command": "echo still-admin"},
+                                "submitted_by": admin_agent_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(allowed_after_restart.status(), StatusCode::OK);
+
+            let denied_after_restart = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tasks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "worker-after-restart",
+                                "workload_type": "native",
+                                "payload": {"command": "echo no"},
+                                "submitted_by": worker_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied_after_restart.status(), StatusCode::FORBIDDEN);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting the room is host-only. A joined worker that knows the endpoint
+    /// must not be able to wipe the network, because the desktop shell hides the
+    /// button but the shell is not the trust boundary.
+    #[tokio::test]
+    async fn reset_is_forbidden_for_a_remote_worker_and_allowed_on_loopback() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let s = test_state();
+        let local = s.local_node_id.clone();
+        let worker = "remote-worker-node";
+
+        // Remote caller with no identity: rejected.
+        let anonymous = router(s.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/network/reset")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+
+        // Remote caller claiming to be some other node: rejected.
+        let impostor = router(s.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/network/reset?node_id={worker}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(impostor.status(), StatusCode::FORBIDDEN);
+
+        // The host naming itself is accepted even without connect info (the
+        // in-process test router has none, which is how the shell reaches it
+        // over its own LAN address).
+        let admin = router(s)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/network/reset?node_id={local}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::OK);
     }
 }

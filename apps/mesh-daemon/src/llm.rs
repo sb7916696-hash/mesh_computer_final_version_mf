@@ -569,73 +569,336 @@ pub async fn sync_harness(cfg: &LlmConfig) -> (bool, String) {
     }
 }
 
-/// One chat completion against the configured endpoint.
+/// Locate a `llama.cpp` executable (`llama-server.exe` or `llama-completion.exe`)
+/// from PATH or common WinGet / install locations.
+pub fn find_llama_binary(exe_name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let pkgs = PathBuf::from(local_app).join("Microsoft/WinGet/Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("ggml.llamacpp") {
+                        let cand = entry.path().join(exe_name);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discover local `.gguf` model files in standard model folders (shallow depth <= 2).
+pub fn discover_local_gguf_models() -> Vec<(String, PathBuf)> {
+    let mut dirs = Vec::new();
+    for fixed in ["D:\\models", "C:\\models"] {
+        let p = PathBuf::from(fixed);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let h = PathBuf::from(home);
+        for sub in ["models", ".mesh/models", ".ollama/models"] {
+            let p = h.join(sub);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        collect_gguf_shallow(&dir, 0, &mut out);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn collect_gguf_shallow(dir: &std::path::Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_gguf_shallow(&path, depth + 1, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                out.push((name.to_string(), path));
+            }
+        }
+    }
+}
+
+fn pick_best_gguf(wanted: &str, available: &[(String, PathBuf)]) -> Option<(String, PathBuf)> {
+    if available.is_empty() {
+        return None;
+    }
+    let w = wanted.trim().to_ascii_lowercase();
+    if !w.is_empty() {
+        if let Some(found) = available
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase() == w || name.to_ascii_lowercase().contains(&w))
+        {
+            return Some(found.clone());
+        }
+        // Match first token (e.g. "llama" / "qwen" / "botpsy")
+        let token = w.split(['-', '_', ':', '.']).next().unwrap_or("");
+        if token.len() >= 3 {
+            if let Some(found) = available
+                .iter()
+                .find(|(name, _)| name.to_ascii_lowercase().contains(token))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    // Prefer compact fast models when no specific match found
+    available
+        .iter()
+        .min_by_key(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(u64::MAX))
+        .cloned()
+}
+
+/// Start `llama-server` on `0.0.0.0:11434` if installed with a local `.gguf` and
+/// nothing is currently serving `127.0.0.1:11434`.
+pub async fn ensure_local_llama_server_running(wanted_model: Option<&str>) -> Option<(String, String)> {
+    let probe = probe_endpoint(DEFAULT_ENDPOINT, None).await;
+    if probe.reachable && !probe.models.is_empty() {
+        return Some((DEFAULT_ENDPOINT.to_string(), probe.models[0].id.clone()));
+    }
+    let server_bin = find_llama_binary(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })?;
+    let models = discover_local_gguf_models();
+    let (model_name, model_path) = pick_best_gguf(wanted_model.unwrap_or(""), &models)?;
+
+    let mut cmd = std::process::Command::new(&server_bin);
+    cmd.args([
+        "-m",
+        model_path.to_string_lossy().as_ref(),
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "11434",
+        "-c",
+        "2048",
+        "-ngl",
+        "99",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    if cmd.spawn().is_err() {
+        return None;
+    }
+
+    for _ in 0..24 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let p = probe_endpoint(DEFAULT_ENDPOINT, None).await;
+        if p.reachable && !p.models.is_empty() {
+            tracing::info!(model = %model_name, endpoint = DEFAULT_ENDPOINT, "started local llama-server automatically");
+            return Some((DEFAULT_ENDPOINT.to_string(), p.models[0].id.clone()));
+        }
+    }
+    None
+}
+
+/// One chat completion against the configured endpoint, auto-falling back to
+/// discovered local/LAN OpenAI endpoints, auto-starting `llama-server`, or
+/// invoking `llama-completion` directly if a `.gguf` model exists on disk.
 pub async fn chat(prompt: &str, model: Option<&str>, max_tokens: u32) -> Result<Value> {
+    chat_with_endpoints(prompt, model, max_tokens, &[]).await
+}
+
+pub async fn chat_with_endpoints(
+    prompt: &str,
+    model: Option<&str>,
+    max_tokens: u32,
+    extra_endpoints: &[String],
+) -> Result<Value> {
     let cfg = load();
-    let model = model
+    let requested_model = model
         .filter(|m| !m.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| cfg.model.clone());
 
-    let body = json!({
-        "model": model,
-        "messages": [{ "role": "user", "content": prompt }],
-        "max_tokens": max_tokens,
-        "temperature": 0.2,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
-
-    let mut req = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?
-        .post(format!("{}/chat/completions", cfg.base_v1()))
-        .json(&body);
-    if let Some(key) = cfg.api_key.as_deref() {
-        req = req.bearer_auth(key);
+    let mut candidates: Vec<String> = vec![cfg.endpoint.clone()];
+    for ep in extra_endpoints {
+        let norm = normalize_base(ep);
+        if !norm.is_empty() && !candidates.contains(&norm) {
+            candidates.push(norm);
+        }
+    }
+    for default_ep in discovery_targets(&cfg) {
+        if !candidates.contains(&default_ep) {
+            candidates.push(default_ep);
+        }
     }
 
-    let resp = req.send().await.with_context(|| {
-        format!(
-            "no LLM at {} - start llama-server or set the endpoint in Settings",
-            cfg.endpoint
-        )
-    })?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "LLM at {} returned HTTP {}: {}",
-            cfg.endpoint,
-            status.as_u16(),
-            truncate(&text, 300)
-        ));
+    // Pick the first reachable OpenAI-compatible LLM server.
+    let mut chosen: Option<(String, Option<String>, String)> = None;
+    for ep in &candidates {
+        let key = if *ep == cfg.endpoint {
+            cfg.api_key.clone()
+        } else {
+            None
+        };
+        let probe = probe_endpoint(ep, key.as_deref()).await;
+        if probe.reachable {
+            let active_model = if probe.models.iter().any(|m| m.id == requested_model) {
+                requested_model.clone()
+            } else if let Some(first) = probe.models.first() {
+                first.id.clone()
+            } else {
+                requested_model.clone()
+            };
+            chosen = Some((ep.clone(), key, active_model));
+            break;
+        }
     }
-    let parsed: Value = serde_json::from_str(&text)
-        .with_context(|| format!("LLM returned invalid JSON: {}", truncate(&text, 300)))?;
 
-    let message = parsed
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"));
-    let content = message
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let reasoning = message
-        .and_then(|m| m.get("reasoning_content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let answer = if content.trim().is_empty() { reasoning } else { content };
+    // If no endpoint is running yet, try starting local llama-server with a discovered .gguf.
+    if chosen.is_none() {
+        if let Some((ep, active_model)) = ensure_local_llama_server_running(Some(&requested_model)).await {
+            chosen = Some((ep, None, active_model));
+        }
+    }
 
-    Ok(json!({
-        "response": answer,
-        "model": parsed.get("model").cloned().unwrap_or(Value::String(model)),
-        "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
-        "endpoint": cfg.endpoint,
-        "reasoning_only": content.trim().is_empty() && !reasoning.trim().is_empty(),
-    }))
+    if let Some((base_ep, api_key, active_model)) = chosen {
+        let body = json!({
+            "model": active_model,
+            "messages": [{ "role": "user", "content": prompt }],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+            "stream": false,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+
+        let base_v1 = format!("{}/v1", base_ep.trim_end_matches('/'));
+        let mut req = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()?
+            .post(format!("{base_v1}/chat/completions"))
+            .json(&body);
+        if let Some(key) = api_key.as_deref() {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req.send().await.with_context(|| {
+            format!(
+                "no LLM at {base_ep} - start llama-server or set the endpoint in Settings"
+            )
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "LLM at {base_ep} returned HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 300)
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .with_context(|| format!("LLM returned invalid JSON: {}", truncate(&text, 300)))?;
+
+        let message = parsed
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("message"));
+        let content = message
+            .and_then(|m| m.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let reasoning = message
+            .and_then(|m| m.get("reasoning_content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let answer = if content.trim().is_empty() { reasoning } else { content };
+
+        return Ok(json!({
+            "response": answer,
+            "model": parsed.get("model").cloned().unwrap_or(Value::String(active_model)),
+            "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
+            "endpoint": base_ep,
+            "reasoning_only": content.trim().is_empty() && !reasoning.trim().is_empty(),
+        }));
+    }
+
+    // Final local fallback: direct one-shot execution via `llama-completion` / `llama-cli`.
+    if let Some(cli) = find_llama_binary(if cfg!(windows) { "llama-completion.exe" } else { "llama-completion" })
+        .or_else(|| find_llama_binary(if cfg!(windows) { "llama-cli.exe" } else { "llama-cli" }))
+    {
+        let models = discover_local_gguf_models();
+        if let Some((model_name, model_path)) = pick_best_gguf(&requested_model, &models) {
+            let mut cmd = tokio::process::Command::new(&cli);
+            cmd.args([
+                "-m",
+                model_path.to_string_lossy().as_ref(),
+                "-ngl",
+                "99",
+                "-c",
+                "2048",
+                "-n",
+                &max_tokens.to_string(),
+                "--temp",
+                "0.2",
+                "-no-cnv",
+                "-p",
+                prompt,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(json!({
+                        "response": text,
+                        "model": model_name,
+                        "usage": Value::Null,
+                        "endpoint": "local-llama-completion",
+                        "reasoning_only": false,
+                    }));
+                }
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "no LLM at {} (or peer LAN endpoints) and no local .gguf model/server found",
+        cfg.endpoint
+    ))
 }
 
 fn truncate(s: &str, max: usize) -> String {

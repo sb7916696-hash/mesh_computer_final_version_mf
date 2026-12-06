@@ -285,6 +285,53 @@ pub async fn cancel(global: &GlobalArgs, task_id: &str) -> Result<u8, CliError> 
     Ok(EXIT_OK)
 }
 
+#[derive(Args, Debug, Default)]
+pub struct PanicArgs {
+    /// Optional reason recorded in the agent's safety audit log
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+
+    /// Print the agent's raw JSON response instead of a summary line
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub async fn panic(global: &GlobalArgs, args: PanicArgs) -> Result<u8, CliError> {
+    let agent = AgentClient::connect(global)?;
+    let payload = match args
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(reason) => serde_json::json!({ "reason": reason }),
+        None => serde_json::json!({}),
+    };
+    let value = agent
+        .post_json("/v1/panic", &payload)
+        .await
+        .map_err(|error| agent.http_err(error))?;
+
+    if args.json {
+        let pretty = serde_json::to_string_pretty(&value).map_err(|error| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("cannot format the panic response: {error}"),
+            )
+        })?;
+        println!("{pretty}");
+        return Ok(EXIT_OK);
+    }
+
+    let mode = first_text(&value, &[&["mode"]]).unwrap_or_else(|| "panic".to_string());
+    let cancelled = value
+        .get("cancelled_tasks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    println!("panic engaged: mode={mode}, observe_only=true, cancelled_tasks={cancelled}");
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +398,68 @@ mod tests {
         assert_eq!(task_entries(&json!([{"task_id": "a"}])).len(), 1);
         assert_eq!(task_entries(&json!({"tasks": [{"task_id": "a"}, {}]})).len(), 2);
         assert!(task_entries(&json!({"unexpected": true})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn panic_posts_to_v1_panic_with_bearer_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-cli-panic-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("identity.json"),
+            r#"{"node_id":"node-test","control_token":"panic-token"}"#,
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"ok":true,"mode":"panic","paused":true,"panic":true,"observe_only":true,"cancelled_tasks":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            req
+        });
+
+        let global = GlobalArgs {
+            data_dir: Some(dir.clone()),
+            port: Some(port),
+        };
+        let code = panic(
+            &global,
+            PanicArgs {
+                reason: Some("cli test".into()),
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+
+        let req = server.await.unwrap();
+        assert!(req.starts_with("POST /v1/panic "), "got: {req}");
+        assert!(req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer panic-token"));
+        assert!(req.contains("\"reason\":\"cli test\""));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

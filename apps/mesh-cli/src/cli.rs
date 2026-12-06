@@ -146,4 +146,35 @@ mod tests {
         assert!(Cli::try_parse_from(["mesh", "run", "--memory-mb", "-1", "--", "true"]).is_err());
         assert!(Cli::try_parse_from(["mesh", "run", "--cpus", "many", "--", "true"]).is_err());
     }
+
+    #[test]
+    fn panic_subcommand_parses_with_optional_reason_and_json() {
+        let plain = Cli::try_parse_from(["mesh", "panic"]).expect("panic parses");
+        match plain.command {
+            Commands::Panic(args) => {
+                assert!(args.reason.is_none());
+                assert!(!args.json);
+            }
+            other => panic!("expected panic, got {other:?}"),
+        }
+
+        let with_flags = Cli::try_parse_from([
+            "mesh",
+            "--port",
+            "9797",
+            "panic",
+            "--reason",
+            "manual abort",
+            "--json",
+        ])
+        .expect("panic with flags parses");
+        assert_eq!(with_flags.global.port, Some(9797));
+        match with_flags.command {
+            Commands::Panic(args) => {
+                assert_eq!(args.reason.as_deref(), Some("manual abort"));
+                assert!(args.json);
+            }
+            other => panic!("expected panic, got {other:?}"),
+        }
+    }
 }

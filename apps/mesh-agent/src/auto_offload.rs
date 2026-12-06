@@ -1,0 +1,526 @@
+//! Always-on process observation, classification, Freeze-Decide-Resume, and
+//! automatic offloading / local relief for `mesh-agent`.
+//!
+//! When `auto_offload.enabled` is true, this supervisor watches newly started
+//! processes on the host (via ETW `MeshProcWatch` when elevated, plus a fast
+//! `sysinfo` process-table diff so it also works unelevated), classifies them
+//! with `mesh-classifier`, and when local headroom is exhausted (or system
+//! memory/CPU pressure exceeds policy reserves), freezes the process within the
+//! dead-man budget and either:
+//! - Terminates & restarts it remotely via `offload::prepare` + `offload::execute`
+//!   if it is `Restartable` (Class A1/A2) and a coordinator is connected, or
+//! - Thaws it and applies the `mesh-winplat::governor` relief ladder (EcoQoS,
+//!   `BelowNormal` priority, working-set trim).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_classifier::{classify, ClassifyInput};
+use mesh_types::v2::{DecisionAction, ReasonCode};
+use mesh_types::{
+    AdmissionOutcome, Restartability, TaskClass, WorkloadType,
+};
+use mesh_winplat::governor::{
+    freeze_process_with_deadman, set_process_eco_qos, set_process_priority, trim_working_set,
+    FreezeOutcome, ReliefPriority,
+};
+use mesh_winplat::watcher::MeshProcWatch;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use tokio::sync::watch;
+
+use crate::config::AgentConfig;
+use crate::control::{
+    evaluate_decision, ControlState, CoverageStrategy, DecisionLogEntry, RunRequest,
+};
+use crate::offload;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Minimum resident memory (64 MiB) before a newly launched process is evaluated
+/// for automatic offload/relief, unless system is already under memory pressure.
+const HEAVY_RSS_BYTES: u64 = 64 * 1024 * 1024;
+/// Extra safety: never intercept Mesh's own binaries, shells/IDEs, or OS hosts.
+const SELF_PROTECTED_EXES: &[&str] = &[
+    "mesh-agent.exe",
+    "mesh-daemon.exe",
+    "mesh-desktop.exe",
+    "mesh-launch.exe",
+    "mesh.exe",
+    "antigravity.exe",
+    "language_server.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "taskkill.exe",
+    "tasklist.exe",
+    "netsh.exe",
+    "sc.exe",
+    "reg.exe",
+    "timeout.exe",
+    "ping.exe",
+    "arp.exe",
+    "ipconfig.exe",
+    "wmic.exe",
+    "findstr.exe",
+    "where.exe",
+    "msiexec.exe",
+    "unins000.exe",
+    "git.exe",
+    "ssh.exe",
+    "dllhost.exe",
+    "rundll32.exe",
+    "svchost.exe",
+    "backgroundtaskhost.exe",
+    "searchprotocolhost.exe",
+    "smartscreen.exe",
+    "taskmgr.exe",
+];
+
+const PROTECTED_PARENTS: &[&str] = &[
+    "antigravity.exe",
+    "language_server.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+];
+
+/// Returns `true` if `exe_name` is a protected/host/IDE/OS utility process
+/// that the background watcher must never freeze or terminate.
+pub fn is_protected_host_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    SELF_PROTECTED_EXES.iter().any(|p| *p == lower)
+}
+
+/// Returns `true` if the command line or working directory belongs to an IDE,
+/// MCP plugin server, browser extension, or system/AppData internal runtime.
+pub fn is_internal_runtime_context(cmd_args: &[String], cwd: Option<&Path>) -> bool {
+    let cwd_lower = cwd
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let check_str = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        let is_temp = l.contains("\\appdata\\local\\temp");
+        l.contains(".gemini")
+            || (!is_temp && l.contains("\\appdata\\"))
+            || l.contains("\\program files")
+            || l.contains("\\windows\\")
+            || l.contains("node_modules")
+            || l.contains("mcp_proxy")
+            || l.contains("mcp/dist")
+            || l.contains("mcp\\dist")
+            || l.contains("--mode=visualization")
+            || l.contains("vscode")
+            || l.contains("antigravity")
+    };
+    if check_str(&cwd_lower) {
+        return true;
+    }
+    // Check arguments (skip argv[0], which is the executable path itself and may live
+    // under `C:\Program Files\WindowsApps\` for Python/Winget tools).
+    cmd_args.iter().skip(1).any(|a| check_str(a))
+}
+
+/// Returns `true` if the command looks like an interactive shell/REPL rather
+/// than a restartable script/batch workload.
+pub fn extract_restartable_run_request(
+    exe_path: &Path,
+    cmd_args: &[String],
+    cwd: Option<&Path>,
+    rss_bytes: u64,
+) -> Option<RunRequest> {
+    let exe_name = exe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let program = if exe_name.starts_with("python") {
+        "python".to_string()
+    } else if exe_name == "ffmpeg.exe" {
+        "ffmpeg".to_string()
+    } else if exe_name == "blender.exe" {
+        "blender".to_string()
+    } else if exe_name == "node.exe" {
+        "node".to_string()
+    } else if exe_name == "rustc.exe" {
+        "rustc".to_string()
+    } else if exe_name == "cargo.exe" {
+        "cargo".to_string()
+    } else {
+        exe_path.to_string_lossy().to_string()
+    };
+
+    let args: Vec<String> = if cmd_args.len() > 1 {
+        cmd_args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    // For interpreters (python/node), require a script or -c/-m argument so we
+    // never hijack an interactive REPL.
+    if exe_name.starts_with("python") || exe_name == "node.exe" {
+        if args.is_empty() {
+            return None;
+        }
+        let has_target = args.iter().any(|a| {
+            !a.starts_with('-')
+                || a == "-c"
+                || a == "-m"
+                || a.ends_with(".py")
+                || a.ends_with(".js")
+        });
+        if !has_target {
+            return None;
+        }
+    }
+
+    let cwd_dir = cwd
+        .filter(|p| p.exists())
+        .map(|p| p.to_path_buf())
+        .or_else(|| exe_path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(std::env::temp_dir);
+
+    Some(RunRequest {
+        program,
+        args,
+        cwd: cwd_dir.to_string_lossy().to_string(),
+        memory_bytes: Some(rss_bytes.max(256 * 1024 * 1024)),
+        cpu_millis: Some(1_000),
+        ..Default::default()
+    })
+}
+
+/// Start the always-on auto-offload watcher loop.
+pub fn spawn(
+    config: Arc<AgentConfig>,
+    state: ControlState,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if !config.auto_offload.enabled {
+            tracing::info!("auto_offload disabled in configuration");
+            return;
+        }
+
+        // Reconcile stale IFEO keys at startup if not joined to a room.
+        if config.coordinator_url.is_none() {
+            let root = mesh_winplat::ifeo::IfeoRoot::production_hklm();
+            let _ = mesh_winplat::ifeo::reconcile_ifeo_on_startup(&root, false, &[]);
+        }
+
+        let etw_watch = MeshProcWatch::start_or_degrade("MeshProcWatch", None);
+        tracing::info!(
+            mode = ?etw_watch.mode(),
+            launch_window_ms = config.auto_offload.launch_window_ms,
+            "always-on auto-offload watcher started"
+        );
+
+        let mut sys = System::new();
+        let refresh_kind = ProcessRefreshKind::new()
+            .with_memory()
+            .with_cpu()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_cwd(UpdateKind::OnlyIfNotSet);
+
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+
+        // Seed existing PIDs so we don't kill pre-existing apps on agent startup.
+        let self_pid = std::process::id();
+        let mut seen_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+        let mut relieved_pids: HashSet<u32> = HashSet::new();
+        let mut first_seen_ms: HashMap<u32, i64> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *shutdown.borrow() {
+                break;
+            }
+
+            // Respect safe-mode pause / panic.
+            let safety = state.runtime.safety_state();
+            if safety.observe_only {
+                continue;
+            }
+
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+
+            // Prune exited PIDs.
+            let live_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+            seen_pids.retain(|pid| live_pids.contains(pid));
+            relieved_pids.retain(|pid| live_pids.contains(pid));
+            first_seen_ms.retain(|pid, _| live_pids.contains(pid));
+
+            let caps = state.runtime.capabilities().await;
+            let policy = state.policy.read().await.clone();
+            let avail_mem = caps.memory.available_bytes;
+            let under_mem_pressure = avail_mem <= policy.reserve_memory_bytes;
+            let under_cpu_pressure = caps.cpu.utilization_percent >= policy.reserve_cpu_percent;
+            let system_struggling = under_mem_pressure || under_cpu_pressure;
+
+            // Collect candidate PIDs to evaluate (newly launched or heavy un-relieved).
+            let mut candidates: Vec<(u32, PathBuf, Vec<String>, Option<PathBuf>, u64)> = Vec::new();
+            for (pid_obj, proc_info) in sys.processes() {
+                let pid = pid_obj.as_u32();
+                if pid == 0 || pid == 4 || pid == self_pid {
+                    continue;
+                }
+                if proc_info.parent().map(|p| p.as_u32()) == Some(self_pid) {
+                    continue;
+                }
+                // Never touch child processes of the IDE, browsers, or language servers.
+                if let Some(ppid) = proc_info.parent() {
+                    if let Some(parent_proc) = sys.process(ppid) {
+                        let parent_name = parent_proc.name().to_string_lossy().to_ascii_lowercase();
+                        if PROTECTED_PARENTS.iter().any(|p| *p == parent_name) {
+                            continue;
+                        }
+                    }
+                }
+                let Some(exe_path) = proc_info.exe() else {
+                    continue;
+                };
+                let exe_name = exe_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if exe_name.is_empty() || is_protected_host_exe(&exe_name) {
+                    continue;
+                }
+                let cmd_check: Vec<String> = proc_info
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .collect();
+                if is_internal_runtime_context(&cmd_check, proc_info.cwd()) {
+                    continue;
+                }
+
+                let is_new = seen_pids.insert(pid);
+                if is_new {
+                    first_seen_ms.insert(pid, now_ms);
+                }
+
+                if relieved_pids.contains(&pid) {
+                    continue;
+                }
+
+                let rss = proc_info.memory();
+                let in_launch_window = first_seen_ms
+                    .get(&pid)
+                    .is_some_and(|t| now_ms - *t <= config.auto_offload.launch_window_ms as i64);
+
+                // Evaluate if newly launched inside window while system struggles, or if heavy.
+                if (is_new || in_launch_window) && (system_struggling || rss >= HEAVY_RSS_BYTES) {
+                    let cmd: Vec<String> = proc_info
+                        .cmd()
+                        .iter()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .collect();
+                    let cwd = proc_info.cwd().map(|p| p.to_path_buf());
+                    candidates.push((pid, exe_path.to_path_buf(), cmd, cwd, rss));
+                }
+            }
+
+            for (pid, exe_path, cmd, cwd, rss) in candidates {
+                let exe_name = exe_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let args = if cmd.len() > 1 {
+                    cmd[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let mut input = ClassifyInput::for_exe(&exe_name).with_args(args);
+                input.exe_path = Some(exe_path.to_string_lossy().to_string());
+                input.try_populate_pe_from_disk();
+                let class_res = classify(&input);
+
+                // Never touch Class D (OS, security, anti-cheat, protected).
+                if class_res.class == TaskClass::D || class_res.restartability == Restartability::Pinned
+                {
+                    relieved_pids.insert(pid);
+                    continue;
+                }
+
+                // Only act if system is struggling or process exceeds headroom.
+                let headroom = avail_mem.saturating_sub(policy.reserve_memory_bytes);
+                if !system_struggling && rss <= headroom {
+                    continue;
+                }
+
+                relieved_pids.insert(pid);
+
+                // Freeze-Decide-Resume within dead-man budget.
+                let deadman = Duration::from_millis(config.decision.deadman_ms.clamp(500, 2500));
+                let freeze_guard = match freeze_process_with_deadman(pid, false, deadman) {
+                    Ok(FreezeOutcome::Frozen(guard)) => Some(guard),
+                    Ok(FreezeOutcome::AbortedOverBudget { .. }) => None,
+                    Err(_) => None,
+                };
+
+                let task_id = format!("auto-{}", uuid::Uuid::new_v4().simple());
+                let can_restart_remote = class_res.restartability == Restartability::Restartable
+                    && state.coordinator.is_some()
+                    && state.runtime.registered();
+
+                if can_restart_remote {
+                    if let Some(req) =
+                        extract_restartable_run_request(&exe_path, &cmd, cwd.as_deref(), rss)
+                    {
+                        let (prepared, decision, _v2, _strategy, log_entry) =
+                            evaluate_decision(&state, &task_id, &req, now_ms, false).await;
+
+                        if decision.outcome == AdmissionOutcome::Offload {
+                            if let (Some(coordinator), Ok(plan)) = (
+                                state.coordinator.clone(),
+                                offload::prepare(&state.config, &task_id, &req, &prepared, &decision),
+                            ) {
+                                // Terminate local process before dispatching remotely.
+                                let killed = sys
+                                    .process(sysinfo::Pid::from_u32(pid))
+                                    .is_some_and(|p| p.kill());
+                                if killed {
+                                    drop(freeze_guard);
+                                    state.runtime.record_decision(log_entry);
+                                    tracing::info!(
+                                        pid,
+                                        exe = %exe_name,
+                                        task = %task_id,
+                                        "auto-offloaded struggling local process to mesh"
+                                    );
+                                    let job = offload::OffloadJob {
+                                        coordinator,
+                                        config: state.config.clone(),
+                                        task_id: task_id.clone(),
+                                        cwd: PathBuf::from(&req.cwd),
+                                        plan,
+                                        decision,
+                                    };
+                                    let outbox = state.runtime.outbox();
+                                    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+                                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                                    tokio::spawn(async move {
+                                        let _keep_cancel = cancel_tx;
+                                        let drain = tokio::spawn(async move {
+                                            while rx.recv().await.is_some() {}
+                                        });
+                                        let report =
+                                            offload::execute(job, tx, cancel_rx, outbox).await;
+                                        let _ = drain.await;
+                                        tracing::info!(
+                                            task = %report.remote_task_id,
+                                            state = %report.state,
+                                            device = ?report.device,
+                                            "auto-offloaded external process finished"
+                                        );
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Not restartable or no peer available: thaw immediately and apply local relief.
+                if let Some(guard) = freeze_guard {
+                    let _ = guard.thaw();
+                }
+                let _ = set_process_priority(pid, ReliefPriority::BelowNormal);
+                let _ = set_process_eco_qos(pid, true);
+                if under_mem_pressure {
+                    let _ = trim_working_set(pid);
+                }
+
+                let reason = format!(
+                    "Applied local relief (EcoQoS + BelowNormal) to `{exe_name}` (pid {pid}, rss {} MiB) under system pressure",
+                    rss / (1024 * 1024)
+                );
+                let wl = match class_res.class {
+                    TaskClass::B => WorkloadType::Llm,
+                    TaskClass::C => WorkloadType::RemoteSession,
+                    _ => WorkloadType::Native,
+                };
+                state.runtime.record_decision(DecisionLogEntry {
+                    seq: 0,
+                    timestamp_ms: now_ms,
+                    task_id,
+                    program: exe_name,
+                    workload_type: wl,
+                    outcome: AdmissionOutcome::RunLocal,
+                    action: DecisionAction::Relief,
+                    strategy: CoverageStrategy::Relief,
+                    constraint: Some(if under_mem_pressure { "memory" } else { "cpu" }.into()),
+                    reason: reason.clone(),
+                    explanation: reason.clone(),
+                    reasons: vec![ReasonCode {
+                        code: "LOCAL_RELIEF_APPLIED".to_string(),
+                        message: reason,
+                    }],
+                    observe_only: false,
+                    dry_run: false,
+                });
+            }
+        }
+
+        let _ = etw_watch.stop();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_host_exes_are_never_intercepted() {
+        assert!(is_protected_host_exe("mesh-agent.exe"));
+        assert!(is_protected_host_exe("Antigravity.exe"));
+        assert!(is_protected_host_exe("powershell.exe"));
+        assert!(!is_protected_host_exe("python.exe"));
+        assert!(!is_protected_host_exe("ffmpeg.exe"));
+        assert!(is_protected_host_exe("taskkill.exe"));
+        assert!(is_internal_runtime_context(
+            &["node.exe".into(), "mcp/dist/index.js".into(), "--mode=visualization".into()],
+            Some(Path::new(r"C:\Users\u\.gemini\config\plugins\foo")),
+        ));
+        assert!(!is_internal_runtime_context(
+            &["python.exe".into(), "heavy.py".into()],
+            Some(Path::new(r"C:\Users\u\AppData\Local\Temp\mesh-work")),
+        ));
+    }
+
+    #[test]
+    fn extracts_restartable_python_script_and_skips_repl() {
+        let py = Path::new(r"C:\Python314\python.exe");
+        // Interactive REPL (no script/args) -> None
+        assert!(extract_restartable_run_request(py, &["python.exe".into()], None, 512).is_none());
+        // Script -> Some(RunRequest)
+        let req = extract_restartable_run_request(
+            py,
+            &["python.exe".into(), "heavy.py".into()],
+            None,
+            512 * 1024 * 1024,
+        )
+        .expect("should build RunRequest");
+        assert_eq!(req.args, vec!["heavy.py"]);
+        assert_eq!(req.memory_bytes, Some(512 * 1024 * 1024));
+    }
+}

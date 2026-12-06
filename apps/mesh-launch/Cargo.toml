@@ -1,0 +1,20 @@
+﻿[package]
+name = "mesh-launch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-types = { path = "../../crates/mesh-types" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+] }
+
+[dev-dependencies]
+uuid = { workspace = true }

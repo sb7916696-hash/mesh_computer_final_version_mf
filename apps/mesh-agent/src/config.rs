@@ -16,8 +16,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use mesh_types::v2::{
+    AutoOffloadSettings, CasSettings, ContributionSettings, DecisionSettings, ExclusionsSettings,
+    LlmSettings, Reserves, SafetySettings,
+};
 use mesh_types::{AdmissionPolicy, DonationPolicy};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::restore::ConflictPolicy;
 
@@ -58,6 +62,47 @@ pub struct AgentConfig {
     /// What to do when a restored file already exists with different content.
     /// `refuse` is the default: nothing is overwritten behind the caller.
     pub restore_conflict: ConflictPolicy,
+    /// Optional v2 zero-config auto-offload configuration.
+    pub auto_offload: AutoOffloadSettings,
+    /// Optional v2 reserve thresholds.
+    pub reserves: Reserves,
+    /// Optional v2 decision timing and threshold settings.
+    pub decision: DecisionSettings,
+    /// Optional v2 donor contribution settings.
+    pub contribution: ContributionSettings,
+    /// Optional v2 LLM gateway and split settings.
+    pub llm: LlmSettings,
+    /// Optional v2 extra process/path exclusions.
+    pub exclusions: ExclusionsSettings,
+    /// Optional v2 content-addressed storage settings.
+    pub cas: CasSettings,
+    /// Optional v2 safety and fail-open settings.
+    pub safety: SafetySettings,
+}
+
+/// Deserialize a v2 settings block by merging any present JSON keys onto `T::default()`,
+/// so partial v2 blocks in `agent.json` or `settings.json` remain valid and safe.
+fn deserialize_partial_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Serialize + for<'a> Deserialize<'a>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = opt else {
+        return Ok(T::default());
+    };
+    if value.is_null() {
+        return Ok(T::default());
+    }
+    let mut base = serde_json::to_value(T::default()).map_err(serde::de::Error::custom)?;
+    if let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), value.as_object()) {
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        serde_json::from_value(base).map_err(serde::de::Error::custom)
+    } else {
+        serde_json::from_value(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// The persisted subset. `data_dir` is deliberately absent: it is what selects
@@ -75,6 +120,22 @@ struct AgentFile {
     donation: DonationPolicy,
     max_capture_bytes: u64,
     restore_conflict: ConflictPolicy,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    auto_offload: AutoOffloadSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    reserves: Reserves,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    decision: DecisionSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    contribution: ContributionSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    llm: LlmSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    exclusions: ExclusionsSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    cas: CasSettings,
+    #[serde(default, deserialize_with = "deserialize_partial_default")]
+    safety: SafetySettings,
 }
 
 impl Default for AgentFile {
@@ -96,6 +157,14 @@ impl AgentFile {
             donation: config.donation.clone(),
             max_capture_bytes: config.max_capture_bytes,
             restore_conflict: config.restore_conflict,
+            auto_offload: config.auto_offload.clone(),
+            reserves: config.reserves.clone(),
+            decision: config.decision.clone(),
+            contribution: config.contribution.clone(),
+            llm: config.llm.clone(),
+            exclusions: config.exclusions.clone(),
+            cas: config.cas.clone(),
+            safety: config.safety.clone(),
         }
     }
 
@@ -118,6 +187,14 @@ impl AgentFile {
                 self.max_capture_bytes
             },
             restore_conflict: self.restore_conflict,
+            auto_offload: self.auto_offload,
+            reserves: self.reserves,
+            decision: self.decision,
+            contribution: self.contribution,
+            llm: self.llm,
+            exclusions: self.exclusions,
+            cas: self.cas,
+            safety: self.safety,
             data_dir,
         }
     }
@@ -157,13 +234,23 @@ impl AgentConfig {
         let path = Self::path(&data_dir);
 
         let config = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<AgentFile>(&raw)
-                .with_context(|| format!("parsing {}", path.display()))?
-                .into_config(data_dir.clone()),
+            Ok(raw) => Self::from_json_str(data_dir.clone(), &raw)
+                .with_context(|| format!("parsing {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let config = AgentConfig {
-                    data_dir: data_dir.clone(),
-                    ..AgentConfig::default()
+                // Backward-compatible migration: if a v2 `settings.json` exists
+                // beside a missing `agent.json`, seed from it before saving.
+                let settings_path = data_dir.join("settings.json");
+                let config = match std::fs::read_to_string(&settings_path) {
+                    Ok(raw) => Self::from_json_str(data_dir.clone(), &raw)
+                        .with_context(|| format!("parsing {}", settings_path.display()))?,
+                    Err(se) if se.kind() == std::io::ErrorKind::NotFound => AgentConfig {
+                        data_dir: data_dir.clone(),
+                        ..AgentConfig::default()
+                    },
+                    Err(se) => {
+                        return Err(se)
+                            .with_context(|| format!("reading {}", settings_path.display()))
+                    }
                 };
                 config.save()?;
                 tracing::info!(path = %path.display(), "wrote default agent configuration");
@@ -173,6 +260,12 @@ impl AgentConfig {
         };
 
         Ok(config)
+    }
+
+    /// Parse an `agent.json` or `settings.json` payload for `data_dir`.
+    pub fn from_json_str(data_dir: PathBuf, raw: &str) -> Result<Self> {
+        let parsed = serde_json::from_str::<AgentFile>(raw.trim_start_matches('\u{feff}'))?;
+        Ok(parsed.into_config(data_dir))
     }
 
     /// Write the current configuration to `<data_dir>/agent.json`.
@@ -190,6 +283,16 @@ impl AgentConfig {
     /// Reads the existing file (or starts with defaults if absent), replaces
     /// its policy, and writes it back cleanly.
     pub fn persist_policy(data_dir: &std::path::Path, policy: &AdmissionPolicy) -> Result<()> {
+        Self::persist_runtime_settings(data_dir, policy, None, None)
+    }
+
+    /// Persist policy plus optional worker donation flags into `<data_dir>/agent.json`.
+    pub fn persist_runtime_settings(
+        data_dir: &std::path::Path,
+        policy: &AdmissionPolicy,
+        accept_remote_work: Option<bool>,
+        allow_on_battery: Option<bool>,
+    ) -> Result<()> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("creating {}", data_dir.display()))?;
         let path = Self::path(data_dir);
@@ -206,6 +309,23 @@ impl AgentConfig {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         file.policy = policy.clone();
+        if let Some(accept) = accept_remote_work {
+            file.accept_remote_work = accept;
+            file.donation.enabled = accept;
+        }
+        if let Some(bat) = allow_on_battery {
+            file.donation.allow_on_battery = bat;
+            file.policy.allow_on_battery = bat;
+        }
+        // The donation gate is what actually decides whether this device polls
+        // for work, and it is stricter than the admission policy. Without this
+        // the battery floor the user sets was saved to `policy` and silently
+        // ignored, so an allowed laptop on 41% still accepted nothing because
+        // the donation default is 60%.
+        file.donation.min_battery_percent = policy.min_battery_percent;
+        file.donation.allow_when_throttled = policy.allow_when_throttled;
+        file.donation.max_thermal_c = policy.max_thermal_c;
+        file.donation.max_concurrent_tasks = policy.max_concurrent_tasks;
         let raw = serde_json::to_string_pretty(&file)?;
         std::fs::write(&path, raw).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
@@ -253,6 +373,14 @@ impl Default for AgentConfig {
             donation: DonationPolicy::default(),
             max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
             restore_conflict: ConflictPolicy::default(),
+            auto_offload: AutoOffloadSettings::default(),
+            reserves: Reserves::default(),
+            decision: DecisionSettings::default(),
+            contribution: ContributionSettings::default(),
+            llm: LlmSettings::default(),
+            exclusions: ExclusionsSettings::default(),
+            cas: CasSettings::default(),
+            safety: SafetySettings::default(),
         }
     }
 }
@@ -425,5 +553,64 @@ mod tests {
         let config = AgentConfig::load(dir.clone()).unwrap();
         assert_eq!(config.max_capture_bytes, DEFAULT_MAX_CAPTURE_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_sections_default_safely_and_parse_partial_overrides() {
+        let dir = temp_dir("v2-defaults");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Legacy agent.json with no v2 sections at all
+        std::fs::write(
+            AgentConfig::path(&dir),
+            r#"{"display_name":"LegacyBox","control_port":9797}"#,
+        )
+        .unwrap();
+        let cfg = AgentConfig::load(dir.clone()).unwrap();
+        assert_eq!(cfg.control_port, 9797);
+        assert!(cfg.safety.fail_open);
+        assert!(cfg.safety.crash_loop_disable);
+        assert!(cfg.auto_offload.enabled);
+        assert_eq!(cfg.auto_offload.mode, "zero_config");
+        assert_eq!(cfg.decision.short_task_cutoff_s, 5);
+        assert_eq!(cfg.llm.min_split_link_mbps, 300);
+        assert_eq!(cfg.cas.quota_bytes, 20 * 1024 * 1024 * 1024);
+
+        // Partial v2 overrides in settings.json (no agent.json yet)
+        let dir2 = temp_dir("v2-settings");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("settings.json"),
+            r#"{
+                "display_name": "V2Node",
+                "auto_offload": { "enabled": false },
+                "reserves": { "cpu_busy_threshold_percent": 75.0 },
+                "decision": { "gain_min_seconds": 6 },
+                "contribution": { "mode": "always", "max_cpu_percent": 80.0 },
+                "llm": { "gateway_enabled": true, "gateway_port": 11435 },
+                "exclusions": { "extra": ["custom.exe"] },
+                "cas": { "pin_models": false },
+                "safety": { "fail_open": true }
+            }"#,
+        )
+        .unwrap();
+        let cfg2 = AgentConfig::load(dir2.clone()).unwrap();
+        assert_eq!(cfg2.display_name, "V2Node");
+        assert!(!cfg2.auto_offload.enabled);
+        assert_eq!(cfg2.auto_offload.mode, "zero_config");
+        assert_eq!(cfg2.reserves.cpu_busy_threshold_percent, 75.0);
+        assert!(cfg2.reserves.adaptive);
+        assert_eq!(cfg2.decision.gain_min_seconds, 6);
+        assert_eq!(cfg2.decision.deadman_ms, 2000);
+        assert_eq!(cfg2.contribution.mode, mesh_types::v2::ContributionMode::Always);
+        assert_eq!(cfg2.contribution.max_cpu_percent, 80.0);
+        assert!(cfg2.llm.gateway_enabled);
+        assert_eq!(cfg2.llm.gateway_port, 11435);
+        assert_eq!(cfg2.exclusions.extra, vec!["custom.exe".to_string()]);
+        assert!(!cfg2.cas.pin_models);
+        assert!(cfg2.safety.fail_open);
+        assert!(cfg2.safety.crash_loop_disable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

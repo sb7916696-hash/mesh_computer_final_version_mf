@@ -284,7 +284,7 @@ pub async fn run(payload: &Value, timeout_ms: u64) -> Result<HarnessExecution, S
     }
 
     let started = Instant::now();
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to start node: {e}"))?;
 

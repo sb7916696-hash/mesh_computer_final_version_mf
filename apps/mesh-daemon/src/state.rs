@@ -29,6 +29,17 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// its process is visibly stale.
 const LEASE_DURATION_MS: i64 = 120_000;
 
+/// How recently a worker must have asked for work to be considered schedulable.
+/// Agents poll once a second, so this tolerates several missed polls without
+/// declaring a healthy worker dead.
+const POLL_LIVENESS_MS: i64 = 15_000;
+
+/// A task that was placed on a device which then stopped polling is handed back
+/// to the queue instead of waiting forever for a worker that will never claim
+/// it. Kept well above the poll liveness window so a brief stall is not
+/// mistaken for an abandoned assignment.
+const ASSIGNED_STALL_MS: i64 = 45_000;
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -37,15 +48,20 @@ fn new_id(prefix: &str) -> String {
     format!("{}-{}", prefix, uuid::Uuid::new_v4().simple())
 }
 
+/// A room always has one coordinator and any number of workers, so the default
+/// is MULTIPLE. SINGLE (administrator-only submission) is still accepted for a
+/// deliberate locked-down room, but it must never be the default: under SINGLE a
+/// worker cannot submit its own work, so nothing can be offloaded back to the
+/// host.
 fn default_network_mode() -> String {
-    "SINGLE".to_string()
+    "MULTIPLE".to_string()
 }
 
 /// Normalise a user supplied network type.
 fn normalize_network_mode(raw: Option<&str>) -> String {
-    match raw.unwrap_or("SINGLE").trim().to_uppercase().as_str() {
-        "MULTIPLE" | "MULTI" | "ALL" => "MULTIPLE".to_string(),
-        _ => "SINGLE".to_string(),
+    match raw.unwrap_or("MULTIPLE").trim().to_uppercase().as_str() {
+        "SINGLE" | "ADMIN" | "ONE" => "SINGLE".to_string(),
+        _ => "MULTIPLE".to_string(),
     }
 }
 
@@ -223,6 +239,11 @@ pub struct NodeEntry {
     pub capabilities: NodeCapabilities,
     pub queue_depth: u32,
     pub rtt_ms: f32,
+    /// Last time this node asked for work. The scheduler only places tasks on
+    /// devices that are actually polling, so a laptop whose donation gate is
+    /// blocking (on battery, throttled, paused) never receives an assignment it
+    /// would silently never run.
+    pub last_poll_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -455,7 +476,9 @@ pub struct CreateNetworkRequest {
     pub room_name: String,
     #[serde(default)]
     pub admin_name: Option<String>,
-    /// "SINGLE" or "MULTIPLE"; defaults to SINGLE (administrator only).
+    #[serde(default)]
+    pub admin_node_id: Option<String>,
+    /// "SINGLE" or "MULTIPLE"; defaults to MULTIPLE so a worker can submit work.
     #[serde(default)]
     pub network_mode: Option<String>,
 }
@@ -508,6 +531,9 @@ pub struct AppState {
     pub last_pairing_code: Mutex<Option<PairingCodeView>>,
     pub scheduler: Scheduler,
     pub local_node_id: String,
+    /// Node IDs on the coordinator host that represent the local administrator
+    /// (for example the resident `mesh-agent` running on the host machine).
+    pub admin_node_ids: RwLock<Vec<String>>,
     /// "SINGLE" (only the administrator submits) or "MULTIPLE" (every device
     /// submits and executes). Persisted in `schema_metadata`.
     pub network_mode: RwLock<String>,
@@ -527,11 +553,15 @@ impl AppState {
         migrate_origin_agent(&store)?;
         // Task files live next to the database, so a backup of the data
         // directory carries the rendered frames and checkpoints with it.
-        let artifacts_root = db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("artifacts");
-        Self::from_store(store, config, artifacts_root)
+        let artifacts_root = match db_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("artifacts"),
+            _ => PathBuf::from("artifacts"),
+        };
+        let state = Self::from_store(store, config, artifacts_root)?;
+        if let Some(agent_id) = read_host_agent_node_id() {
+            state.register_admin_node(&agent_id);
+        }
+        Ok(state)
     }
 
     pub fn open_in_memory(config: &mesh_config::MeshConfig) -> Result<Arc<Self>> {
@@ -555,7 +585,7 @@ impl AppState {
         let cluster_id = read_or_insert_meta(&store, "cluster_id", &new_id("cluster"))?;
         let local_node_id = read_or_insert_meta(&store, "local_node_id", &new_id("node"))?;
         let room_name = read_or_insert_meta(&store, "room_name", "Mesh Room")?;
-        let network_mode = read_or_insert_meta(&store, "network_mode", "SINGLE")?;
+        let network_mode = read_or_insert_meta(&store, "network_mode", default_network_mode().as_str())?;
 
         store
             .execute(
@@ -601,6 +631,8 @@ impl AppState {
                 capabilities: caps.clone(),
                 queue_depth: 0,
                 rtt_ms: 0.0,
+                // The coordinator host is always eligible to run its own work.
+                last_poll_ms: now,
             },
         );
 
@@ -622,9 +654,11 @@ impl AppState {
                 capabilities: caps.clone(),
                 queue_depth: 0,
                 rtt_ms: 0.0,
+                last_poll_ms: now,
             },
         )?;
 
+        let saved_admin_agent = read_meta_opt(&store, "admin_agent_node_id");
         let state = Arc::new(Self {
             store: Mutex::new(store),
             cluster: RwLock::new(ClusterView {
@@ -646,7 +680,16 @@ impl AppState {
             pairing: Mutex::new(mesh_security::PairingManager::new()),
             last_pairing_code: Mutex::new(None),
             scheduler: Scheduler::new(),
-            local_node_id,
+            local_node_id: local_node_id.clone(),
+            admin_node_ids: RwLock::new({
+                let mut ids = vec![local_node_id];
+                if let Some(saved_admin) = saved_admin_agent {
+                    if !saved_admin.trim().is_empty() && !ids.contains(&saved_admin) {
+                        ids.push(saved_admin);
+                    }
+                }
+                ids
+            }),
             network_mode: RwLock::new(network_mode),
             artifacts: crate::artifacts::ArtifactStore::new(artifacts_root),
             started_at_ms: now,
@@ -658,6 +701,25 @@ impl AppState {
     }
 
     // -- cluster ------------------------------------------------------------
+
+    pub fn is_admin_node(&self, node_id: &str) -> bool {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        trimmed == self.local_node_id || self.admin_node_ids.read().unwrap().iter().any(|id| id == trimmed)
+    }
+
+    pub fn register_admin_node(&self, node_id: &str) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut ids = self.admin_node_ids.write().unwrap();
+        if !ids.iter().any(|id| id == trimmed) {
+            ids.push(trimmed.to_string());
+        }
+    }
 
     pub fn cluster_view(&self) -> ClusterView {
         self.refresh_cluster_counts();
@@ -708,6 +770,7 @@ impl AppState {
             capabilities: caps,
             queue_depth: 0,
             rtt_ms: 0.0,
+            last_poll_ms: 0,
         };
 
         persist_node(&self.store.lock().unwrap(), &cluster_id, &entry)?;
@@ -725,26 +788,46 @@ impl AppState {
 
     pub fn heartbeat(&self, req: HeartbeatRequest) -> HeartbeatResponse {
         let now = now_ms();
-        let mut nodes = self.nodes.write().unwrap();
-        if let Some(n) = nodes.get_mut(&req.node_id) {
-            n.last_seen_ms = now;
-            n.status = "online".into();
-            n.rtt_ms = req.rtt_ms;
-            if let Some(caps) = req.capabilities {
-                n.capabilities = caps;
+        let mut refreshed_status = false;
+        let resp = {
+            let mut nodes = self.nodes.write().unwrap();
+            if let Some(n) = nodes.get_mut(&req.node_id) {
+                refreshed_status = n.status != "online";
+                n.last_seen_ms = now;
+                n.status = "online".into();
+                n.rtt_ms = req.rtt_ms;
+                if let Some(caps) = req.capabilities {
+                    if !caps.platform.os_name.is_empty() {
+                        n.os_name = caps.platform.os_name.clone();
+                    }
+                    if !caps.platform.os_version.is_empty() {
+                        n.os_version = caps.platform.os_version.clone();
+                    }
+                    if !caps.platform.architecture.is_empty() {
+                        n.architecture = caps.platform.architecture.clone();
+                    }
+                    if !caps.platform.hostname.is_empty() {
+                        n.hostname = caps.platform.hostname.clone();
+                    }
+                    n.capabilities = caps;
+                }
+                HeartbeatResponse {
+                    ok: true,
+                    server_time_ms: now,
+                    lease_duration_ms: 30_000,
+                }
+            } else {
+                HeartbeatResponse {
+                    ok: false,
+                    server_time_ms: now,
+                    lease_duration_ms: 0,
+                }
             }
-            HeartbeatResponse {
-                ok: true,
-                server_time_ms: now,
-                lease_duration_ms: 30_000,
-            }
-        } else {
-            HeartbeatResponse {
-                ok: false,
-                server_time_ms: now,
-                lease_duration_ms: 0,
-            }
+        };
+        if refreshed_status {
+            self.refresh_cluster_counts();
         }
+        resp
     }
 
     pub fn list_nodes(&self) -> Vec<NodeView> {
@@ -820,7 +903,7 @@ impl AppState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if who != self.local_node_id {
+                if !self.is_admin_node(who) {
                     anyhow::bail!(
                         "this network is in single mode: only the administrator can submit tasks"
                     );
@@ -836,6 +919,12 @@ impl AppState {
             .to_lowercase();
         let priority = parse_priority(req.priority.as_deref());
         let mut payload = req.payload.clone().unwrap_or_else(|| json!({}));
+
+        // Reject a payload no worker could run *before* it is queued. The
+        // executor checks the same thing, but by then the task has been
+        // assigned, taken a lease and burned a worker attempt on an error the
+        // submitter could have been told about immediately.
+        validate_payload(&workload, &payload)?;
 
         // Files the task needs are copied into the store before the task can be
         // claimed, so a worker never sees a task whose inputs are still in
@@ -1097,6 +1186,21 @@ impl AppState {
         // Native tasks only: the browser worker is gone, so nothing is held
         // back for a page to claim.
         let candidates = self.candidates();
+        let non_origin: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.node_id.0 != task.origin_node_id)
+            .cloned()
+            .collect();
+        let candidates = if task
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.outcome == mesh_types::AdmissionOutcome::Offload)
+            && !non_origin.is_empty()
+        {
+            non_origin
+        } else {
+            candidates
+        };
         if candidates.is_empty() {
             if let Some(t) = self.tasks.write().unwrap().get_mut(task_id) {
                 t.plan_reason = Some("waiting for an online worker".into());
@@ -1180,6 +1284,59 @@ impl AppState {
         }
     }
 
+    /// Hand back tasks that sit in `ASSIGNED` on a device which stopped polling.
+    ///
+    /// `claim_next` only accepts `PENDING` or a task assigned to the caller, so
+    /// an assignment to a device that never polls again is a permanent dead end:
+    /// no other worker can take it and the maintenance tick only re-examines
+    /// `PENDING` work. This requeue closes that hole. The attempt/fencing fields
+    /// are left alone so the old worker's late completion is still refused.
+    pub fn requeue_stalled_assignments(&self) -> usize {
+        let now = now_ms();
+        let mut requeued = Vec::new();
+        {
+            let live: HashMap<String, bool> = self
+                .nodes
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(id, n)| (id.clone(), Self::node_is_live(n, now)))
+                .collect();
+            let mut tasks = self.tasks.write().unwrap();
+            for t in tasks.values_mut() {
+                if t.state != "ASSIGNED" {
+                    continue;
+                }
+                let stale_by = t
+                    .started_at_ms
+                    .or(Some(t.created_at_ms))
+                    .map(|since| now - since)
+                    .unwrap_or(0);
+                let node_gone = t
+                    .assigned_node_id
+                    .as_ref()
+                    .map(|id| !live.get(id).copied().unwrap_or(false))
+                    .unwrap_or(true);
+                if node_gone && stale_by >= ASSIGNED_STALL_MS {
+                    t.state = "PENDING".into();
+                    t.assigned_node_id = None;
+                    t.assigned_node_name = None;
+                    t.plan_reason =
+                        Some("previous worker stopped polling; task returned to the queue".into());
+                    requeued.push(t.clone());
+                }
+            }
+        }
+        for t in &requeued {
+            self.persist_task(t);
+            tracing::warn!(
+                task = %t.task_id,
+                "assigned worker went away; task requeued"
+            );
+        }
+        requeued.len()
+    }
+
     /// Try to place every pending task. Called periodically.
     pub fn schedule_pending(&self) -> usize {
         let pending: Vec<String> = self
@@ -1193,12 +1350,29 @@ impl AppState {
         pending.iter().filter(|id| self.try_schedule(id)).count()
     }
 
+    /// A node is a live candidate only while it is online, recently seen, and
+    /// still asking for work.
+    ///
+    /// The poll check is what keeps a device that is *registered but not
+    /// polling* — because its donation gate is blocking it (on battery,
+    /// throttled, paused) — out of the scheduler's candidate set. Without it the
+    /// coordinator assigned work to such a device and, because `ASSIGNED` is
+    /// terminal for the backlog, the task was never run by anyone.
+    fn node_is_live(n: &NodeEntry, now: i64) -> bool {
+        if n.status != "online" || now - n.last_seen_ms >= 30_000 {
+            return false;
+        }
+        // Nodes registered by an older build have no poll timestamp yet. Treat
+        // them as live until they have had a chance to poll once.
+        n.last_poll_ms == 0 || now - n.last_poll_ms < POLL_LIVENESS_MS
+    }
+
     fn candidates(&self) -> Vec<NodeCandidate> {
         let now = now_ms();
         let nodes = self.nodes.read().unwrap();
         nodes
             .values()
-            .filter(|n| n.status == "online" && now - n.last_seen_ms < 30_000 && n.role != "COORDINATOR")
+            .filter(|n| n.role != "COORDINATOR" && Self::node_is_live(n, now))
             .map(|n| {
                 let c = &n.capabilities;
                 let cpu_millis = (c.cpu.logical_cores.max(1) as u64) * 1000;
@@ -1238,13 +1412,25 @@ impl AppState {
     /// claim fences out every earlier attempt: the task gets a fresh attempt id,
     /// lease id and a fencing token that only ever grows.
     pub fn claim_next(&self, node_id: &str) -> Option<TaskAssignment> {
+        // Asking for work *is* the liveness signal the scheduler uses, so it is
+        // recorded before anything else — a poll that finds no task still proves
+        // this device is ready to run one.
+        let now = now_ms();
+        if let Some(n) = self.nodes.write().unwrap().get_mut(node_id) {
+            n.last_poll_ms = now;
+            n.status = "online".into();
+        }
+
         // Read the node registry before the task map: other paths lock nodes
         // first, so this order cannot deadlock.
-        let (caps, node_name) = {
+        let (caps, node_name, other_online) = {
             let nodes = self.nodes.read().unwrap();
+            let other_online = nodes
+                .values()
+                .any(|n| n.node_id != node_id && n.status == "online");
             match nodes.get(node_id) {
-                Some(n) => (n.capabilities.clone(), n.display_name.clone()),
-                None => (NodeCapabilities::default(), node_id.to_string()),
+                Some(n) => (n.capabilities.clone(), n.display_name.clone(), other_online),
+                None => (NodeCapabilities::default(), node_id.to_string(), other_online),
             }
         };
         let single_mode = self.network_mode.read().unwrap().as_str() == "SINGLE";
@@ -1263,7 +1449,16 @@ impl AppState {
                     && t.input_transfer_state != "staging"
                     && node_matches_runtime(&caps, &t.workload_type)
                 {
-                    return !single_mode || t.origin_node_id == self.local_node_id;
+                    if t.admission
+                        .as_ref()
+                        .is_some_and(|a| a.outcome == mesh_types::AdmissionOutcome::Offload)
+                        && t.origin_node_id == node_id
+                    {
+                        if other_online {
+                            return false;
+                        }
+                    }
+                    return !single_mode || self.is_admin_node(&t.origin_node_id);
                 }
                 false
             })
@@ -1281,7 +1476,7 @@ impl AppState {
             if let Some(id) = candidate.clone() {
                 if tasks
                     .get(&id)
-                    .map(|t| t.origin_node_id != self.local_node_id)
+                    .map(|t| !self.is_admin_node(&t.origin_node_id))
                     .unwrap_or(true)
                 {
                     candidate = None;
@@ -1290,7 +1485,6 @@ impl AppState {
         }
         let candidate = candidate?;
 
-        let now = now_ms();
         let t = tasks.get_mut(&candidate)?;
         t.assigned_node_id = Some(node_id.to_string());
         t.assigned_node_name = Some(node_name);
@@ -1706,6 +1900,20 @@ impl AppState {
         };
         *self.network_mode.write().unwrap() = mode.clone();
 
+        if let Some(admin_id) = req
+            .admin_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.register_admin_node(admin_id);
+            let _ = self.store.lock().unwrap().execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('admin_agent_node_id', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                &[&admin_id],
+            );
+        }
+
         // The creator is the administrator: their node owns the network.
         if let Some(name) = req
             .admin_name
@@ -1793,12 +2001,28 @@ impl AppState {
         })
     }
 
-    /// Current network membership for this host.
+    /// Current network membership for this host (or a specific caller node).
     pub fn network_session(&self) -> NetworkSession {
+        self.network_session_for(None)
+    }
+
+    /// Resolve network session while checking whether `caller_node_id` is the
+    /// administrator host or a joined remote worker.
+    pub fn network_session_for(&self, caller_node_id: Option<&str>) -> NetworkSession {
         let cluster = self.cluster_view();
-        let is_admin = cluster.coordinator_node_id == self.local_node_id;
+        let owner_is_local = cluster.coordinator_node_id == self.local_node_id;
+        let caller_is_owner = match caller_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(caller) => self.is_admin_node(caller) || caller == cluster.coordinator_node_id,
+            None => owner_is_local,
+        };
+        let is_admin = owner_is_local && caller_is_owner;
         let pairing_code = if is_admin {
-            self.last_pairing_code.lock().unwrap().clone()
+            let existing = self.last_pairing_code.lock().unwrap().clone();
+            match existing {
+                Some(c) if c.expires_at_ms > now_ms() => Some(c),
+                Some(_) => Some(self.create_pairing_code()),
+                None => None,
+            }
         } else {
             None
         };
@@ -1806,7 +2030,11 @@ impl AppState {
         NetworkSession {
             role: if is_admin { "ADMIN".into() } else { "MEMBER".into() },
             cluster,
-            local_node_id: self.local_node_id.clone(),
+            local_node_id: caller_node_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| self.local_node_id.clone()),
             is_admin,
             network_mode,
             pairing_code,
@@ -1815,7 +2043,10 @@ impl AppState {
 
     /// Reset network configuration: disconnects remote nodes and returns to local standalone mode.
     pub fn reset_network(&self) -> Result<NetworkSession> {
-        let default_mode = "SINGLE".to_string();
+        // Back to standalone, but keep the room's mode at the default: a room
+        // reset is not a request to forbid workers from submitting their own
+        // work, and leaving SINGLE behind here would silently do that.
+        let default_mode = default_network_mode();
         let default_room = "Mesh Room".to_string();
         let cluster_id = {
             let mut c = self.cluster.write().unwrap();
@@ -1824,12 +2055,22 @@ impl AppState {
             c.network_mode = default_mode.clone();
             c.cluster_id.clone()
         };
-        *self.network_mode.write().unwrap() = default_mode;
+        *self.network_mode.write().unwrap() = default_mode.clone();
         {
             let mut nodes = self.nodes.write().unwrap();
             nodes.retain(|id, _| id == &self.local_node_id);
         }
         *self.last_pairing_code.lock().unwrap() = None;
+        {
+            let store = self.store.lock().unwrap();
+            if let Err(e) = store.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('network_mode', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                &[&default_mode],
+            ) {
+                tracing::warn!(error = %e, "could not persist network mode after reset");
+            }
+        }
         tracing::info!(cluster = %cluster_id, "network reset to standalone");
         Ok(self.network_session())
     }
@@ -2208,6 +2449,34 @@ fn non_empty(value: String, fallback: &str) -> String {
     }
 }
 
+fn read_meta_opt(store: &Store, key: &str) -> Option<String> {
+    store
+        .connection()
+        .query_row(
+            "SELECT value FROM schema_metadata WHERE key = ?1",
+            [key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+}
+
+fn read_host_agent_node_id() -> Option<String> {
+    let data_dir = std::env::var_os("MESH_AGENT_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".mesh"))
+        })?;
+    let raw = std::fs::read_to_string(data_dir.join("identity.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn read_or_insert_meta(store: &Store, key: &str, default: &str) -> Result<String> {
     if let Some(v) = store
         .connection()
@@ -2294,6 +2563,46 @@ fn parse_priority(v: Option<&str>) -> PriorityClass {
         "CRITICAL" => PriorityClass::Critical,
         _ => PriorityClass::Normal,
     }
+}
+
+/// Reject a task payload that no worker could execute.
+///
+/// Only shapes that are unambiguously wrong are refused here, because a false
+/// rejection is worse than letting the executor report a clear error. The one
+/// case worth catching early is `native` work that supplies both a whole
+/// `command` string and an `args` array: the executor runs the command and
+/// silently drops the args, so `{"command": "cmd", "args": ["/c", "…"]}` becomes
+/// a bare `cmd` that waits on stdin until the timeout. Catching it at submit
+/// time means the submitter is told immediately instead of a worker burning a
+/// lease and an attempt on it.
+fn validate_payload(workload: &str, payload: &Value) -> anyhow::Result<()> {
+    if workload != "native" {
+        return Ok(());
+    }
+    let has_program = payload
+        .get("program")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.trim().is_empty());
+    if has_program {
+        // `program` wins and its `args` are honoured, so this is fine even when
+        // a `command` is also present.
+        return Ok(());
+    }
+    let has_command = payload
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| !c.trim().is_empty());
+    let has_args = payload
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_command && has_args {
+        anyhow::bail!(
+            "payload.args cannot be combined with payload.command. Send either \
+             {{\"program\": ..., \"args\": [...]}} or a single {{\"command\": \"...\"}} string."
+        );
+    }
+    Ok(())
 }
 
 fn priority_from_u8(v: u8) -> PriorityClass {
@@ -2618,6 +2927,7 @@ mod tests {
             .create_network(CreateNetworkRequest {
                 room_name: "Studio LAN".into(),
                 admin_name: Some("admin-rig".into()),
+                admin_node_id: None,
                 network_mode: None,
             })
             .unwrap();
@@ -2641,6 +2951,7 @@ mod tests {
             .create_network(CreateNetworkRequest {
                 room_name: "Join Test".into(),
                 admin_name: None,
+                admin_node_id: None,
                 network_mode: None,
             })
             .unwrap();
@@ -2977,6 +3288,7 @@ mod tests {
         s.create_network(CreateNetworkRequest {
             room_name: "Mixed".into(),
             admin_name: None,
+            admin_node_id: None,
             network_mode: Some("MULTIPLE".into()),
         })
         .unwrap();
@@ -3095,6 +3407,7 @@ mod tests {
             s.create_network(CreateNetworkRequest {
                 room_name: "Origin Test".into(),
                 admin_name: None,
+                admin_node_id: None,
                 network_mode: Some("MULTIPLE".into()),
             })
             .unwrap();
@@ -3136,5 +3449,47 @@ mod tests {
 
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `{"command": "cmd", "args": [...]}` is refused at submit time. Before
+    /// this, the task was queued, assigned and given to a worker, which ran a
+    /// bare `cmd` and burned an attempt waiting on stdin until the timeout.
+    #[test]
+    fn submit_rejects_command_combined_with_args() {
+        let s = state();
+        let mut req = submit("bad-shape");
+        req.payload = Some(json!({"command": "cmd", "args": ["/c", "echo nope"]}));
+        let err = s.submit_task(req).expect_err("must be rejected");
+        assert!(
+            err.to_string().contains("payload.args"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(s.list_tasks().len(), 0, "nothing may be queued");
+    }
+
+    /// The two supported shapes must still be accepted.
+    #[test]
+    fn submit_accepts_both_valid_native_shapes() {
+        let s = state();
+
+        let mut program_shape = submit("program-shape");
+        program_shape.payload = Some(json!({"program": "cmd", "args": ["/c", "echo ok"]}));
+        s.submit_task(program_shape).expect("program + args is valid");
+
+        let mut command_shape = submit("command-shape");
+        command_shape.payload = Some(json!({"command": "echo ok"}));
+        s.submit_task(command_shape).expect("a bare command is valid");
+
+        // `program` wins and its args are honoured, so a leftover `command`
+        // alongside it is not an error.
+        let mut both = submit("program-wins");
+        both.payload = Some(json!({
+            "program": "cmd",
+            "args": ["/c", "echo ok"],
+            "command": "echo other",
+        }));
+        s.submit_task(both).expect("program takes precedence");
+
+        assert_eq!(s.list_tasks().len(), 3);
     }
 }

@@ -49,6 +49,10 @@ struct Args {
     #[arg(long)]
     no_donation: bool,
 
+    /// Allow accepting remote workloads while running on battery.
+    #[arg(long)]
+    allow_on_battery: bool,
+
     /// Do not pull remote work even when donation is allowed.
     #[arg(long)]
     no_worker_loop: bool,
@@ -87,6 +91,10 @@ async fn main() -> Result<()> {
     }
     if args.no_donation {
         config.accept_remote_work = false;
+    }
+    if args.allow_on_battery {
+        config.donation.allow_on_battery = true;
+        config.policy.allow_on_battery = true;
     }
     if args.no_worker_loop {
         config.run_worker_loop = false;
@@ -161,9 +169,15 @@ async fn main() -> Result<()> {
     let state = control::ControlState::new(config.clone(), identity.clone(), runtime.clone());
     let control_task = tokio::spawn(control::serve_listener(
         listener,
-        state,
+        state.clone(),
         shutdown_rx.clone(),
     ));
+
+    let auto_offload_task = mesh_agent::auto_offload::spawn(
+        config.clone(),
+        state.clone(),
+        shutdown_rx.clone(),
+    );
 
     let telemetry = Telemetry::start(collector, first_sample, runtime.clone());
 
@@ -227,6 +241,7 @@ async fn main() -> Result<()> {
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, control_task).await;
     tracing::info!("background loops stopping");
     telemetry.stop().await;
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, auto_offload_task).await;
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, notification_task).await;
     if let Some(task) = coordinator_task {
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, task).await;

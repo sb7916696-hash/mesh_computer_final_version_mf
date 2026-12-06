@@ -51,12 +51,7 @@ pub struct SubmitRequest {
     /// A coordinator that predates this field ignores it and schedules at
     /// submit; [`Coordinator::schedule`] then reports that the route is absent
     /// and the agent continues with the upload-immediately order.
-    #[serde(default = "default_true")]
     pub schedule: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -386,6 +381,30 @@ impl Coordinator {
     }
 
     /// Tell the coordinator what landed on the origin, and where.
+    /// Initiate a PAKE pairing handshake with the coordinator (`POST /api/v1/pairing/pake/start`).
+    pub async fn pake_start(
+        &self,
+        hello: &mesh_net::pake::PakeClientHello,
+    ) -> Result<Value, CoordinatorError> {
+        let req = self
+            .http
+            .post(format!("{}/api/v1/pairing/pake/start", self.base))
+            .json(hello);
+        self.send_json(req).await
+    }
+
+    /// Complete a PAKE pairing handshake (`POST /api/v1/pairing/pake/finish`).
+    pub async fn pake_finish(
+        &self,
+        confirm: &mesh_net::pake::PakeClientConfirm,
+    ) -> Result<Value, CoordinatorError> {
+        let req = self
+            .http
+            .post(format!("{}/api/v1/pairing/pake/finish", self.base))
+            .json(confirm);
+        self.send_json(req).await
+    }
+
     pub async fn restored(
         &self,
         task_id: &str,

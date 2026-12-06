@@ -127,7 +127,8 @@ pub struct AgentHandle {
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -397,7 +398,7 @@ pub async fn execute_task_in(
 ) -> ExecOutcome {
     match workload.to_lowercase().as_str() {
         "python" => run_python(payload, timeout_ms, work_dir).await,
-        "llm" => run_llm(payload).await,
+        "llm" => run_llm(payload, timeout_ms, work_dir).await,
         "harness" | "thevel" | "agent" => run_harness(payload, timeout_ms).await,
         "render" => run_render(payload, timeout_ms, work_dir).await,
         // Training is a real job on real data; it is not a separate scheduler.
@@ -786,6 +787,27 @@ async fn run_native(
         }
     };
 
+    // `command` is a whole shell string, so `args` has nothing to attach to.
+    // Refusing is the only honest option: silently dropping the args would run
+    // a different program than the caller asked for. `{"command": "cmd",
+    // "args": ["/c", "..."]}` is the usual shape of that mistake, and bare
+    // `cmd` then waits on stdin until the timeout fires.
+    let stray_args = payload
+        .get("args")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if stray_args {
+        return ExecOutcome {
+            success: false,
+            result: Value::Null,
+            error: Some(
+                "payload.args cannot be combined with payload.command. Send either \
+                 {\"program\": ..., \"args\": [...]} or a single {\"command\": \"...\"} string."
+                    .into(),
+            ),
+        };
+    }
+
     match exec.execute(command).await {
         Ok(r) => ExecOutcome {
             success: r.exit_code == 0,
@@ -829,6 +851,8 @@ async fn run_python(
             .unwrap_or_default();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         exec.run_file_with_args(file, &refs).await
+    } else if payload.get("program").is_some() {
+        return run_native(payload, timeout_ms, work_dir).await;
     } else {
         return ExecOutcome {
             success: false,
@@ -860,7 +884,11 @@ async fn run_python(
     }
 }
 
-async fn run_llm(payload: &Value) -> ExecOutcome {
+async fn run_llm(
+    payload: &Value,
+    timeout_ms: u64,
+    work_dir: Option<&std::path::Path>,
+) -> ExecOutcome {
     let prompt = payload
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -868,6 +896,9 @@ async fn run_llm(payload: &Value) -> ExecOutcome {
         .trim()
         .to_string();
     if prompt.is_empty() {
+        if payload.get("program").is_some() {
+            return run_native(payload, timeout_ms, work_dir).await;
+        }
         return ExecOutcome {
             success: false,
             result: Value::Null,
@@ -883,9 +914,22 @@ async fn run_llm(payload: &Value) -> ExecOutcome {
         .and_then(|v| v.as_u64())
         .unwrap_or(512)
         .clamp(1, 8192) as u32;
+    let mut extra_endpoints: Vec<String> = Vec::new();
+    if let Some(arr) = payload.get("endpoints").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                extra_endpoints.push(s.to_string());
+            }
+        }
+    }
+    for key in ["endpoint", "lan_endpoint", "base_url"] {
+        if let Some(s) = payload.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            extra_endpoints.push(s.to_string());
+        }
+    }
 
     let started = std::time::Instant::now();
-    match crate::llm::chat(&prompt, payload_model, max_tokens).await {
+    match crate::llm::chat_with_endpoints(&prompt, payload_model, max_tokens, &extra_endpoints).await {
         Ok(value) => ExecOutcome {
             success: true,
             result: json!({
@@ -1041,6 +1085,42 @@ mod tests {
         let outcome = execute_task("native", &json!({}), 1_000).await;
         assert!(!outcome.success);
         assert!(outcome.error.unwrap().contains("command"));
+    }
+
+    /// `{"command": "cmd", "args": [...]}` used to run bare `cmd` — the args
+    /// were dropped, so the child sat on stdin until the timeout and the job
+    /// failed 30 seconds later with no hint about why.
+    #[tokio::test]
+    async fn args_alongside_command_are_refused_rather_than_dropped() {
+        let outcome = execute_task(
+            "native",
+            &json!({"command": "cmd", "args": ["/c", "echo should-not-run"]}),
+            5_000,
+        )
+        .await;
+        assert!(!outcome.success);
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("payload.args"), "{error}");
+        assert!(
+            outcome.result["stdout"].as_str().unwrap_or_default().is_empty(),
+            "the command must not run when its args cannot be applied"
+        );
+    }
+
+    /// The supported shape: program plus argv, no shell string.
+    #[tokio::test]
+    async fn native_program_with_args_executes() {
+        let payload = if cfg!(windows) {
+            json!({"program": "cmd", "args": ["/c", "echo program-path-ok"]})
+        } else {
+            json!({"program": "echo", "args": ["program-path-ok"]})
+        };
+        let outcome = execute_task("native", &payload, 10_000).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.result["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("program-path-ok"));
     }
 
     #[tokio::test]

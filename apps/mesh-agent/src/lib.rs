@@ -1,3 +1,4 @@
+pub mod auto_offload;
 pub mod config;
 pub mod control;
 pub mod coordinator;

@@ -28,6 +28,11 @@ mesh-runtime-llm = { path = "../../crates/mesh-runtime-llm" }
 mesh-runtime-render = { path = "../../crates/mesh-runtime-render" }
 mesh-runtime-api = { path = "../../crates/mesh-runtime-api" }
 mesh-runtime-streaming = { path = "../../crates/mesh-runtime-streaming" }
+mesh-net = { path = "../../crates/mesh-net" }
+mesh-cas = { path = "../../crates/mesh-cas" }
+mesh-exec = { path = "../../crates/mesh-exec" }
+mesh-adapters = { path = "../../crates/mesh-adapters" }
+mesh-ha = { path = "../../crates/mesh-ha" }
 tonic = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
@@ -48,6 +53,8 @@ reqwest = { workspace = true }
 ulid = { workspace = true }
 rcgen = "0.13"
 rustls-pemfile = { workspace = true }
+# UDP discovery socket (SO_REUSEADDR / SO_BROADCAST on the discovery port).
+socket2 = { workspace = true }
 
 [dev-dependencies]
 # `ServiceExt::oneshot` lets the router tests exercise real routes (and prove a

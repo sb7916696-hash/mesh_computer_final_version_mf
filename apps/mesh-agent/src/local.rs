@@ -25,6 +25,7 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "PATHEXT",
     "SystemRoot",
     "SYSTEMROOT",
+    "LOCALAPPDATA",
     "TEMP",
     "TMP",
     "HOME",

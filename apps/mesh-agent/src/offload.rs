@@ -31,7 +31,7 @@ use crate::config::AgentConfig;
 use crate::control::{send_event, PreparedTask, RunRequest};
 use crate::coordinator::{Coordinator, Manifest, SubmitRequest, TaskSnapshot};
 use crate::notifications;
-use crate::restore::{self, ConflictPolicy, RestoreEntry, RestoreReport};
+use crate::restore::{self, RestoreEntry, RestoreReport};
 use crate::workspace::{self, WorkspaceFile};
 
 /// Origin-side budget ceiling, mirrored from the control API so a request
@@ -82,7 +82,7 @@ impl OffloadPlan {
 /// rather than sending a subset of the tree to another device.
 pub fn prepare(
     config: &AgentConfig,
-    task_id: &str,
+    _task_id: &str,
     request: &RunRequest,
     prepared: &PreparedTask,
     decision: &AdmissionDecision,
@@ -351,6 +351,7 @@ async fn run(
         task = %job.task_id,
         remote = %remote,
         state = %submitted.state,
+        input_bytes,
         "offload submitted"
     );
 
