@@ -76,3 +76,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Personal data imports (student records) - never commit
+students_bulk_upload.csv
+students_*.csv
