@@ -80,3 +80,6 @@ desktop.ini
 # Personal data imports (student records) - never commit
 students_bulk_upload.csv
 students_*.csv
+
+# Embedded Python runtime cache (installer temp files, 10s of MB)
+Python/_cache/
