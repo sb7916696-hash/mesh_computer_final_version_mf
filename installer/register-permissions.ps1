@@ -5,11 +5,15 @@ param(
 
 $ErrorActionPreference = "SilentlyContinue"
 
-# Clean up any legacy or prior Mesh-Compute firewall rules so duplicates never accumulate.
-$ruleNames = @(
+# Every firewall rule this installer creates is named "Mesh-Compute ...". Removal
+# is by that prefix (or by the exact list below on systems without the NetSecurity
+# module), so a rule an admin created by hand is never touched, and a rule left by
+# an older build is always cleaned up.
+$RulePrefix = "Mesh-Compute"
+
+$KnownRuleNames = @(
     "Mesh-Compute Coordinator TCP 8080",
     "Mesh-Compute gRPC TCP 50051",
-    "Mesh-Compute LLM RPC TCP 50052",
     "Mesh-Compute Control TCP 9797",
     "Mesh-Compute LLM API TCP 11434",
     "Mesh-Compute Discovery UDP 50000",
@@ -24,19 +28,43 @@ $ruleNames = @(
     "Mesh-Compute ggml-rpc-server"
 )
 
-foreach ($name in $ruleNames) {
-    & netsh.exe advfirewall firewall delete rule ("name=" + $name) | Out-Null
+function Remove-MeshRules {
+    # Preferred: the NetSecurity module matches on display name exactly and is not
+    # affected by display language. Present on Windows 8+.
+    if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+        Get-NetFirewallRule -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like "$RulePrefix*" } |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        return
+    }
+    # Fallback for Windows 7, which has no NetSecurity module: delete only the
+    # exact names this installer owns.
+    foreach ($name in $KnownRuleNames) {
+        & netsh.exe advfirewall firewall delete rule ("name=" + $name) | Out-Null
+    }
 }
 
+# Always remove first: this makes upgrades replace stale port/program definitions
+# instead of layering duplicates on top.
+Remove-MeshRules
+
 if ($Uninstall) {
+    # Firewall rules are gone above. IFEO entries are removed by the installer's
+    # uninstaller, which deletes only subkeys carrying the MeshManaged=1 marker.
     exit 0
 }
 
-# 1. Open all Coordinator / gRPC / RPC / Discovery / LLM ports (Inbound + Outbound, Any profile)
+# Ports below are the ones the daemon/agent actually bind:
+#   8080  coordinator REST + harness        config/default.toml [harness] port
+#   50051 coordinator gRPC                  config/default.toml network.control_tcp_port
+#   50000 discovery beacon (UDP)            config/default.toml network.discovery_udp_port
+#   9797  agent control (loopback only)     config::DEFAULT_CONTROL_PORT
+#   11434 local LLM endpoint (llama-server / Ollama)
+# network.data_udp_port (50052) is declared in the config struct but never bound
+# by any socket, so it is deliberately not opened.
 $ports = @(
     @{ Name = "Mesh-Compute Coordinator TCP 8080"; Protocol = "TCP"; Port = "8080" },
     @{ Name = "Mesh-Compute gRPC TCP 50051";       Protocol = "TCP"; Port = "50051" },
-    @{ Name = "Mesh-Compute LLM RPC TCP 50052";    Protocol = "TCP"; Port = "50052" },
     @{ Name = "Mesh-Compute Control TCP 9797";     Protocol = "TCP"; Port = "9797" },
     @{ Name = "Mesh-Compute LLM API TCP 11434";    Protocol = "TCP"; Port = "11434" },
     @{ Name = "Mesh-Compute Discovery UDP 50000";  Protocol = "UDP"; Port = "50000" }
@@ -44,6 +72,7 @@ $ports = @(
 
 foreach ($p in $ports) {
     foreach ($dir in @("in", "out")) {
+        & netsh.exe advfirewall firewall delete rule ("name=" + $p.Name) | Out-Null
         & netsh.exe advfirewall firewall add rule `
             ("name=" + $p.Name) `
             ("dir=" + $dir) `
@@ -55,7 +84,8 @@ foreach ($p in $ports) {
     }
 }
 
-# 2. Allow all Mesh-Compute executables through Windows Defender Firewall (Inbound + Outbound)
+# Allow the Mesh-Compute executables themselves (in + out) so they do not need a
+# rule per ephemeral port they open.
 $exes = @(
     @{ Name = "Mesh-Compute Desktop App";  Path = (Join-Path $InstallDir "mesh-desktop.exe") },
     @{ Name = "Mesh-Compute Daemon App";   Path = (Join-Path $InstallDir "mesh-daemon.exe") },
@@ -67,6 +97,7 @@ $exes = @(
 foreach ($e in $exes) {
     if (Test-Path $e.Path) {
         foreach ($dir in @("in", "out")) {
+            & netsh.exe advfirewall firewall delete rule ("name=" + $e.Name) | Out-Null
             & netsh.exe advfirewall firewall add rule `
                 ("name=" + $e.Name) `
                 ("dir=" + $dir) `
@@ -78,13 +109,15 @@ foreach ($e in $exes) {
     }
 }
 
-# 3. Allow distributed llama.cpp / ggml-rpc binaries if installed under WinGet Packages
-Get-ChildItem "C:\Users\*\AppData\Local\Microsoft\WinGet\Packages\ggml.llamacpp*" -Filter "*.exe" -ErrorAction SilentlyContinue |
+# Allow distributed llama.cpp / ggml-rpc binaries from a WinGet install, since a
+# worker may spawn them to serve a .gguf model over the LAN.
+Get-ChildItem (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\ggml.llamacpp*\*\*.exe") -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -in @("llama-server.exe", "llama-cli.exe", "llama-completion.exe", "ggml-rpc-server.exe") } |
     Select-Object -First 8 |
     ForEach-Object {
         $rule = "Mesh-Compute " + $_.BaseName
         foreach ($dir in @("in", "out")) {
+            & netsh.exe advfirewall firewall delete rule ("name=" + $rule) | Out-Null
             & netsh.exe advfirewall firewall add rule `
                 ("name=" + $rule) `
                 ("dir=" + $dir) `
