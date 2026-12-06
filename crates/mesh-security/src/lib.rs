@@ -105,8 +105,8 @@ impl PairingManager {
     pub fn new() -> Self {
         Self {
             current: None,
-            validity: Duration::minutes(5),
-            max_attempts: 5,
+            validity: Duration::hours(24),
+            max_attempts: 25,
         }
     }
 

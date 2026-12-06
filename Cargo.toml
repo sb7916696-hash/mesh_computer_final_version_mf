@@ -4,6 +4,7 @@ members = [
     "apps/mesh-daemon",
     "apps/mesh-agent",
     "apps/mesh-cli",
+    "apps/mesh-launch",
     "apps/desktop/src-tauri",
     "crates/mesh-types",
     "crates/mesh-proto",
@@ -28,6 +29,17 @@ members = [
     "crates/mesh-ipc",
     "crates/mesh-platform",
     "crates/mesh-algorithms",
+    "crates/mesh-winplat",
+    "crates/mesh-classifier",
+    "crates/mesh-profile",
+    "crates/mesh-cas",
+    "crates/mesh-net",
+    "crates/mesh-exec",
+    "crates/mesh-adapters",
+    "crates/mesh-llm",
+    "crates/mesh-stream",
+    "crates/mesh-sim",
+    "crates/mesh-ha",
 ]
 
 [workspace.package]
@@ -51,6 +63,8 @@ rustls = { version = "0.23", features = ["ring"] }
 # HTTP / IPC
 axum = "0.7"
 tokio-stream = { version = "0.1", features = ["net"] }
+# Raw UDP sockets for LAN discovery (SO_REUSEADDR/SO_BROADCAST).
+socket2 = "0.5"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 hyper = "1"
@@ -89,6 +103,41 @@ tauri-build = "2"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 # Testing
 tokio-test = "0.4"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+# v2 additions (all pinned)
+blake3 = "1.8.9"
+fastcdc = "3.2.1"
+rcgen = "0.13.2"
+sha2 = "0.10.9"
+rand = "0.8.8"
+rand_chacha = "0.3.1"
+base64 = "0.22"
+openraft = { version = "0.9.26", features = ["serde"] }
+ferrisetw = "1.2.0"
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_LibraryLoader",
+] }
 
 [profile.release]
 opt-level = 3

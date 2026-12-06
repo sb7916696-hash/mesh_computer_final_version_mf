@@ -1,4 +1,4 @@
-use mesh_types::{ExecutionMode, ExecutionPlan, NodeCandidate, SchedulingContext, TaskProfile};
+use mesh_types::{ExecutionMode, ExecutionPlan};
 
 #[derive(Debug, Default, Clone)]
 pub struct PlacementEngine {

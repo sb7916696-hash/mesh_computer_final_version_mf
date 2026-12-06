@@ -7,8 +7,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod v2;
+pub use v2::*;
+
 /// A node identifier (ULID/UUID string).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct NodeId(pub String);
 
 impl fmt::Display for NodeId {
@@ -18,7 +21,7 @@ impl fmt::Display for NodeId {
 }
 
 /// Cluster identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct ClusterId(pub String);
 
 impl fmt::Display for ClusterId {
@@ -28,7 +31,7 @@ impl fmt::Display for ClusterId {
 }
 
 /// Task identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct TaskId(pub String);
 
 impl fmt::Display for TaskId {
@@ -329,7 +332,10 @@ impl Default for DonationPolicy {
             reserve_cpu_percent: 40.0,
             reserve_memory_bytes: 2 * 1024 * 1024 * 1024,
             max_concurrent_tasks: 1,
-            min_battery_percent: 60.0,
+            // Matches `AdmissionPolicy`, so the battery floor a user sets in the
+            // UI is the floor the donation gate actually applies. A higher
+            // default here made "allow on battery" a no-op on ordinary laptops.
+            min_battery_percent: 30.0,
             allow_on_battery: false,
             max_thermal_c: 80.0,
             allow_when_throttled: false,

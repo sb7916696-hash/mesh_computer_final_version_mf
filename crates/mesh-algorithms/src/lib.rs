@@ -12,6 +12,16 @@ pub mod failure;
 pub mod placement;
 pub mod priority;
 
+// v2 Scheduler modules (Phase 3)
+pub mod backfill;
+pub mod cost_model;
+pub mod drf;
+pub mod gang;
+pub mod ledger;
+pub mod phi_accrual;
+pub mod preemption;
+pub mod v2_scheduler;
+
 pub use admission::{donation_check, AdmissionContext, AdmissionEngine, DonationDecision};
 pub use completion::CompletionEstimator;
 pub use eligibility::EligibilityFilter;

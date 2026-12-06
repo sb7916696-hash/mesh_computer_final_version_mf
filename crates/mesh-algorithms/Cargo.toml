@@ -9,3 +9,8 @@ license.workspace = true
 mesh-types = { path = "../mesh-types" }
 serde = { workspace = true }
 thiserror = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

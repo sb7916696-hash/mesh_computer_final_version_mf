@@ -1,5 +1,4 @@
 use mesh_types::{PriorityClass, TaskProfile};
-use std::collections::BinaryHeap;
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]

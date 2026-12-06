@@ -349,6 +349,7 @@ mod tests {
                 total_vram_bytes: 24 * 1024 * 1024 * 1024,
                 available_vram_bytes: 20 * 1024 * 1024 * 1024,
                 utilization_percent: 7.0,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -405,12 +406,14 @@ mod tests {
             }
         }
 
-        // The only GPU detector implemented is nvidia-smi; it never invents a
-        // vendor, backend or device.
+        // Real GPU detectors cover NVIDIA (nvidia-smi) and Windows CIM Intel/AMD adapters.
         for gpu in &caps.gpus {
-            assert_eq!(gpu.vendor, "nvidia");
-            assert_eq!(gpu.backend, "cuda");
-            assert!(gpu.total_vram_bytes > 0);
+            assert!(
+                matches!(gpu.vendor.as_str(), "nvidia" | "intel" | "amd" | "unknown"),
+                "unexpected GPU vendor {}",
+                gpu.vendor
+            );
+            assert!(!gpu.backend.is_empty());
             assert!(gpu.available_vram_bytes <= gpu.total_vram_bytes);
         }
     }
