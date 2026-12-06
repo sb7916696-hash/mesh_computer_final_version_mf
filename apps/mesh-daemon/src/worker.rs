@@ -133,6 +133,28 @@ fn client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Runtimes this daemon declares to the coordinator.
+///
+/// `run_llm` serves an `llm` task through an OpenAI-compatible endpoint: either
+/// one the submitting device advertised in `payload.endpoints`, or a local
+/// `llama-server` this daemon auto-starts from a discovered `.gguf`. The host
+/// therefore does not need a model installed to execute the task, so `llm` is
+/// always advertised.
+///
+/// This entry is load-bearing: `AppState::claim_next` only hands a `PENDING`
+/// task to a node whose reported runtimes contain the workload name (or
+/// `native`), and the default telemetry report is `["native"]` only. Without
+/// `llm` here, a task the scheduler has not already assigned is never claimed
+/// and so never produces output.
+fn advertised_capabilities(
+    mut caps: mesh_types::NodeCapabilities,
+) -> mesh_types::NodeCapabilities {
+    if !caps.runtimes.iter().any(|r| r.eq_ignore_ascii_case("llm")) {
+        caps.runtimes.push("llm".to_string());
+    }
+    caps
+}
+
 /// Register this node and start the long-running agent loop.
 ///
 /// The telemetry collector is created once and shared with [`run_loop`], which
@@ -140,9 +162,11 @@ fn client() -> reqwest::Client {
 /// probe thread cached.
 pub async fn start_agent(cfg: AgentConfig, shutdown: watch::Receiver<bool>) -> Result<AgentHandle> {
     let collector = shared_telemetry();
-    let caps = sample_off_thread(Arc::clone(&collector))
-        .await
-        .unwrap_or_default();
+    let caps = advertised_capabilities(
+        sample_off_thread(Arc::clone(&collector))
+            .await
+            .unwrap_or_default(),
+    );
     let body = json!({
         "node_id": cfg.node_id,
         "display_name": cfg.display_name,
@@ -191,12 +215,30 @@ async fn run_loop(
 
     // Seed the heartbeat with a real sample, then let the dedicated thread fill
     // the slow caches every 30 s. The heartbeat path only reads them.
-    let mut last_caps = sample_off_thread(Arc::clone(&collector))
-        .await
-        .unwrap_or_default();
+    let mut last_caps = advertised_capabilities(
+        sample_off_thread(Arc::clone(&collector))
+            .await
+            .unwrap_or_default(),
+    );
     spawn_slow_telemetry(Arc::clone(&collector), shutdown.clone());
 
+    // Handle for the single task currently executing, if any. While this is
+    // `Some`, the poll branch is skipped so a second task is never claimed.
+    let mut inflight: Option<tokio::task::JoinHandle<()>> = None;
+
     loop {
+        // Reap a finished task before anything else, so its slot frees up
+        // promptly and a panic is reported rather than silently swallowed.
+        // This runs on every iteration, including the `continue` taken when a
+        // poll is skipped while a task is in flight.
+        if inflight.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = inflight.take() {
+                if let Err(e) = handle.await {
+                    tracing::warn!(node = %node_id, "task runner ended abnormally: {e}");
+                }
+            }
+        }
+
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -206,7 +248,7 @@ async fn run_loop(
             }
             _ = hb.tick() => {
                 if let Some(caps) = sample_off_thread(Arc::clone(&collector)).await {
-                    last_caps = caps;
+                    last_caps = advertised_capabilities(caps);
                 }
                 let body = json!({
                     "node_id": node_id,
@@ -231,6 +273,12 @@ async fn run_loop(
                 }
             }
             _ = poll.tick() => {
+                if inflight.is_some() {
+                    // A worker executes one task at a time. Polling again would
+                    // claim a second task that this device cannot start, and the
+                    // coordinator would count it as a stalled attempt.
+                    continue;
+                }
                 let body = json!({ "node_id": node_id });
                 let resp = match http
                     .post(format!("{}/api/v1/worker/next", cfg.coordinator_url))
@@ -245,110 +293,134 @@ async fn run_loop(
                     }
                 };
                 let Ok(v) = resp.json::<Value>().await else { continue };
-                let Some(task) = v.get("task").filter(|t| !t.is_null()) else { continue };
+                let Some(task) = v.get("task").filter(|t| !t.is_null()).cloned() else { continue };
 
-                let task_id = task.get("task_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                let workload = task
-                    .get("workload_type")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("native")
-                    .to_string();
-                let payload = task.get("payload").cloned().unwrap_or_else(|| json!({}));
-                let timeout_ms = task.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000);
-                // The fence that authorises this attempt. It is sent back with
-                // the completion so a re-issued task refuses this worker's
-                // result instead of overwriting the newer one.
-                let fencing_token = task.get("fencing_token").cloned().unwrap_or(Value::Null);
-                let started = std::time::Instant::now();
-
-                tracing::info!(task = %task_id, workload = %workload, "executing task");
-
-                // The task directory holds this job's inputs and its output.
-                // Anything wrong with the files is reported before the job runs,
-                // so a render cannot "succeed" because its scene was missing.
-                let mut artifacts: Vec<Value> = Vec::new();
-                let (outcome, work_dir) = match crate::transfer::prepare_work_dir(&task_id) {
-                    Ok(dir) => {
-                        match crate::transfer::download_inputs(
-                            &http,
-                            &cfg.coordinator_url,
-                            &task_id,
-                            &payload,
-                            &dir,
-                        )
-                        .await
-                        {
-                            Ok(_staged) => {
-                                let outcome = execute_task_in(
-                                    &workload,
-                                    &payload,
-                                    timeout_ms,
-                                    Some(&dir),
-                                )
-                                .await;
-                                (outcome, Some(dir))
-                            }
-                            Err(e) => (
-                                ExecOutcome {
-                                    success: false,
-                                    result: Value::Null,
-                                    error: Some(format!("could not stage the task's inputs: {e}")),
-                                },
-                                Some(dir),
-                            ),
-                        }
-                    }
-                    Err(e) => (
-                        ExecOutcome {
-                            success: false,
-                            result: Value::Null,
-                            error: Some(format!("could not create a task directory: {e}")),
-                        },
-                        None,
-                    ),
-                };
-                let duration_ms = started.elapsed().as_millis() as u64;
-
-                // Collect the products before the directory is removed. A failed
-                // job still uploads what it managed to write, because a partial
-                // frame range is useful evidence.
-                if let Some(dir) = &work_dir {
-                    artifacts = crate::transfer::upload_outputs(
-                        &http,
-                        &cfg.coordinator_url,
-                        &task_id,
-                        &payload,
-                        dir,
-                    )
-                    .await;
-                }
-
-                let mut result = outcome.result;
-                if !artifacts.is_empty() {
-                    if let Some(obj) = result.as_object_mut() {
-                        obj.insert("artifacts".into(), Value::Array(artifacts.clone()));
-                    }
-                }
-
-                let body = json!({
-                    "node_id": node_id,
-                    "task_id": task_id,
-                    "success": outcome.success,
-                    "result": result,
-                    "error": outcome.error,
-                    "duration_ms": duration_ms,
-                    "fencing_token": fencing_token,
-                });
-                if let Err(e) = http
-                    .post(format!("{}/api/v1/worker/complete", cfg.coordinator_url))
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    tracing::warn!(task = %task_id, "failed to report completion: {e}");
-                }
+                // Run the task on its own future rather than inline. A generation
+                // can take minutes; if the body ran here the loop could not
+                // heartbeat, the coordinator would stop seeing this node as live,
+                // and the task would be requeued while its answer was still
+                // being produced. Spawning keeps heartbeat and poll responsive.
+                let http_task = http.clone();
+                let coordinator_url = cfg.coordinator_url.clone();
+                let node_for_task = node_id.clone();
+                inflight = Some(tokio::spawn(async move {
+                    run_one_task(http_task, coordinator_url, node_for_task, task).await
+                }));
             }
         }
+    }
+}
+
+/// Pull, execute and report exactly one task.
+///
+/// Split out of `run_loop` so it can run concurrently with the heartbeat. The
+/// task body is the same as before: stage inputs, execute, upload outputs, then
+/// POST the completion with the fence that authorises this attempt.
+async fn run_one_task(
+    http: reqwest::Client,
+    coordinator_url: String,
+    node_id: String,
+    task: Value,
+) {
+    let task_id = task.get("task_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let workload = task
+        .get("workload_type")
+        .and_then(|s| s.as_str())
+        .unwrap_or("native")
+        .to_string();
+    let payload = task.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let timeout_ms = task.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000);
+    // The fence that authorises this attempt. It is sent back with the
+    // completion so a re-issued task refuses this worker's result instead of
+    // overwriting the newer one.
+    let fencing_token = task.get("fencing_token").cloned().unwrap_or(Value::Null);
+    let started = std::time::Instant::now();
+
+    tracing::info!(task = %task_id, workload = %workload, "executing task");
+
+    // The task directory holds this job's inputs and its output.
+    // Anything wrong with the files is reported before the job runs,
+    // so a render cannot "succeed" because its scene was missing.
+    let mut artifacts: Vec<Value> = Vec::new();
+    let (outcome, work_dir) = match crate::transfer::prepare_work_dir(&task_id) {
+        Ok(dir) => {
+            match crate::transfer::download_inputs(
+                &http,
+                &coordinator_url,
+                &task_id,
+                &payload,
+                &dir,
+            )
+            .await
+            {
+                Ok(_staged) => {
+                    let outcome = execute_task_in(
+                        &workload,
+                        &payload,
+                        timeout_ms,
+                        Some(&dir),
+                    )
+                    .await;
+                    (outcome, Some(dir))
+                }
+                Err(e) => (
+                    ExecOutcome {
+                        success: false,
+                        result: Value::Null,
+                        error: Some(format!("could not stage the task's inputs: {e}")),
+                    },
+                    Some(dir),
+                ),
+            }
+        }
+        Err(e) => (
+            ExecOutcome {
+                success: false,
+                result: Value::Null,
+                error: Some(format!("could not create a task directory: {e}")),
+            },
+            None,
+        ),
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    // Collect the products before the directory is removed. A failed
+    // job still uploads what it managed to write, because a partial
+    // frame range is useful evidence.
+    if let Some(dir) = &work_dir {
+        artifacts = crate::transfer::upload_outputs(
+            &http,
+            &coordinator_url,
+            &task_id,
+            &payload,
+            dir,
+        )
+        .await;
+    }
+
+    let mut result = outcome.result;
+    if !artifacts.is_empty() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("artifacts".into(), Value::Array(artifacts.clone()));
+        }
+    }
+
+    let body = json!({
+        "node_id": node_id,
+        "task_id": task_id,
+        "success": outcome.success,
+        "result": result,
+        "error": outcome.error,
+        "duration_ms": duration_ms,
+        "fencing_token": fencing_token,
+    });
+    if let Err(e) = http
+        .post(format!("{}/api/v1/worker/complete", coordinator_url))
+        .json(&body)
+        .send()
+        .await
+    {
+        tracing::warn!(task = %task_id, "failed to report completion: {e}");
     }
 }
 
@@ -889,6 +961,20 @@ async fn run_llm(
     timeout_ms: u64,
     work_dir: Option<&std::path::Path>,
 ) -> ExecOutcome {
+    run_llm_with_policy(payload, timeout_ms, work_dir, crate::llm::ChatPolicy::default()).await
+}
+
+/// Test seam for [`run_llm`]: the same body with the ambient fallbacks
+/// (local port discovery, auto-starting `llama-server`, direct CLI) selectable.
+/// Production always passes [`crate::llm::ChatPolicy::default`], so tests can
+/// measure only the endpoints they supplied without depending on what happens
+/// to be listening on this machine.
+async fn run_llm_with_policy(
+    payload: &Value,
+    timeout_ms: u64,
+    work_dir: Option<&std::path::Path>,
+    policy: crate::llm::ChatPolicy,
+) -> ExecOutcome {
     let prompt = payload
         .get("prompt")
         .and_then(|v| v.as_str())
@@ -929,8 +1015,17 @@ async fn run_llm(
     }
 
     let started = std::time::Instant::now();
-    match crate::llm::chat_with_endpoints(&prompt, payload_model, max_tokens, &extra_endpoints).await {
-        Ok(value) => ExecOutcome {
+    // The generation runs under the task's own deadline. Without this a slow or
+    // hung llama-server would keep the worker busy past its lease, and the
+    // coordinator would requeue a task whose answer is still in flight.
+    let generation_ms = timeout_ms.clamp(1_000, 30 * 60 * 1_000);
+    let generated = tokio::time::timeout(
+        Duration::from_millis(generation_ms),
+        crate::llm::chat_with_policy(&prompt, payload_model, max_tokens, &extra_endpoints, policy),
+    )
+    .await;
+    match generated {
+        Ok(Ok(value)) => ExecOutcome {
             success: true,
             result: json!({
                 "response": value.get("response").cloned().unwrap_or(Value::String(String::new())),
@@ -941,10 +1036,17 @@ async fn run_llm(
             }),
             error: None,
         },
-        Err(e) => ExecOutcome {
+        Ok(Err(e)) => ExecOutcome {
             success: false,
             result: Value::Null,
             error: Some(e.to_string()),
+        },
+        Err(_) => ExecOutcome {
+            success: false,
+            result: Value::Null,
+            error: Some(format!(
+                "llm generation timed out after {generation_ms} ms; the endpoint never answered"
+            )),
         },
     }
 }
@@ -1191,5 +1293,122 @@ mod tests {
         let s = "a".repeat(MAX_OUTPUT_BYTES + 100);
         let t = truncate(&s);
         assert!(t.len() < s.len());
+    }
+
+    /// The coordinator only claims a `llm` task for a node whose reported
+    /// runtimes contain `llm`. The daemon's default telemetry says `native`
+    /// only, so without this the task is never handed out.
+    #[test]
+    fn llm_runtime_is_advertised_once() {
+        let caps = mesh_types::NodeCapabilities::default();
+        let once = advertised_capabilities(caps);
+        assert!(once.runtimes.iter().any(|r| r == "llm"), "{:?}", once.runtimes);
+
+        let twice = advertised_capabilities(once);
+        let count = twice.runtimes.iter().filter(|r| *r == "llm").count();
+        assert_eq!(count, 1, "the runtime must not be duplicated per heartbeat");
+    }
+
+    /// A real end-to-end run of an `llm` task against a local OpenAI-compatible
+    /// server: the answer has to land in `result.response`, with the model and
+    /// endpoint that produced it, and the payload's `max_tokens` has to reach
+    /// the server. This is the shape the coordinator stores as
+    /// `result.output.response`.
+    #[tokio::test]
+    async fn llm_task_returns_the_model_answer() {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let seen: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let recorder = Arc::clone(&seen);
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": [{"id": "mesh-test-model"}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let recorder = Arc::clone(&recorder);
+                    async move {
+                        let prompt = body["messages"][0]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        *recorder.lock().await = Some(body.clone());
+                        axum::Json(json!({
+                            "model": body["model"],
+                            "choices": [{
+                                "message": { "role": "assistant", "content": format!("echo:{prompt}") }
+                            }],
+                            "usage": { "total_tokens": 11 }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let payload = json!({
+            "prompt": "hello mesh",
+            "model": "mesh-test-model",
+            "max_tokens": 64,
+            "endpoints": [endpoint],
+        });
+        let policy = crate::llm::ChatPolicy {
+            discover_local: false,
+            auto_start_local: false,
+            direct_cli: false,
+        };
+        let outcome = run_llm_with_policy(&payload, 30_000, None, policy).await;
+
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.result["response"], json!("echo:hello mesh"));
+        assert_eq!(outcome.result["model"], json!("mesh-test-model"));
+        assert_eq!(outcome.result["usage"], json!({"total_tokens": 11}));
+        assert!(
+            outcome.result["endpoint"].as_str().is_some_and(|e| e.starts_with("http://127.0.0.1")),
+            "{:?}",
+            outcome.result["endpoint"]
+        );
+
+        let request = seen.lock().await.clone().expect("the server saw no chat request");
+        assert_eq!(request["max_tokens"], json!(64));
+        assert_eq!(request["messages"][0]["content"], json!("hello mesh"));
+    }
+
+    /// Nothing listening on the task's endpoint must produce a normal failure
+    /// carrying the endpoint that was tried — not a panic, and not a hang.
+    #[tokio::test]
+    async fn llm_task_with_dead_endpoint_fails_cleanly() {
+        // Bind then drop to get a port that is certainly closed on this host.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+
+        let payload = json!({ "prompt": "will not answer", "endpoints": [dead] });
+        let policy = crate::llm::ChatPolicy {
+            discover_local: false,
+            auto_start_local: false,
+            direct_cli: false,
+        };
+        let started = std::time::Instant::now();
+        let outcome = run_llm_with_policy(&payload, 5_000, None, policy).await;
+
+        assert!(!outcome.success);
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("no LLM answered at"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a dead endpoint must fail at the probe, not at the generation timeout"
+        );
     }
 }

@@ -1439,6 +1439,9 @@ impl AppState {
         let mut candidate = tasks
             .values()
             .filter(|t| {
+                // Work this device already owns is re-delivered before the
+                // liveness check below is consulted, so a placement made while
+                // the device was polling is still honoured afterwards.
                 if t.state == "ASSIGNED" && t.assigned_node_id.as_deref() == Some(node_id) {
                     return true;
                 }

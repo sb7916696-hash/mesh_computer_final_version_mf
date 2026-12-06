@@ -735,11 +735,45 @@ pub async fn chat(prompt: &str, model: Option<&str>, max_tokens: u32) -> Result<
     chat_with_endpoints(prompt, model, max_tokens, &[]).await
 }
 
+/// Which fallbacks a chat call is allowed to take beyond the endpoints it was
+/// given. Production uses [`ChatPolicy::default`] (everything on). The worker's
+/// unit test turns the ambient fallbacks off so it measures only the endpoints
+/// it supplied.
+#[derive(Debug, Clone, Copy)]
+pub struct ChatPolicy {
+    /// Probe the well-known local ports (`127.0.0.1:11434`, `:1234`, ...).
+    pub discover_local: bool,
+    /// Start `llama-server` from a discovered `.gguf` when nothing answered.
+    pub auto_start_local: bool,
+    /// Run `llama-completion`/`llama-cli` directly as a last resort.
+    pub direct_cli: bool,
+}
+
+impl Default for ChatPolicy {
+    fn default() -> Self {
+        Self {
+            discover_local: true,
+            auto_start_local: true,
+            direct_cli: true,
+        }
+    }
+}
+
 pub async fn chat_with_endpoints(
     prompt: &str,
     model: Option<&str>,
     max_tokens: u32,
     extra_endpoints: &[String],
+) -> Result<Value> {
+    chat_with_policy(prompt, model, max_tokens, extra_endpoints, ChatPolicy::default()).await
+}
+
+pub async fn chat_with_policy(
+    prompt: &str,
+    model: Option<&str>,
+    max_tokens: u32,
+    extra_endpoints: &[String],
+    policy: ChatPolicy,
 ) -> Result<Value> {
     let cfg = load();
     let requested_model = model
@@ -747,16 +781,26 @@ pub async fn chat_with_endpoints(
         .map(str::to_string)
         .unwrap_or_else(|| cfg.model.clone());
 
-    let mut candidates: Vec<String> = vec![cfg.endpoint.clone()];
+    // The caller's own endpoints come first. For an offloaded `llm` task that
+    // is the endpoint the coordinator chose for the job; trying this host's
+    // configured default ahead of it would run the prompt somewhere else, or
+    // fail on a machine with no local server.
+    let mut candidates: Vec<String> = Vec::new();
     for ep in extra_endpoints {
         let norm = normalize_base(ep);
         if !norm.is_empty() && !candidates.contains(&norm) {
             candidates.push(norm);
         }
     }
-    for default_ep in discovery_targets(&cfg) {
-        if !candidates.contains(&default_ep) {
-            candidates.push(default_ep);
+    let configured = normalize_base(&cfg.endpoint);
+    if !configured.is_empty() && !candidates.contains(&configured) {
+        candidates.push(configured);
+    }
+    if policy.discover_local {
+        for default_ep in discovery_targets(&cfg) {
+            if !candidates.contains(&default_ep) {
+                candidates.push(default_ep);
+            }
         }
     }
 
@@ -783,7 +827,7 @@ pub async fn chat_with_endpoints(
     }
 
     // If no endpoint is running yet, try starting local llama-server with a discovered .gguf.
-    if chosen.is_none() {
+    if chosen.is_none() && policy.auto_start_local {
         if let Some((ep, active_model)) = ensure_local_llama_server_running(Some(&requested_model)).await {
             chosen = Some((ep, None, active_model));
         }
@@ -851,53 +895,58 @@ pub async fn chat_with_endpoints(
     }
 
     // Final local fallback: direct one-shot execution via `llama-completion` / `llama-cli`.
-    if let Some(cli) = find_llama_binary(if cfg!(windows) { "llama-completion.exe" } else { "llama-completion" })
-        .or_else(|| find_llama_binary(if cfg!(windows) { "llama-cli.exe" } else { "llama-cli" }))
-    {
-        let models = discover_local_gguf_models();
-        if let Some((model_name, model_path)) = pick_best_gguf(&requested_model, &models) {
-            let mut cmd = tokio::process::Command::new(&cli);
-            cmd.args([
-                "-m",
-                model_path.to_string_lossy().as_ref(),
-                "-ngl",
-                "99",
-                "-c",
-                "2048",
-                "-n",
-                &max_tokens.to_string(),
-                "--temp",
-                "0.2",
-                "-no-cnv",
-                "-p",
-                prompt,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-            #[cfg(windows)]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    return Ok(json!({
-                        "response": text,
-                        "model": model_name,
-                        "usage": Value::Null,
-                        "endpoint": "local-llama-completion",
-                        "reasoning_only": false,
-                    }));
+    if policy.direct_cli {
+        if let Some(cli) = find_llama_binary(if cfg!(windows) { "llama-completion.exe" } else { "llama-completion" })
+            .or_else(|| find_llama_binary(if cfg!(windows) { "llama-cli.exe" } else { "llama-cli" }))
+        {
+            let models = discover_local_gguf_models();
+            if let Some((model_name, model_path)) = pick_best_gguf(&requested_model, &models) {
+                let mut cmd = tokio::process::Command::new(&cli);
+                cmd.args([
+                    "-m",
+                    model_path.to_string_lossy().as_ref(),
+                    "-ngl",
+                    "99",
+                    "-c",
+                    "2048",
+                    "-n",
+                    &max_tokens.to_string(),
+                    "--temp",
+                    "0.2",
+                    "-no-cnv",
+                    "-p",
+                    prompt,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        return Ok(json!({
+                            "response": text,
+                            "model": model_name,
+                            "usage": Value::Null,
+                            "endpoint": "local-llama-completion",
+                            "reasoning_only": false,
+                        }));
+                    }
                 }
             }
         }
     }
 
+    // Name the endpoints that were actually probed. `cfg.endpoint` alone is
+    // misleading when the caller supplied its own list, which is exactly the
+    // case for an offloaded `llm` task carrying `payload.endpoints`.
     Err(anyhow!(
-        "no LLM at {} (or peer LAN endpoints) and no local .gguf model/server found",
-        cfg.endpoint
+        "no LLM answered at {}; no local .gguf model/server produced a reply",
+        candidates.join(", ")
     ))
 }
 
