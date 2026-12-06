@@ -1,7 +1,24 @@
-import { useCallback, useState } from 'react'
-import { api, getMobileAgentStatus, isUnreachable } from '../services/api'
+import { useCallback, useEffect, useState } from 'react'
+import { api, getMobileAgentStatus, isUnreachable, type DiscoveredRoom } from '../services/api'
 import { useApi } from '../hooks/useApi'
-import { ErrorNote, Logo } from './ui'
+import {
+  Badge,
+  ErrorNote,
+  Icon,
+  Logo,
+  Panel,
+  ScopeLabel,
+  StatusDot,
+} from './ui'
+
+// ---------------------------------------------------------------------------
+// First run. One decision: host a room here, or join one that already exists.
+//
+// There is no mode switch. A room always has one coordinator and an arbitrary
+// number of workers, which the daemon expresses as `network_mode: MULTIPLE`
+// (SINGLE would let only the host submit work, so workers could never offload
+// back to the host — the opposite of a mesh).
+// ---------------------------------------------------------------------------
 
 interface NetworkGatewayProps {
   onJoined: () => void
@@ -12,6 +29,7 @@ interface NetworkGatewayProps {
 
 export default function NetworkGatewayView({
   onJoined,
+  nodeId,
   notice,
   onClearNotice,
 }: NetworkGatewayProps) {
@@ -23,105 +41,143 @@ export default function NetworkGatewayView({
 
   const isMobileOrWeb = !api.isDesktop || /Android|iPhone|iPad/i.test(navigator.userAgent)
 
-  // Tab: 'create' | 'join'
-  const [activeTab, setActiveTab] = useState<'create' | 'join'>(() => (isMobileOrWeb ? 'join' : 'create'))
+  const [activeTab, setActiveTab] = useState<'create' | 'join'>(() =>
+    isMobileOrWeb ? 'join' : 'create',
+  )
 
-  // Create Room state
+  // create
   const [roomName, setRoomName] = useState('Mesh-Cluster')
-  const [networkMode, setNetworkMode] = useState<'SINGLE' | 'MULTIPLE'>('MULTIPLE')
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
 
-  // Join Room state
-  const [coordinatorIp, setCoordinatorIp] = useState(() => {
-    const saved = localStorage.getItem('mesh_coordinator_url')?.replace(/^https?:\/\//, '')
-    if (saved && (!isMobileOrWeb || (!saved.includes('127.0.0.1') && !saved.toLowerCase().includes('localhost')))) {
-      return saved
-    }
-    return isMobileOrWeb ? '' : '127.0.0.1:8080'
-  })
+  // join
+  const [coordinatorIp, setCoordinatorIp] = useState('')
   const [joinCode, setJoinCode] = useState('')
   const [displayName, setDisplayName] = useState(() => {
     if (typeof window !== 'undefined' && window.MeshAndroid?.getDeviceModel) {
       try {
-        const m = window.MeshAndroid.getDeviceModel()
-        if (m && m.trim()) return m.trim()
+        const model = window.MeshAndroid.getDeviceModel()
+        if (model && model.trim()) return model.trim()
       } catch {}
     }
-    return isMobileOrWeb ? 'Android-Phone' : 'My-Laptop'
+    return isMobileOrWeb ? 'Android-Phone' : ''
   })
+  const [nameEdited, setNameEdited] = useState(false)
   const [joining, setJoining] = useState(false)
   const [joinError, setJoinError] = useState<string | null>(null)
   const [scanning, setScanning] = useState(false)
   const [scanNotice, setScanNotice] = useState<string | null>(null)
+  const [discoveredRooms, setDiscoveredRooms] = useState<DiscoveredRoom[]>([])
+  const [showManualHost, setShowManualHost] = useState(false)
+  const [consentModalMode, setConsentModalMode] = useState<'create' | 'join' | null>(null)
+  const [consentTick, setConsentTick] = useState(0)
 
-  const coordinatorDown = isUnreachable(cluster.error)
-  const agentDown = isUnreachable(agent.error)
+  const deviceKey =
+    displayName.trim() || agent.data?.display_name?.trim() || nodeId || 'local-device'
 
-  const isLocalhostOnMobile =
-    isMobileOrWeb && (coordinatorIp.includes('127.0.0.1') || coordinatorIp.toLowerCase().includes('localhost'))
+  const activeConsentKey =
+    activeTab === 'create'
+      ? `mesh_v2_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
+      : `mesh_v2_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
 
-  async function handleAutoDetect() {
+  const isConsentAccepted = (key: string): boolean => {
+    void consentTick
+    try {
+      return Boolean(localStorage.getItem(key))
+    } catch {
+      return false
+    }
+  }
+
+  // Fill the display name from what this device actually reports.
+  useEffect(() => {
+    if (nameEdited || displayName.trim()) return
+    const realName =
+      agent.data?.capabilities?.platform?.hostname?.trim() || agent.data?.display_name?.trim()
+    if (realName) setDisplayName(realName)
+  }, [agent.data, nameEdited, displayName])
+
+  const scanRooms = useCallback(async () => {
     setScanning(true)
-    setScanNotice('Scanning local network for Mesh Coordinator...')
     setJoinError(null)
 
-    const candidates: string[] = []
-
-    // 1. Android gateway if reported by bridge
-    if (typeof window !== 'undefined' && window.MeshAndroid?.getGatewayIp) {
+    if (api.isDesktop) {
+      setScanNotice('Scanning this network for rooms…')
       try {
-        const gw = window.MeshAndroid.getGatewayIp()
-        if (gw && gw.trim()) candidates.push(`${gw.trim()}:8080`)
-      } catch {}
+        const rooms = await api.discoverRooms()
+        setDiscoveredRooms(rooms)
+        if (rooms.length === 1) {
+          setCoordinatorIp(rooms[0].endpoint.replace(/^https?:\/\//, ''))
+          setScanNotice(`Found “${rooms[0].room_name}” at ${rooms[0].endpoint.replace(/^https?:\/\//, '')}`)
+        } else if (rooms.length > 1) {
+          setScanNotice(`${rooms.length} rooms answered. Pick one below, or enter a code.`)
+        } else {
+          setScanNotice('No room answered. Enter the 6-digit code, or set the host address by hand.')
+        }
+      } catch {
+        setScanNotice('Scan finished without a result. Enter the 6-digit code instead.')
+      } finally {
+        setScanning(false)
+      }
+      return
     }
 
-    // 2. High-probability host IPs on Android hotspot & USB tethering
-    candidates.push('192.168.43.34:8080')
-    candidates.push('192.168.1.101:8080')
-    candidates.push('10.48.88.34:8080')
-
+    // Browser / Android fallback: probe the gateway and the usual hotspot ranges.
+    setScanNotice('Scanning this network for a host…')
+    const candidates: string[] = []
+    if (typeof window !== 'undefined' && window.MeshAndroid?.getGatewayIp) {
+      try {
+        const gateway = window.MeshAndroid.getGatewayIp()
+        if (gateway && gateway.trim()) candidates.push(`${gateway.trim()}:8080`)
+      } catch {}
+    }
     for (let i = 1; i <= 35; i++) {
       candidates.push(`192.168.43.${i}:8080`)
       candidates.push(`192.168.42.${i}:8080`)
     }
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= 35; i++) {
       candidates.push(`192.168.1.${i}:8080`)
       candidates.push(`192.168.0.${i}:8080`)
     }
 
     let foundHost: string | null = null
-
     const batchSize = 8
     for (let i = 0; i < candidates.length && !foundHost; i += batchSize) {
       const slice = candidates.slice(i, i + batchSize)
-      const promises = slice.map(async (host) => {
-        try {
-          const controller = new AbortController()
-          const timer = setTimeout(() => controller.abort(), 650)
-          const res = await fetch(`http://${host}/health`, { signal: controller.signal })
-          clearTimeout(timer)
-          if (res.ok) {
-            return host
-          }
-        } catch {
-          // unreachable
-        }
-        return null
-      })
-
-      const results = await Promise.all(promises)
+      const results = await Promise.all(
+        slice.map(async (host) => {
+          try {
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 650)
+            const res = await fetch(`http://${host}/health`, { signal: controller.signal })
+            clearTimeout(timer)
+            if (res.ok) return host
+          } catch {}
+          return null
+        }),
+      )
       foundHost = results.find((r) => r !== null) || null
     }
 
     if (foundHost) {
       setCoordinatorIp(foundHost)
-      setScanNotice(`Found active Mesh Coordinator at ${foundHost}!`)
+      setScanNotice(`Found a host at ${foundHost}.`)
     } else {
-      setScanNotice('Auto-detect finished. Please check your PC Overview screen and type the Host IP shown.')
+      setScanNotice('No host answered. Enter the address shown on the host’s Overview screen.')
     }
     setScanning(false)
-  }
+  }, [])
+
+  useEffect(() => {
+    if (activeTab === 'join' && api.isDesktop) void scanRooms()
+  }, [activeTab, scanRooms])
+
+  const coordinatorDown = isUnreachable(cluster.error)
+  const agentDown = isUnreachable(agent.error)
+
+  const isLocalhostOnMobile =
+    isMobileOrWeb &&
+    (coordinatorIp.includes('127.0.0.1') || coordinatorIp.toLowerCase().includes('localhost'))
 
   async function handlePastePayload() {
     try {
@@ -129,392 +185,576 @@ export default function NetworkGatewayView({
       if (!text) return
       try {
         const parsed = JSON.parse(text)
-        if (parsed.host) {
-          setCoordinatorIp(parsed.host.replace(/^https?:\/\//, ''))
-        }
-        if (parsed.code) {
-          setJoinCode(parsed.code)
-        }
-        setScanNotice('Imported IP & Code from clipboard!')
+        if (parsed.host) setCoordinatorIp(String(parsed.host).replace(/^https?:\/\//, ''))
+        if (parsed.code) setJoinCode(String(parsed.code))
+        setScanNotice('Imported the host address and code from the clipboard.')
         return
       } catch {}
 
-      if (text.includes(':8080')) {
-        const match = text.match(/(?:https?:\/\/)?([0-9a-zA-Z.:-]+:8080)/)
-        if (match && match[1]) {
-          setCoordinatorIp(match[1])
-          setScanNotice(`Pasted Host IP: ${match[1]}`)
-        }
-        const codeMatch = text.match(/(?:code=|#)([0-9]{6})/i)
-        if (codeMatch && codeMatch[1]) {
-          setJoinCode(codeMatch[1])
-        }
+      const hostMatch = text.match(/(?:https?:\/\/)?([0-9a-zA-Z.:-]+:8080)/)
+      if (hostMatch && hostMatch[1]) {
+        setCoordinatorIp(hostMatch[1])
+        setScanNotice(`Using host ${hostMatch[1]}.`)
       }
+      const codeMatch = text.match(/(?:code=|#)([0-9]{6})/i)
+      if (codeMatch && codeMatch[1]) setJoinCode(codeMatch[1])
     } catch {
-      // ignore
+      // clipboard denied; nothing to do
+    }
+  }
+
+  async function executeCreateRoom() {
+    if (!roomName.trim()) return
+    setCreating(true)
+    setCreateError(null)
+    try {
+      await api.createNetwork(roomName.trim())
+      localStorage.setItem('mesh_network_joined', 'true')
+      localStorage.setItem('mesh_network_role', 'ADMIN')
+      localStorage.setItem('mesh_room_name', roomName.trim())
+      localStorage.setItem('mesh_coordinator_url', 'http://127.0.0.1:8080')
+      onJoined()
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : 'Could not create the room')
+    } finally {
+      setCreating(false)
     }
   }
 
   async function handleCreateRoom(e: React.FormEvent) {
     e.preventDefault()
     if (!roomName.trim()) return
-    setCreating(true)
-    setCreateError(null)
-
-    try {
-      await api.createNetwork(roomName.trim(), networkMode)
-      localStorage.setItem('mesh_network_joined', 'true')
-      localStorage.setItem('mesh_room_name', roomName.trim())
-      onJoined()
-    } catch (err: any) {
-      setCreateError(err.message || 'Failed to create network room')
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  async function handleJoinRoom(e: React.FormEvent) {
-    e.preventDefault()
-    if (!joinCode.trim()) {
-      setJoinError('Please enter a valid 6-digit pairing code')
+    const key = `mesh_v2_consent:host:${roomName.trim().toLowerCase()}:${deviceKey.toLowerCase()}`
+    if (!isConsentAccepted(key)) {
+      setConsentModalMode('create')
       return
     }
-    if (!coordinatorIp.trim()) {
-      setJoinError('Please enter the Host Coordinator IP address')
+    await executeCreateRoom()
+  }
+
+  async function executeJoinRoom() {
+    const cleanCode = joinCode.trim().replace(/\s+/g, '')
+    if (!cleanCode || cleanCode.length !== 6) {
+      setJoinError('Enter the 6-digit code shown on the host device.')
+      return
+    }
+    if (!api.isDesktop && !coordinatorIp.trim()) {
+      setJoinError('Enter the host address, or use Scan to find it.')
       return
     }
     setJoining(true)
     setJoinError(null)
 
     try {
-      const normalizedHost = coordinatorIp.trim().startsWith('http')
-        ? coordinatorIp.trim()
-        : `http://${coordinatorIp.trim()}`
+      const manualHost = coordinatorIp.trim()
+      const normalizedHost = manualHost
+        ? manualHost.startsWith('http')
+          ? manualHost
+          : `http://${manualHost}`
+        : undefined
 
-      const currentSettings = await api.settings()
-      if (currentSettings.coordinator_url !== normalizedHost) {
-        await api.saveSettings({
-          ...currentSettings,
-          coordinator_url: normalizedHost,
-        })
+      if (!api.isDesktop && normalizedHost) {
+        const current = await api.settings()
+        if (current.coordinator_url !== normalizedHost) {
+          await api.saveSettings({ ...current, coordinator_url: normalizedHost })
+        }
       }
 
-      const mobileStatus = getMobileAgentStatus()
-      await api.joinNetwork(
-        joinCode.trim().toUpperCase(),
-        displayName.trim() || mobileStatus.display_name,
-        mobileStatus.capabilities,
-        mobileStatus.node_id,
+      const mobileStatus = !api.isDesktop ? getMobileAgentStatus() : null
+      const resolvedName =
+        displayName.trim() ||
+        agent.data?.capabilities?.platform?.hostname?.trim() ||
+        agent.data?.display_name?.trim() ||
+        mobileStatus?.display_name ||
+        'Worker-Node'
+
+      const resp = await api.joinNetwork(
+        cleanCode.toUpperCase(),
+        resolvedName,
+        normalizedHost,
+        mobileStatus?.capabilities,
+        mobileStatus?.node_id,
       )
 
-      localStorage.setItem('mesh_coordinator_url', normalizedHost)
+      const finalHost = resp.coordinator_url || normalizedHost || 'http://127.0.0.1:8080'
+      localStorage.setItem('mesh_coordinator_url', finalHost)
       localStorage.setItem('mesh_network_joined', 'true')
-      localStorage.setItem('mesh_room_name', displayName.trim())
-      localStorage.setItem('mesh_display_name', displayName.trim())
+      localStorage.setItem('mesh_network_role', 'WORKER')
+      localStorage.setItem('mesh_room_name', resp.cluster?.room_name || 'Mesh Room')
+      localStorage.setItem('mesh_display_name', resolvedName)
 
       onJoined()
-    } catch (err: any) {
-      setJoinError(err.message || 'Failed to join network. Check IP and pairing code.')
+    } catch (err) {
+      setJoinError(
+        err instanceof Error
+          ? err.message
+          : 'Could not join. Check that both devices are on the same network and the code has not expired.',
+      )
     } finally {
       setJoining(false)
     }
   }
 
+  async function handleJoinRoom(e: React.FormEvent) {
+    e.preventDefault()
+    const cleanCode = joinCode.trim().replace(/\s+/g, '')
+    if (!cleanCode || cleanCode.length !== 6) {
+      setJoinError('Enter the 6-digit code shown on the host device.')
+      return
+    }
+    if (!api.isDesktop && !coordinatorIp.trim()) {
+      setJoinError('Enter the host address, or use Scan to find it.')
+      return
+    }
+    const scope = (coordinatorIp.trim() || cleanCode).toLowerCase()
+    const key = `mesh_v2_consent:join:${scope}:${deviceKey.toLowerCase()}`
+    if (!isConsentAccepted(key)) {
+      setConsentModalMode('join')
+      return
+    }
+    await executeJoinRoom()
+  }
+
+  async function acceptConsentAndProceed() {
+    const mode = consentModalMode
+    if (!mode) return
+    const key =
+      mode === 'create'
+        ? `mesh_v2_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
+        : `mesh_v2_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          accepted: true,
+          version: 'v2',
+          mode,
+          device: deviceKey,
+          accepted_at_ms: Date.now(),
+        }),
+      )
+    } catch {
+      // storage full or blocked; the consent simply will not persist
+    }
+    setConsentTick((n) => n + 1)
+    setConsentModalMode(null)
+    if (mode === 'create') {
+      await executeCreateRoom()
+    } else {
+      await executeJoinRoom()
+    }
+  }
+
   return (
-    <div className="relative h-full w-full flex flex-col items-center justify-center overflow-y-auto overscroll-none bg-[#f5f7fb] px-4 py-3 text-slate-900 select-none">
-      {/* Subtle ambient light glow background */}
-      <div className="fixed inset-0 bg-[#f5f7fb] pointer-events-none" />
-      <div className="fixed inset-0 bg-[radial-gradient(ellipse_80%_60%_at_50%_-10%,rgba(37,99,235,0.07),transparent)] pointer-events-none" />
-      <div className="fixed inset-0 bg-[radial-gradient(circle_at_bottom_left,rgba(56,189,248,0.05),transparent_50%)] pointer-events-none" />
-      <div className="fixed -bottom-24 right-0 h-96 w-96 rounded-full bg-blue-100/50 blur-[100px] pointer-events-none" />
-
-      <div className="relative z-10 flex w-full max-w-lg flex-col items-center my-auto py-1">
-        {/* App Logo & Header */}
-        <div className="flex flex-col items-center text-center mb-3">
-          <div className="relative mb-2 flex items-center justify-center">
-            <div className="absolute -inset-2 rounded-2xl bg-blue-500/15 blur-lg" />
-            <Logo className="h-10 w-10 relative drop-shadow-[0_2px_8px_rgba(37,99,235,0.2)]" />
+    <div
+      className="flex h-full w-full items-start justify-center overflow-y-auto px-4 py-10"
+      style={{ background: 'var(--canvas)' }}
+    >
+      <div className="w-full max-w-[440px]">
+        {/* --- Identity -------------------------------------------------- */}
+        <div className="mb-5 flex items-center gap-2.5">
+          <Logo className="h-8 w-8" />
+          <div>
+            <p className="text-[14px] font-semibold leading-none tracking-tight">Mesh-Compute</p>
+            <p className="mt-1 text-[11px]" style={{ color: 'var(--ink-3)' }}>
+              Start or join a room, then this device's work goes to whichever
+              machine has room to run it.
+            </p>
           </div>
-
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
-            Mesh-Compute
-          </h1>
-          <p className="mt-0.5 text-[10px] font-mono uppercase tracking-widest text-slate-500">
-            Decentralized Compute Fabric & Control Plane
-          </p>
-          <p className="mt-1 max-w-md text-xs text-slate-500 leading-normal">
-            Create or join a private mesh network to link your devices. Heavy AAA games, 3D rendering, and local LLMs automatically offload to the device with the best GPU and RAM.
-          </p>
         </div>
 
-        {/* Central Gateway Box */}
-        <div className="w-full rounded-2xl border border-slate-200/80 bg-white p-6 sm:p-7 shadow-xl text-slate-900">
-          {/* Disconnection or room status notice */}
-          {notice && (
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 shadow-xs">
-              <div className="flex items-center gap-2">
-                <svg className="h-4 w-4 shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                </svg>
-                <span>{notice}</span>
-              </div>
-              {onClearNotice && (
-                <button
-                  type="button"
-                  onClick={onClearNotice}
-                  className="text-amber-500 hover:text-amber-800 transition"
-                  title="Dismiss"
-                >
-                  <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                  </svg>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Tab Selector */}
-          <div className="flex rounded-xl bg-slate-100 p-1 border border-slate-200">
-            <button
-              type="button"
-              onClick={() => setActiveTab('create')}
-              className={`flex-1 rounded-lg py-2 text-xs transition duration-150 ${
-                activeTab === 'create'
-                  ? 'bg-white text-blue-600 shadow-sm font-semibold'
-                  : 'text-slate-500 hover:text-slate-800 font-medium'
-              }`}
-            >
-              Create Network Room
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('join')}
-              className={`flex-1 rounded-lg py-2 text-xs transition duration-150 ${
-                activeTab === 'join'
-                  ? 'bg-white text-blue-600 shadow-sm font-semibold'
-                  : 'text-slate-500 hover:text-slate-800 font-medium'
-              }`}
-            >
-              Join Existing Room
-            </button>
-          </div>
-
-          {/* Form Content */}
-          <div className="mt-4">
-            {activeTab === 'create' ? (
-              <form onSubmit={handleCreateRoom} className="space-y-4">
-                {createError && <ErrorNote message={createError} />}
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700">
-                    Network Room Name
-                  </label>
-                  <input
-                    type="text"
-                    value={roomName}
-                    onChange={(e) => setRoomName(e.target.value)}
-                    placeholder="e.g. Mesh-Cluster"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                    required
-                  />
-                  <span className="mt-1 block text-[10px] text-slate-500">
-                    Name of the compute room visible to all connecting devices.
-                  </span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700">
-                    Network Topology Mode
-                  </label>
-                  <div className="mt-1.5 grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setNetworkMode('SINGLE')}
-                      className={`rounded-xl border p-3 text-left transition ${
-                        networkMode === 'SINGLE'
-                          ? 'border-blue-500 bg-blue-50/60 ring-1 ring-blue-500 text-blue-950'
-                          : 'border border-slate-200 bg-slate-50/70 hover:border-slate-300 text-slate-900'
-                      }`}
-                    >
-                      <div className="text-xs font-semibold">Single Peer</div>
-                      <div className="mt-0.5 text-[10px] text-slate-500">1:1 dedicated host-to-worker connection</div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setNetworkMode('MULTIPLE')}
-                      className={`rounded-xl border p-3 text-left transition ${
-                        networkMode === 'MULTIPLE'
-                          ? 'border-blue-500 bg-blue-50/60 ring-1 ring-blue-500 text-blue-950'
-                          : 'border border-slate-200 bg-slate-50/70 hover:border-slate-300 text-slate-900'
-                      }`}
-                    >
-                      <div className="text-xs font-semibold">Multiple Swarm</div>
-                      <div className="mt-0.5 text-[10px] text-slate-500">Distributed mesh with multiple devices</div>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="pt-1">
-                  <button
-                    type="submit"
-                    disabled={creating}
-                    className="w-full rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 text-sm shadow-md shadow-blue-500/20 transition hover:brightness-105 active:scale-98 disabled:opacity-50"
-                  >
-                    {creating ? 'Creating & Initializing Room...' : 'Create Network Room & Enter'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form onSubmit={handleJoinRoom} className="space-y-4">
-                {joinError && <ErrorNote message={joinError} />}
-
-                {/* Auto-detect / Paste helper notices */}
-                {scanNotice && (
-                  <div className="rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 text-xs text-blue-900 shadow-xs flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-blue-600">⚡</span>
-                      <span>{scanNotice}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setScanNotice(null)}
-                      className="text-blue-500 hover:text-blue-800 text-xs font-bold"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                )}
-
-                {/* Fast Host Linking Tools */}
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={scanning}
-                    onClick={handleAutoDetect}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100/90 text-blue-700 py-2 px-3 text-xs font-semibold shadow-2xs transition active:scale-98 disabled:opacity-50"
-                  >
-                    <span>{scanning ? '⏳' : '🔍'}</span>
-                    <span>{scanning ? 'Scanning Network...' : 'Auto-Detect PC Host'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handlePastePayload}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 py-2 px-3 text-xs font-semibold shadow-2xs transition active:scale-98"
-                    title="Paste IP and Join Code from clipboard"
-                  >
-                    <span>📋</span>
-                    <span>Paste IP/Code</span>
-                  </button>
-                </div>
-
-                {isLocalhostOnMobile && (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-900 shadow-xs">
-                    <p className="font-semibold flex items-center gap-1.5">
-                      <span>💡</span>
-                      <span>Notice for Mobile Devices:</span>
-                    </p>
-                    <p className="mt-1 leading-relaxed text-amber-800">
-                      <strong>127.0.0.1</strong> refers to this phone itself. To connect to your computer, enter your Host PC's IP address (for example: <code className="bg-amber-100 px-1 py-0.5 rounded font-mono">192.168.43.34:8080</code> or your PC's IP shown on its Overview screen).
-                    </p>
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700">
-                    Host Coordinator IP / Address
-                  </label>
-                  <input
-                    type="text"
-                    value={coordinatorIp}
-                    onChange={(e) => setCoordinatorIp(e.target.value)}
-                    placeholder={isMobileOrWeb ? 'e.g. 192.168.43.34:8080 (from PC Overview)' : '127.0.0.1:8080'}
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                    required
-                  />
-                  <span className="mt-1 block text-[10px] text-slate-500">
-                    The IP address and port (8080) of the primary host computer on your local network.
-                  </span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700">
-                    Pairing Code
-                  </label>
-                  <input
-                    type="text"
-                    value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value)}
-                    placeholder="e.g. 826797"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm uppercase tracking-wider text-slate-900 placeholder-slate-400 focus:bg-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                    required
-                  />
-                  <span className="mt-1 block text-[10px] text-slate-500">
-                    The active 6-digit code displayed on your host machine's Overview screen.
-                  </span>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700">
-                    This Device's Display Name
-                  </label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. Mobile-Phone"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                  />
-                </div>
-
-                <div className="pt-1">
-                  <button
-                    type="submit"
-                    disabled={joining}
-                    className="w-full rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 text-sm shadow-md shadow-blue-500/20 transition hover:brightness-105 active:scale-98 disabled:opacity-50"
-                  >
-                    {joining ? 'Connecting & Authenticating...' : 'Join Network Room & Enter'}
-                  </button>
-                </div>
-              </form>
+        {notice && (
+          <div
+            className="mb-3 flex items-start justify-between gap-3 rounded-md border px-3 py-2 text-[11.5px]"
+            style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--warn)' }}
+          >
+            <span className="min-w-0">{notice}</span>
+            {onClearNotice && (
+              <button type="button" onClick={onClearNotice} className="btn-quiet btn-sm -my-0.5 shrink-0">
+                Dismiss
+              </button>
             )}
           </div>
-        </div>
-
-        {/* Daemon & Agent Health indicator at bottom */}
-        {api.isDesktop ? (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-4 text-xs font-mono text-slate-500">
-            <div className="flex items-center gap-2">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  agentDown ? 'bg-amber-500' : agent.data ? 'bg-emerald-500' : 'bg-slate-300'
-                }`}
-              />
-              <span>Agent: 127.0.0.1:9797 ({agent.data ? 'Ready' : 'Checking'})</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  coordinatorDown ? 'bg-rose-500' : cluster.data ? 'bg-emerald-500' : 'bg-slate-300'
-                }`}
-              />
-              <span>Coordinator: 127.0.0.1:8080 ({cluster.data ? 'Ready' : 'Checking'})</span>
-            </div>
-          </div>
-        ) : (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-4 text-xs font-mono text-slate-500">
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              <span>Mobile Client: Ready</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-blue-500" />
-              <span>Mesh Network: Ready to Link</span>
-            </div>
-          </div>
         )}
+
+        <Panel>
+          {/* Two choices, not two modes: host or join. */}
+          <div
+            className="grid grid-cols-2 gap-1 border-b p-1.5"
+            style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)' }}
+          >
+            <TabButton active={activeTab === 'create'} onClick={() => setActiveTab('create')}>
+              Host a room
+            </TabButton>
+            <TabButton
+              active={activeTab === 'join'}
+              onClick={() => {
+                setActiveTab('join')
+                setCreateError(null)
+              }}
+            >
+              Join a room
+            </TabButton>
+          </div>
+
+          {activeTab === 'create' ? (
+            <form onSubmit={handleCreateRoom} className="space-y-4 px-4 py-4">
+              <div>
+                <p className="text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+                  This device will coordinate the room.
+                </p>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-3)' }}>
+                  Other devices join with a 6-digit code. Work is placed on whichever device has
+                  the headroom to run it, and results come back to the device that submitted it.
+                </p>
+              </div>
+
+              {createError && <ErrorNote message={createError} />}
+
+              <label className="block">
+                <span className="label">Room name</span>
+                <input
+                  type="text"
+                  value={roomName}
+                  onChange={(e) => setRoomName(e.target.value)}
+                  placeholder="Mesh-Cluster"
+                  className="input mt-1"
+                  required
+                />
+                <span className="mt-1 block text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                  Visible to every device that joins.
+                </span>
+              </label>
+
+              <div
+                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <span className="text-[11px] leading-snug" style={{ color: 'var(--ink-3)' }}>
+                  Reads CPU, memory, GPU and battery state to decide what to keep local.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConsentModalMode('create')}
+                  className="btn-quiet btn-sm shrink-0"
+                >
+                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What is observed'}
+                </button>
+              </div>
+
+              <button type="submit" disabled={creating} className="btn-primary w-full">
+                {creating ? 'Creating room…' : 'Create room'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleJoinRoom} className="space-y-4 px-4 py-4">
+              <div>
+                <p className="text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+                  Join a room that is already running.
+                </p>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-3)' }}>
+                  Enter the 6-digit code from the host device. On a desktop the host address is
+                  resolved automatically; on a phone, scan first.
+                </p>
+              </div>
+
+              {joinError && <ErrorNote message={joinError} />}
+
+              {scanNotice && (
+                <div
+                  className="flex items-start justify-between gap-3 rounded-md border px-3 py-2 text-[11.5px]"
+                  style={{ borderColor: 'var(--accent-line)', background: 'var(--accent-wash)', color: 'var(--accent-ink)' }}
+                >
+                  <span className="min-w-0">{scanNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setScanNotice(null)}
+                    className="shrink-0 text-[11px] font-semibold"
+                    title="Dismiss"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              <label className="block">
+                <span className="label">6-digit join code</span>
+                <input
+                  type="text"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value)}
+                  placeholder="000000"
+                  maxLength={6}
+                  inputMode="numeric"
+                  className="input mono mt-1 h-10 text-center text-[18px] font-bold tracking-[0.32em]"
+                  required
+                />
+                <span className="mt-1 block text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                  {api.isDesktop
+                    ? 'Shown on the host’s Overview screen. The host address is found for you.'
+                    : 'Shown on the host machine’s Overview screen.'}
+                </span>
+              </label>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={() => void scanRooms()}
+                  className="btn-secondary flex-1"
+                >
+                  <Icon name="refresh" className="h-3.5 w-3.5" />
+                  {scanning ? 'Scanning…' : 'Scan network'}
+                </button>
+                <button type="button" onClick={() => void handlePastePayload()} className="btn-secondary">
+                  <Icon name="copy" className="h-3.5 w-3.5" />
+                  Paste
+                </button>
+              </div>
+
+              {discoveredRooms.length > 0 && (
+                <div>
+                  <ScopeLabel>Rooms found</ScopeLabel>
+                  <div className="mt-1 max-h-36 space-y-1 overflow-y-auto">
+                    {discoveredRooms.map((room) => {
+                      const cleanHost = room.endpoint.replace(/^https?:\/\//, '')
+                      const selected = coordinatorIp === cleanHost
+                      return (
+                        <button
+                          key={room.cluster_id}
+                          type="button"
+                          onClick={() => {
+                            setCoordinatorIp(cleanHost)
+                            setScanNotice(`Selected “${room.room_name}”.`)
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left"
+                          style={
+                            selected
+                              ? { borderColor: 'var(--accent)', background: 'var(--accent-wash)' }
+                              : { borderColor: 'var(--line)' }
+                          }
+                        >
+                          <span className="min-w-0">
+                            <span className="block truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }}>
+                              {room.room_name}
+                            </span>
+                            <span className="mono block truncate text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                              {cleanHost}
+                            </span>
+                          </span>
+                          <Badge tone="ok" dot>
+                            {room.online_nodes} online
+                          </Badge>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {isLocalhostOnMobile && (
+                <div
+                  className="rounded-md border px-3 py-2 text-[11px] leading-relaxed"
+                  style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--warn)' }}
+                >
+                  <strong>127.0.0.1</strong> is this phone. Enter the host computer’s address instead,
+                  for example <span className="mono">192.168.1.20:8080</span>.
+                </div>
+              )}
+
+              <label className="block">
+                <span className="label">This device’s name</span>
+                <input
+                  type="text"
+                  value={displayName}
+                  onChange={(e) => {
+                    setNameEdited(true)
+                    setDisplayName(e.target.value)
+                  }}
+                  placeholder="Studio-Laptop"
+                  className="input mt-1"
+                />
+              </label>
+
+              {api.isDesktop && !showManualHost && !coordinatorIp ? (
+                <button
+                  type="button"
+                  onClick={() => setShowManualHost(true)}
+                  className="btn-quiet btn-sm -mt-1 px-0"
+                >
+                  Set the host address by hand
+                </button>
+              ) : (
+                <label className="block">
+                  <span className="label">
+                    Host address{api.isDesktop ? ' (optional)' : ''}
+                  </span>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      type="text"
+                      value={coordinatorIp}
+                      onChange={(e) => setCoordinatorIp(e.target.value)}
+                      placeholder="192.168.1.20:8080"
+                      className="input mono"
+                      required={!api.isDesktop}
+                    />
+                    {coordinatorIp && (
+                      <button
+                        type="button"
+                        onClick={() => setCoordinatorIp('')}
+                        className="btn-secondary btn-sm shrink-0"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </label>
+              )}
+
+              <div
+                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <span className="text-[11px] leading-snug" style={{ color: 'var(--ink-3)' }}>
+                  Remote tasks run in a restricted sandbox on this device.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConsentModalMode('join')}
+                  className="btn-quiet btn-sm shrink-0"
+                >
+                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What is observed'}
+                </button>
+              </div>
+
+              <button type="submit" disabled={joining} className="btn-primary w-full">
+                {joining ? 'Joining…' : 'Join room'}
+              </button>
+            </form>
+          )}
+        </Panel>
+
+        {/* --- Local services ------------------------------------------- */}
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 px-1 text-[11px]" style={{ color: 'var(--ink-3)' }}>
+          <span className="flex items-center gap-1.5">
+            <StatusDot state={agentDown ? 'bad' : agent.data ? 'ok' : 'idle'} />
+            {agentDown ? 'Agent not running' : agent.data ? 'Agent ready' : 'Agent starting'}
+          </span>
+          <span className="flex items-center gap-1.5">
+            <StatusDot state={coordinatorDown ? 'bad' : cluster.data ? 'ok' : 'idle'} />
+            {coordinatorDown
+              ? 'Coordinator not running'
+              : cluster.data
+                ? 'Coordinator ready'
+                : 'Coordinator starting'}
+          </span>
+          {api.isDesktop && agent.data && (
+            <span className="mono ml-auto">
+              127.0.0.1:{agent.data.control_port ?? 9797}
+            </span>
+          )}
+        </div>
       </div>
+
+      {/* --- Consent --------------------------------------------------- */}
+      {consentModalMode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center px-4 py-6"
+          style={{ background: 'rgba(22, 24, 29, 0.42)' }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="mesh-consent-title"
+        >
+          <div
+            className="w-full max-w-[460px] rounded-lg border bg-white"
+            style={{ borderColor: 'var(--line)', boxShadow: '0 12px 32px rgba(22,24,29,0.18)' }}
+          >
+            <div className="flex items-start justify-between gap-3 border-b px-4 py-3" style={{ borderColor: 'var(--line)' }}>
+              <div>
+                <ScopeLabel>Device consent</ScopeLabel>
+                <h2 id="mesh-consent-title" className="mt-1 text-[13.5px] font-semibold" style={{ color: 'var(--ink)' }}>
+                  {consentModalMode === 'create'
+                    ? `Host “${roomName.trim() || 'Mesh-Cluster'}”`
+                    : `Join as “${deviceKey}”`}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConsentModalMode(null)}
+                className="btn-quiet btn-sm -mr-1 shrink-0"
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2.5 px-4 py-3.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-2)' }}>
+              <div>
+                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
+                  1. What is observed
+                </p>
+                <p className="mt-0.5">
+                  <span className="mono">mesh-agent</span> reads CPU, memory, GPU/VRAM, battery and
+                  thermal state on this device to decide whether it has room to take work.
+                </p>
+              </div>
+              <div>
+                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
+                  2. What it does with that
+                </p>
+                <p className="mt-0.5">
+                  It keeps your reserves free, runs what fits locally, and hands the rest to another
+                  device in the room. Pause and Panic are always available in the top bar.
+                </p>
+              </div>
+              <div
+                className="rounded-md border px-3 py-2"
+                style={{ borderColor: 'var(--ok-line)', background: 'var(--ok-wash)', color: 'var(--ok)' }}
+              >
+                <p className="font-semibold">3. Remote work is sandboxed</p>
+                <p className="mt-0.5">
+                  Jobs that arrive from another device run with restricted privileges, resource caps
+                  and no network access.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t px-4 py-3" style={{ borderColor: 'var(--line)' }}>
+              <button type="button" onClick={() => setConsentModalMode(null)} className="btn-secondary">
+                Cancel
+              </button>
+              <button type="button" onClick={() => void acceptConsentAndProceed()} className="btn-primary">
+                Accept &amp; continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+  )
+}
+
+function TabButton({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded px-3 py-1.5 text-[12.5px] font-medium transition-colors"
+      style={
+        active
+          ? { background: 'var(--surface)', color: 'var(--ink)', boxShadow: 'inset 0 0 0 1px var(--line-strong)' }
+          : { color: 'var(--ink-3)' }
+      }
+    >
+      {children}
+    </button>
   )
 }

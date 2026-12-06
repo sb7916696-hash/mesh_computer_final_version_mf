@@ -26,19 +26,31 @@ export default class CrashScreen extends Component<Props, State> {
     if (!this.state.error) return this.props.children
 
     return (
-      <div className="flex h-full w-full items-center justify-center bg-[#f5f7fb] p-8">
-        <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-7 shadow-card">
+      <div
+        className="flex h-full w-full items-center justify-center p-8"
+        style={{ background: 'var(--canvas)', color: 'var(--ink)' }}
+      >
+        <div className="panel w-full max-w-lg p-6">
           <div className="flex items-center gap-3">
             <Logo className="h-9 w-9" />
             <div>
-              <p className="text-sm font-semibold text-slate-900">Mesh-Compute hit a UI error</p>
-              <p className="text-xs text-slate-500">The control plane keeps running in the background.</p>
+              <p className="text-[13.5px] font-semibold">Mesh-Compute hit a UI error</p>
+              <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--ink-3)' }}>
+                The control plane keeps running in the background.
+              </p>
             </div>
           </div>
-          <pre className="mt-5 max-h-40 overflow-auto rounded-lg bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-rose-700">
+          <pre
+            className="mono mt-4 max-h-40 overflow-auto rounded-md border p-3 text-[11px] leading-relaxed"
+            style={{
+              borderColor: 'var(--bad-line)',
+              background: 'var(--bad-wash)',
+              color: 'var(--bad)',
+            }}
+          >
             {this.state.error.message}
           </pre>
-          <div className="mt-5 flex gap-2">
+          <div className="mt-4 flex gap-2">
             <button className="btn-primary" onClick={() => window.location.reload()}>
               Reload window
             </button>

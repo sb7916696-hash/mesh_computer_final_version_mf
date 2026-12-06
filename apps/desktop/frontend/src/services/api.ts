@@ -104,13 +104,80 @@ export interface AdmissionPolicy {
   allow_when_throttled: boolean
 }
 
+export type OperatingMode = 'active' | 'paused' | 'panic' | 'observe_only'
+
+export interface SafetyState {
+  mode: OperatingMode
+  paused: boolean
+  panic: boolean
+  observe_only: boolean
+  crash_loop_tripped: boolean
+  fail_open: boolean
+  crash_loop_disable: boolean
+  reason: string | null
+  updated_at_ms: number
+}
+
+export interface SafetyAuditEntry {
+  seq: number
+  timestamp_ms: number
+  action: string
+  mode_before: OperatingMode
+  mode_after: OperatingMode
+  reason: string
+}
+
+export type CoverageStrategy =
+  | 'remote'
+  | 'chunk'
+  | 'gateway'
+  | 'stream'
+  | 'relief'
+  | 'ignored'
+  | 'local'
+
+export interface CoverageStats {
+  total: number
+  remote: number
+  chunk: number
+  gateway: number
+  stream: number
+  relief: number
+  ignored: number
+  local: number
+  offload_ratio?: number
+  observe_only?: boolean
+  strategies?: Record<CoverageStrategy, number>
+}
+
+export interface SafetyActionResponse {
+  ok: boolean
+  mode: OperatingMode
+  paused: boolean
+  panic: boolean
+  observe_only: boolean
+  cancelled_tasks?: number
+  ifeo_cleaned?: boolean
+  hooks_stopped?: boolean
+  gateway_stopped?: boolean
+  reason: string | null
+  safety: SafetyState
+  audit_log: SafetyAuditEntry[]
+}
+
 export interface AgentStatus {
   node_id: string
   display_name: string
   coordinator: string | null
   registered: boolean
+  /** Whether the donation gate would let a remote task run here right now. */
+  accepting_work?: boolean
+  /** Why it would refuse, when `accepting_work` is false. */
+  worker_blocked_reason?: string | null
   capabilities: NodeCapabilities
   policy: AdmissionPolicy
+  safety?: SafetyState
+  coverage?: CoverageStats
   active_tasks: number
   control_port: number
 }
@@ -243,52 +310,18 @@ export interface JoinNetworkResponse {
   node_id: string
   role: string
   lease_duration_ms: number
+  coordinator_url?: string
 }
 
-export interface HarnessModel {
-  id: string
-  name: string
-  service: string
+export interface DiscoveredRoom {
+  cluster_id: string
+  room_name: string
   endpoint: string
-  quantization: string | null
-  context_limit: number | null
-  size_bytes: number | null
-}
-
-export interface HarnessStatus {
-  built: boolean
-  node_available: boolean
-  node_version: string | null
-  root: string | null
-  cli: string | null
-  server_url: string
-  server_online: boolean
-  server_version: string | null
-  ready: boolean
-  detail: string
-}
-
-export interface LlmModel {
-  id: string
-  name: string
-  service: string
-  endpoint: string
-  quantization: string | null
-  context_limit: number | null
-  size_bytes: number | null
-}
-
-export interface LlmConfigView {
-  provider: string
-  endpoint: string
-  api_key_set: boolean
-  model: string
-  context_window: number
-  reachable: boolean
-  detail: string
-  models: LlmModel[]
-  harness_synced: boolean
-  harness_detail: string
+  network_mode: string
+  status: string
+  node_count: number
+  online_nodes: number
+  is_local: boolean
 }
 
 // --- shell settings -------------------------------------------------------
@@ -302,6 +335,11 @@ export interface Settings {
   reserve_cpu_percent: number
   reserve_memory_bytes: number
   reserve_vram_bytes: number
+  network_role?: string
+  display_name?: string
+  accept_remote_work?: boolean
+  allow_on_battery?: boolean
+  max_concurrent_tasks?: number
 }
 
 export interface SettingsView extends Settings {
@@ -424,85 +462,43 @@ async function browserJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (text ? JSON.parse(text) : null) as T
 }
 
+export function getBrowserAgentBase(): string {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    const saved = localStorage.getItem('mesh_agent_url')
+    if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '')
+  }
+  return 'http://127.0.0.1:9797'
+}
+
+async function agentBrowserJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const agentUrl = getBrowserAgentBase()
+  let res: Response
+  try {
+    res = await fetch(`${agentUrl}${path}`, {
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      ...init,
+    })
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e)
+    throw new ApiError(`cannot reach ${agentUrl}: ${reason}`, 0)
+  }
+  const text = await res.text()
+  if (!res.ok) {
+    let message = `request failed (${res.status})`
+    try {
+      const parsed = JSON.parse(text) as { error?: string }
+      if (parsed.error) message = parsed.error
+    } catch {
+      if (text.trim()) message = text.trim()
+    }
+    throw new ApiError(message, res.status, res.status === 401)
+  }
+  return (text ? JSON.parse(text) : null) as T
+}
+
 // ---------------------------------------------------------------------------
 // Public surface used by the views
 // ---------------------------------------------------------------------------
-
-export interface TaskSpec {
-  task_id: string
-  title: string
-  command: string
-  args: string[]
-  cwd?: string
-  parameters?: Record<string, string>
-  requested_strategy?: string
-  port_forwarding?: {
-    remote_port: number
-    local_port: number
-    protocol: string
-    service_label: string
-  }
-}
-
-export interface WorkloadEvaluationResult {
-  adapter_name: string
-  workload_type: string
-  strategy: string
-  decision: {
-    outcome: 'run_local' | 'conditional' | 'offload' | 'wait' | 'refuse'
-    reason: string
-    limitations?: string
-    constraint?: string
-    execution_strategy?: string
-  }
-  selected_node_id: string
-  selected_node_name: string
-  why_selected: string
-  requirements: {
-    cpu_millis: number
-    memory_bytes: number
-    vram_bytes: number
-    gpu_required: boolean
-  }
-  notes: string[]
-}
-
-export interface CapabilityGap {
-  requested_capability: string
-  current_limitation_reason: string
-  technical_feasibility: string
-  required_integration: string
-  required_protocol_infrastructure: string
-  required_hardware: string
-  required_os_support: string
-  implementation_complexity: string
-  limitations_and_risks: string
-  recommended_phases: string[]
-  concrete_verification_test: string
-  classification: string
-}
-
-export interface CapabilityGapReport {
-  generated_at_ms: number
-  total_questions: number
-  supported_features_count: number
-  gap_count: number
-  gaps: CapabilityGap[]
-}
-
-export interface QuestionItem {
-  id: string
-  category: string
-  title: string
-  description: string
-  default_value: boolean
-}
-
-export interface UserAnswer {
-  question_id: string
-  enabled: boolean
-  notes?: string
-}
 
 declare global {
   interface Window {
@@ -640,6 +636,11 @@ export const api = {
         reserve_cpu_percent: 25,
         reserve_memory_bytes: 1024 * 1024 * 1024,
         reserve_vram_bytes: 256 * 1024 * 1024,
+        network_role: typeof window !== 'undefined' ? (localStorage.getItem('mesh_network_role') || 'WORKER') : 'WORKER',
+        display_name: typeof window !== 'undefined' ? (localStorage.getItem('mesh_display_name') || 'Device') : 'Device',
+        accept_remote_work: true,
+        allow_on_battery: true,
+        max_concurrent_tasks: 2,
         resolved_data_dir: '/data/user/0/com.meshcompute.app',
         identity_path: '/data/user/0/com.meshcompute.app/identity.json',
         identity_present: true,
@@ -689,18 +690,42 @@ export const api = {
 
   agentStatus: () => (isTauri ? agentCommand<AgentStatus>('agent_status') : Promise.resolve(getMobileAgentStatus())),
   agentTasks: () => (isTauri ? agentCommand<AgentTask[]>('agent_tasks') : Promise.resolve([])),
-  agentPolicy: () =>
-    isTauri ? agentCommand<AdmissionPolicy>('agent_policy') : Promise.resolve(getMobileAgentStatus().policy),
-  updateAgentPolicy: async (policy: Partial<AdmissionPolicy>): Promise<AdmissionPolicy> => {
-    if (!isTauri) {
-      return { ...getMobileAgentStatus().policy, ...policy }
-    }
-    const reply = await invoke<Reply>('agent_policy_set', { policy })
-    return unwrap<AdmissionPolicy>(reply)
-  },
   agentCancel: async (taskId: string): Promise<void> => {
     if (!isTauri) return
     unwrap<unknown>(await invoke<Reply>('agent_cancel', { taskId }))
+  },
+
+  agentPause: async (reason?: string): Promise<SafetyActionResponse> => {
+    if (!isTauri) {
+      return agentBrowserJson<SafetyActionResponse>('/v1/pause', {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      })
+    }
+    const reply = await invoke<Reply>('agent_pause', { reason: reason ?? null })
+    return unwrap<SafetyActionResponse>(reply)
+  },
+
+  agentResume: async (reason?: string): Promise<SafetyActionResponse> => {
+    if (!isTauri) {
+      return agentBrowserJson<SafetyActionResponse>('/v1/resume', {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      })
+    }
+    const reply = await invoke<Reply>('agent_resume', { reason: reason ?? null })
+    return unwrap<SafetyActionResponse>(reply)
+  },
+
+  agentPanic: async (reason?: string): Promise<SafetyActionResponse> => {
+    if (!isTauri) {
+      return agentBrowserJson<SafetyActionResponse>('/v1/panic', {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      })
+    }
+    const reply = await invoke<Reply>('agent_panic', { reason: reason ?? null })
+    return unwrap<SafetyActionResponse>(reply)
   },
 
   coordinatorTasks: () =>
@@ -726,27 +751,38 @@ export const api = {
       }),
     ),
 
-  createNetwork: (roomName: string, mode?: string) =>
+  createNetwork: (roomName: string) =>
     coordinatorCommand<NetworkSession>(
       'coordinator_network_create',
-      { roomName, networkMode: mode ?? 'SINGLE' },
+      { roomName, networkMode: 'MULTIPLE' },
       () =>
         browserJson<NetworkSession>('/api/v1/network/create', {
           method: 'POST',
           body: JSON.stringify({
             room_name: roomName,
-            network_mode: mode ?? 'SINGLE',
+            network_mode: 'MULTIPLE',
           }),
         }),
     ),
 
-  joinNetwork: (code: string, displayName: string, capabilities?: NodeCapabilities, nodeId?: string) => {
+  discoverRooms: async (): Promise<DiscoveredRoom[]> => {
+    if (!isTauri) return []
+    return invoke<DiscoveredRoom[]>('discover_network_rooms')
+  },
+
+  joinNetwork: (
+    code: string,
+    displayName: string,
+    coordinatorUrl?: string,
+    capabilities?: NodeCapabilities,
+    nodeId?: string,
+  ) => {
     const activeNodeId = nodeId || (typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') || undefined : undefined)
     const activeCaps = capabilities || (typeof window !== 'undefined' ? getMobileAgentStatus().capabilities : undefined)
 
     return coordinatorCommand<JoinNetworkResponse>(
       'coordinator_network_join',
-      { code, displayName },
+      { code, displayName, coordinatorUrl: coordinatorUrl?.trim() ? coordinatorUrl.trim() : null },
       () =>
         browserJson<JoinNetworkResponse>('/api/v1/network/join', {
           method: 'POST',
@@ -760,6 +796,13 @@ export const api = {
     )
   },
 
+  leaveNetwork: async (): Promise<void> => {
+    if (isTauri) {
+      await invoke<void>('coordinator_network_leave')
+      return
+    }
+  },
+
   sendHeartbeat: (nodeId: string, capabilities?: NodeCapabilities) =>
     browserJson<{ ok: boolean; server_time_ms: number; lease_duration_ms: number }>('/api/v1/worker/heartbeat', {
       method: 'POST',
@@ -770,35 +813,19 @@ export const api = {
       }),
     }),
 
-  submitCoordinatorTask: (task: {
-    name: string
-    workload_type?: string
-    priority?: string
-    payload?: any
-    requirements?: any
-    submitted_by?: string
-  }) =>
-    coordinatorCommand<{ task_id: string; state: string }>(
-      'coordinator_task_submit',
-      { task },
-      () =>
-        browserJson<{ task_id: string; state: string }>('/api/v1/tasks', {
-          method: 'POST',
-          body: JSON.stringify(task),
-        }),
-    ),
-
   networkSession: () =>
     coordinatorCommand<NetworkSession>('coordinator_network_session', {}, () =>
       browserJson<NetworkSession>('/api/v1/network/session'),
     ),
 
   resetNetwork: () =>
-    coordinatorCommand<NetworkSession>('coordinator_network_reset', {}, () =>
-      browserJson<NetworkSession>('/api/v1/network/reset', {
-        method: 'POST',
-      }),
-    ),
+    coordinatorCommand<NetworkSession>('coordinator_network_reset', {}, () => {
+      const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
+      const path = nodeId
+        ? `/api/v1/network/reset?node_id=${encodeURIComponent(nodeId)}`
+        : '/api/v1/network/reset'
+      return browserJson<NetworkSession>(path, { method: 'POST' })
+    }),
 
   cancelCoordinatorTask: (taskId: string) =>
     coordinatorCommand<unknown>(
@@ -809,69 +836,6 @@ export const api = {
           method: 'POST',
           body: '{}',
         }),
-    ),
-
-  harness: () =>
-    coordinatorCommand<HarnessStatus>('coordinator_harness', {}, () =>
-      browserJson<HarnessStatus>('/api/v1/harness'),
-    ),
-
-  models: () =>
-    coordinatorCommand<HarnessModel[]>('coordinator_models', {}, () =>
-      browserJson<HarnessModel[]>('/api/v1/harness/models'),
-    ),
-
-  llmConfig: () =>
-    coordinatorCommand<LlmConfigView>('coordinator_llm_config', {}, () =>
-      browserJson<LlmConfigView>('/api/v1/llm/config'),
-    ),
-
-  saveLlmConfig: (input: { endpoint: string; apiKey?: string; model?: string }) =>
-    coordinatorCommand<LlmConfigView>(
-      'coordinator_llm_config_set',
-      {
-        endpoint: input.endpoint,
-        apiKey: input.apiKey,
-        model: input.model,
-      },
-      () =>
-        browserJson<LlmConfigView>('/api/v1/llm/config', {
-          method: 'POST',
-          body: JSON.stringify({
-            endpoint: input.endpoint,
-            api_key: input.apiKey,
-            model: input.model,
-          }),
-        }),
-    ),
-
-  evaluateWorkload: (spec: TaskSpec) =>
-    coordinatorCommand<WorkloadEvaluationResult>('workload_evaluate', { taskSpec: spec }, () =>
-      browserJson<WorkloadEvaluationResult>('/api/v1/workloads/evaluate', {
-        method: 'POST',
-        body: JSON.stringify(spec),
-      }),
-    ),
-
-  submitWorkload: (spec: TaskSpec) =>
-    coordinatorCommand<{ task_id: string; status: string; strategy: string }>('workload_submit', { taskSpec: spec }, () =>
-      browserJson<{ task_id: string; status: string; strategy: string }>('/api/v1/workloads/submit', {
-        method: 'POST',
-        body: JSON.stringify(spec),
-      }),
-    ),
-
-  getQuestionnaireQuestions: () =>
-    coordinatorCommand<QuestionItem[]>('questionnaire_get_questions', {}, () =>
-      browserJson<QuestionItem[]>('/api/v1/questionnaire/questions'),
-    ),
-
-  evaluateQuestionnaire: (answers: UserAnswer[]) =>
-    coordinatorCommand<CapabilityGapReport>('questionnaire_evaluate_answers', { answers }, () =>
-      browserJson<CapabilityGapReport>('/api/v1/questionnaire/evaluate', {
-        method: 'POST',
-        body: JSON.stringify(answers),
-      }),
     ),
 
   hostIp: async (): Promise<string> => {
@@ -906,15 +870,6 @@ export const api = {
       return await invoke<string[]>('host_ips')
     } catch {
       return ['127.0.0.1']
-    }
-  },
-
-  appQuit: async (): Promise<void> => {
-    if (!isTauri) return
-    try {
-      await invoke('app_quit')
-    } catch {
-      // ignore
     }
   },
 }
@@ -962,31 +917,11 @@ export function formatRelative(ms: number | null | undefined): string {
   return `${Math.floor(delta / 86_400_000)}d ago`
 }
 
-export function formatClock(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return '—'
-  return new Date(ms).toLocaleString()
-}
-
 /** Wall time from submission to completion (or now), for an offloaded task. */
 export function taskLatency(task: CoordinatorTask): number | null {
   if (!Number.isFinite(task.created_at_ms) || task.created_at_ms <= 0) return null
   const end = task.completed_at_ms ?? Date.now()
   return Math.max(0, end - task.created_at_ms)
-}
-
-/** Execution time from first start to completion (or now). */
-export function taskRuntime(task: CoordinatorTask): number | null {
-  if (task.started_at_ms === null) return null
-  const end = task.completed_at_ms ?? Date.now()
-  return Math.max(0, end - task.started_at_ms)
-}
-
-export function taskOutput(result: unknown): string {
-  if (!result || typeof result !== 'object') return ''
-  const record = result as Record<string, unknown>
-  if (typeof record.stdout === 'string' && record.stdout.trim()) return record.stdout.trim()
-  if (typeof record.response === 'string' && record.response.trim()) return record.response.trim()
-  return ''
 }
 
 /** Why the origin decided to move this task; empty when it recorded nothing. */

@@ -6,8 +6,6 @@ export interface UseApiResult<T> {
   loading: boolean
   /** Last failure. `data` is kept so a view can show the stale snapshot. */
   error: Error | null
-  /** When the last successful read finished, or null before the first one. */
-  updatedAt: number | null
   refetch: () => void
 }
 
@@ -28,7 +26,6 @@ export function useApi<T>(fetcher: () => Promise<T>, intervalMs = 5000): UseApiR
   const [data, setData] = useState<T | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<Error | null>(null)
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null)
 
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
@@ -51,7 +48,6 @@ export function useApi<T>(fetcher: () => Promise<T>, intervalMs = 5000): UseApiR
           if (!mounted.current) return
           setData(result)
           setError(null)
-          setUpdatedAt(Date.now())
         } catch (e) {
           if (!mounted.current) return
           setError(e instanceof Error ? e : new Error(String(e)))
@@ -123,5 +119,5 @@ export function useApi<T>(fetcher: () => Promise<T>, intervalMs = 5000): UseApiR
     void run(true)
   }, [run])
 
-  return { data, loading, error, updatedAt, refetch }
+  return { data, loading, error, refetch }
 }

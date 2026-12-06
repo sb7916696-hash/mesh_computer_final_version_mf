@@ -12,21 +12,20 @@ import {
 import { useApi } from '../hooks/useApi'
 import {
   Badge,
-  Bar,
-  Card,
-  CardHead,
   Empty,
   ErrorNote,
+  Figure,
   Loading,
-  Stat,
+  Panel,
+  PanelHead,
   Unavailable,
   nodeTone,
 } from './ui'
 
 // ---------------------------------------------------------------------------
-// Nodes lists the members of the room the coordinator knows about. It replaces
-// the old "Workers" screen: a browser tab can no longer join, so every row is a
-// device running mesh-agent. The panel is read-only.
+// Nodes is the room roster: one row per device running mesh-agent. Phones and
+// desktops appear the same way; the OS column is what tells them apart, and the
+// capability columns are what actually decide whether a task can run there.
 // ---------------------------------------------------------------------------
 
 function sortedNodes(nodes: CoordinatorNode[]): CoordinatorNode[] {
@@ -39,208 +38,204 @@ function sortedNodes(nodes: CoordinatorNode[]): CoordinatorNode[] {
   })
 }
 
+/** A compact OS label: `Windows 11`, `Android 14`, etc. */
+function osLabel(node: CoordinatorNode): string {
+  if (!node.os_name) return '—'
+  const version = node.os_version ? ` ${node.os_version}` : ''
+  return `${node.os_name}${version}`
+}
+
 export default function NodesView({ nodeId }: { nodeId: string | null }) {
   const fetcher = useCallback(() => api.coordinatorNodes(), [])
   const nodes = useApi(fetcher, 5000)
 
   const rows = useMemo(() => sortedNodes(nodes.data ?? []), [nodes.data])
   const online = rows.filter((node) => node.status.toLowerCase() === 'online').length
-  const memory = rows.reduce((total, node) => total + (node.memory_available_bytes || 0), 0)
+  const memory = rows.reduce((total, node) => total + (node.status.toLowerCase() === 'online' ? node.memory_available_bytes : 0), 0)
+  const phones = rows.filter((node) => /android|ios/i.test(node.os_name)).length
+  const gpus = rows.filter((node) => Boolean(node.gpu_model)).length
 
   const unauthorized = isUnauthorized(nodes.error)
   const unreachable = isUnreachable(nodes.error)
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2 className="text-[18px] font-semibold tracking-tight text-slate-900">Nodes</h2>
-          <p className="mt-0.5 text-[12.5px] text-slate-500">
-            Devices that joined this room with mesh-agent. Each one decides for itself what it runs.
-          </p>
+    <div className="space-y-4">
+      <Panel>
+        <div className="grid grid-cols-2 divide-x lg:grid-cols-4" style={{ borderColor: 'var(--line)' }}>
+          <Figure label="Members" value={rows.length} hint={`${online} online now`} />
+          <Figure label="Free memory" value={formatBytes(memory)} hint="sum of online members" />
+          <Figure label="Phones" value={phones} hint={phones > 0 ? 'Android devices in the room' : 'none joined'} />
+          <Figure label="With a GPU" value={gpus} hint="can take GPU-bound work" />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={unreachable ? 'red' : unauthorized ? 'amber' : online > 0 ? 'green' : 'slate'}>
-            {unreachable
-              ? 'coordinator unreachable'
-              : unauthorized
-                ? 'session rejected'
-                : `${online} of ${rows.length} online`}
-          </Badge>
-          <button type="button" onClick={() => nodes.refetch()} className="btn-secondary text-xs">
-            Refresh
-          </button>
-        </div>
-      </div>
+      </Panel>
 
-      {nodes.error && (
-        <ErrorNote
-          message={
-            unauthorized
-              ? `${nodes.error.message}. The coordinator needs a session token; the shell reads it from MESH_DASHBOARD_SESSION or session.token in its own data directory.`
-              : nodes.error.message
+      <Panel>
+        <PanelHead
+          title="Room roster"
+          detail="Devices that joined this room with mesh-agent. Each decides for itself what it runs."
+          action={
+            <div className="flex items-center gap-2">
+              <Badge tone={unreachable ? 'bad' : unauthorized ? 'warn' : online > 0 ? 'ok' : 'neutral'} dot>
+                {unreachable ? 'unreachable' : unauthorized ? 'session rejected' : `${online}/${rows.length} online`}
+              </Badge>
+              <button type="button" onClick={() => nodes.refetch()} className="btn-secondary btn-sm">
+                Refresh
+              </button>
+            </div>
           }
         />
-      )}
 
-      {rows.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <Stat
-            label="Members"
-            tone={online > 0 ? 'green' : 'slate'}
-            value={rows.length}
-            hint={`${online} online right now`}
-          />
-          <Stat label="Free memory" value={formatBytes(memory)} hint="sum of what every member reports" />
-          <Stat
-            label="Queued work"
-            tone="amber"
-            value={rows.reduce((total, node) => total + (node.queue_depth || 0), 0)}
-            hint="tasks waiting on a member"
-          />
-          <Stat
-            label="Runtimes offered"
-            tone="blue"
-            value={new Set(rows.flatMap((node) => node.runtimes)).size}
-            hint="distinct runtime names across the room"
-          />
-        </div>
-      )}
-
-      {nodes.loading && !nodes.data ? (
-        <Card>
-          <Loading label="Reading room members..." />
-        </Card>
-      ) : rows.length === 0 ? (
-        <Card>
-          <Empty
-            title="No member has registered"
-            hint="Start mesh-agent on a device with --coordinator pointing at this room; it appears here on its next heartbeat."
-          />
-        </Card>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-2">
-          {rows.map((node) => (
-            <NodeCard key={node.node_id} node={node} mine={node.node_id === nodeId} />
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function NodeCard({ node, mine }: { node: CoordinatorNode; mine: boolean }) {
-  const memoryUsed =
-    node.memory_total_bytes > 0
-      ? Math.max(0, 100 - (node.memory_available_bytes / node.memory_total_bytes) * 100)
-      : null
-
-  return (
-    <Card>
-      <CardHead
-        title={node.display_name || shortId(node.node_id)}
-        detail={`${node.hostname || 'hostname not reported'} / ${node.role} / ${node.trust_state}`}
-        action={
-          <div className="flex items-center gap-2">
-            {mine && <Badge tone="blue">this device</Badge>}
-            <Badge tone={nodeTone(node.status)}>{node.status.toLowerCase()}</Badge>
-          </div>
-        }
-      />
-      <div className="px-5 py-4">
-        <div className="grid gap-x-6 sm:grid-cols-2">
-          <div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">Node id</span>
-              <span className="truncate font-mono text-[11px] text-slate-700" title={node.node_id}>
-                {shortId(node.node_id, 14)}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">Platform</span>
-              <span className="truncate text-right text-xs font-medium text-slate-800">
-                {node.os_name
-                  ? `${node.os_name} ${node.os_version} (${node.architecture})`
-                  : '—'}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">CPU</span>
-              <span className="truncate text-right text-xs font-medium text-slate-800">
-                {node.cpu_model || <Unavailable reason="the node reported no CPU model" />}
-                {node.cpu_cores > 0 ? ` / ${node.cpu_cores} threads` : ''}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 py-2">
-              <span className="text-xs text-slate-500">Round trip</span>
-              <span className="text-xs font-medium text-slate-800">
-                {Number.isFinite(node.rtt_ms) ? `${Math.round(node.rtt_ms)} ms` : '—'}
-              </span>
-            </div>
-          </div>
-          <div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">Memory available</span>
-              <span className="text-right text-xs font-medium text-slate-800">
-                {node.memory_total_bytes > 0
-                  ? `${formatBytes(node.memory_available_bytes)} of ${formatBytes(node.memory_total_bytes)}`
-                  : '—'}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">GPU</span>
-              <span className="truncate text-right text-xs font-medium text-slate-800">
-                {node.gpu_model
-                  ? `${node.gpu_model}${node.vram_total_bytes > 0 ? ` / ${formatBytes(node.vram_total_bytes)}` : ''}`
-                  : <Unavailable reason="the node reported no GPU" />}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 border-b border-slate-100 py-2">
-              <span className="text-xs text-slate-500">Free storage</span>
-              <span className="text-right text-xs font-medium text-slate-800">
-                {formatBytes(node.storage_available_bytes)}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-3 py-2">
-              <span className="text-xs text-slate-500">Last heartbeat</span>
-              <span className="text-right text-xs font-medium text-slate-800">
-                {formatRelative(node.last_seen_ms)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-3">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-slate-500">CPU utilization</span>
-            <span className="font-medium text-slate-800">{formatPercent(node.cpu_utilization)}</span>
-          </div>
-          <Bar value={node.cpu_utilization} className="mt-1.5" />
-        </div>
-        {memoryUsed !== null && (
-          <div className="mt-3">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-500">Memory in use</span>
-              <span className="font-medium text-slate-800">{formatPercent(memoryUsed)}</span>
-            </div>
-            <Bar value={memoryUsed} tone="amber" className="mt-1.5" />
+        {nodes.error && (
+          <div className="px-4 pt-3">
+            <ErrorNote
+              message={
+                unauthorized
+                  ? `${nodes.error.message}. The coordinator needs a session token; the shell reads it from MESH_DASHBOARD_SESSION or session.token in its own data directory.`
+                  : nodes.error.message
+              }
+            />
           </div>
         )}
 
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {node.runtimes.length > 0 ? (
-            node.runtimes.map((runtime) => (
-              <Badge key={runtime} tone="blue">
-                {runtime}
-              </Badge>
-            ))
-          ) : (
-            <span className="text-[11px] text-slate-500">
-              No runtime reported by this node.
-            </span>
-          )}
-        </div>
-      </div>
-    </Card>
+        {nodes.loading && !nodes.data ? (
+          <Loading label="Reading room members…" />
+        ) : rows.length === 0 ? (
+          <Empty
+            title="No member has registered"
+            hint="Start mesh-agent on a device pointed at this room; it appears here on its next heartbeat."
+          />
+        ) : (
+          <div className="overflow-auto">
+            <table className="dt">
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th>Platform</th>
+                  <th>CPU</th>
+                  <th className="text-right">Memory</th>
+                  <th>GPU</th>
+                  <th className="text-right">Queue</th>
+                  <th className="text-right">RTT</th>
+                  <th className="text-right">Seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((node) => {
+                  const isMine = node.node_id === nodeId
+                  const memPct =
+                    node.memory_total_bytes > 0
+                      ? Math.max(0, Math.round(100 - (node.memory_available_bytes / node.memory_total_bytes) * 100))
+                      : null
+                  return (
+                    <tr key={node.node_id}>
+                      <td className="max-w-[190px]">
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate font-medium" style={{ color: 'var(--ink)' }} title={node.display_name}>
+                            {node.display_name || shortId(node.node_id, 12)}
+                          </p>
+                          {isMine && <Badge tone="accent">you</Badge>}
+                        </div>
+                        <p className="mono text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                          {shortId(node.node_id, 14)} · {node.role.toLowerCase()}
+                          {node.trust_state && node.trust_state.toLowerCase() !== 'trusted'
+                            ? ` · ${node.trust_state.toLowerCase()}`
+                            : ''}
+                        </p>
+                      </td>
+                      <td className="max-w-[140px]">
+                        <p className="truncate text-[11.5px]" title={osLabel(node)}>
+                          {osLabel(node)}
+                        </p>
+                        <div className="mt-0.5 flex items-center gap-1">
+                          <Badge tone={nodeTone(node.status)} dot>
+                            {node.status.toLowerCase()}
+                          </Badge>
+                        </div>
+                      </td>
+                      <td className="max-w-[190px]">
+                        <p className="truncate text-[11.5px]" title={node.cpu_model}>
+                          {node.cpu_model || <Unavailable reason="the node reported no CPU model" />}
+                        </p>
+                        <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                          {node.cpu_cores > 0 ? `${node.cpu_cores} threads · ` : ''}
+                          {formatPercent(node.cpu_utilization)} busy
+                        </p>
+                      </td>
+                      <td className="text-right whitespace-nowrap">
+                        {node.memory_total_bytes > 0 ? (
+                          <>
+                            <p className="mono text-[11.5px]">{formatBytes(node.memory_available_bytes)} free</p>
+                            <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                              of {formatBytes(node.memory_total_bytes)}
+                              {memPct !== null ? ` · ${memPct}% used` : ''}
+                            </p>
+                          </>
+                        ) : (
+                          <Unavailable reason="the node reported no memory totals" />
+                        )}
+                      </td>
+                      <td className="max-w-[140px]">
+                        {node.gpu_model ? (
+                          <>
+                            <p className="truncate text-[11.5px]" title={node.gpu_model}>
+                              {node.gpu_model}
+                            </p>
+                            {node.vram_total_bytes > 0 && (
+                              <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                                {formatBytes(node.vram_total_bytes)} VRAM
+                              </p>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[11.5px]" style={{ color: 'var(--ink-4)' }}>
+                            none
+                          </span>
+                        )}
+                      </td>
+                      <td className="mono text-right">{node.queue_depth}</td>
+                      <td className="mono text-right whitespace-nowrap">
+                        {Number.isFinite(node.rtt_ms) ? `${Math.round(node.rtt_ms)} ms` : '—'}
+                      </td>
+                      <td className="text-right whitespace-nowrap text-[11px]" style={{ color: 'var(--ink-3)' }}>
+                        {formatRelative(node.last_seen_ms)}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      {rows.length > 0 && (
+        <Panel>
+          <PanelHead
+            title="Runtimes offered"
+            detail="A task can only be placed on a node that advertises a runtime it can execute."
+          />
+          <div className="space-y-2 px-4 py-3">
+            {rows.map((node) => (
+              <div key={node.node_id} className="flex flex-wrap items-center gap-2 border-b pb-2 last:border-0 last:pb-0" style={{ borderColor: 'var(--hairline)' }}>
+                <span className="w-[150px] shrink-0 truncate text-[11.5px]" style={{ color: 'var(--ink-2)' }}>
+                  {node.display_name || shortId(node.node_id, 12)}
+                </span>
+                {node.runtimes.length > 0 ? (
+                  node.runtimes.map((runtime) => (
+                    <Badge key={runtime} tone="neutral">
+                      {runtime}
+                    </Badge>
+                  ))
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--ink-4)' }}>
+                    none reported
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
+    </div>
   )
 }
