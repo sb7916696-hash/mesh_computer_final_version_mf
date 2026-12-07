@@ -1248,11 +1248,39 @@ impl AppState {
         // must split by layer. Recording the mechanism on the task is what makes
         // the choice visible instead of implied.
         let mechanism = self.route_mechanism(&task, &candidates);
+        // The router can answer "no device can hold this". Such a task is
+        // not queued in the ordinary sense: it would sit until a capable
+        // device joined. It is recorded with the router's own words rather
+        // than being scheduled onto whoever polled first; calling it `local`
+        // would be a quiet lie, because nothing here can claim it.
+        let blocked = mechanism.blocked;
+        let blocked_reason = mechanism.reason.clone();
+        // The router names the mechanism, but the scheduler chooses the
+        // node, and the two can disagree: the router may name a device the
+        // scheduler declines to use. The recorded label must describe what
+        // actually happened, so `local` and `remote_single` are re-derived
+        // from the assigned node below. The mechanisms that are not about
+        // *where* a task runs (distributed, layer_split, remote_session) are
+        // kept as the router said.
+        let router_mechanism = mechanism.mechanism.clone();
         {
             let mut tasks = self.tasks.write().unwrap();
             if let Some(t) = tasks.get_mut(task_id) {
-                t.mechanism = Some(mechanism.mechanism.clone());
+                // A blocked task has no mechanism: nothing was chosen,
+                // because nothing could run it. Recording `local` would
+                // name a placement that does not exist.
+                t.mechanism = if blocked {
+                    None
+                } else {
+                    Some(mechanism.mechanism.clone())
+                };
+                if blocked {
+                    t.plan_reason = Some(blocked_reason);
+                }
             }
+        }
+        if blocked {
+            return false;
         }
 
         match self.scheduler.schedule(&profile, &candidates, &ctx) {
@@ -1278,6 +1306,18 @@ impl AppState {
                         t.assigned_node_name = Some(node_name.clone());
                         t.estimated_ms = Some(plan.estimated_completion_ms);
                         t.plan_reason = Some(plan.reason.clone());
+                        t.mechanism = Some(match router_mechanism.as_str() {
+                            // These describe *how* the work travels, and the
+                            // scheduler does not express them; the router's
+                            // word is the only one available.
+                            m @ ("distributed" | "layer_split" | "remote_session") => {
+                                m.to_string()
+                            }
+                            // Everything else is a whole-task placement, so
+                            // the assigned node settles local vs remote.
+                            _ if node_id == self.local_node_id => "local".to_string(),
+                            _ => "remote_single".to_string(),
+                        });
                         // An attempt is counted when a worker actually claims the
                         // task (`claim_next`), not when it is scheduled: counting
                         // both made a single successful run report two attempts.
@@ -1538,7 +1578,15 @@ impl AppState {
                 // only once the origin has finished staging its inputs.
                 if t.state == "PENDING"
                     && t.input_transfer_state != "staging"
-                    && node_matches_runtime(&caps, &t.workload_type)
+                    // The declared footprint is honoured here too, not only
+                    // in the planner. `claim_next` lets a device help itself
+                    // to pending work, so without this check a coordinator on
+                    // a GPU-less host would run a task that declared 20 GiB
+                    // of VRAM simply because it asked for work first. The
+                    // requirement is the user's statement of what the task
+                    // needs; a device that cannot hold it must not claim it,
+                    // whether or not a planner was involved.
+                    && claim_fits(&caps, &t.requirements)
                 {
                     if t.admission
                         .as_ref()
@@ -2715,6 +2763,34 @@ fn priority_from_u8(v: u8) -> PriorityClass {
 /// An agent that reports no runtimes predates runtime reporting, so it is
 /// treated as native-capable rather than locked out. A node that reports
 /// runtimes must either be a native executor or name the workload itself.
+/// Whether a device can hold the footprint a task declared.
+///
+/// `claim_next` is a work-stealing door: a device asks for anything it can run.
+/// Runtime compatibility answers "does this device have the software", but not
+/// "does it have the memory". A 4 GiB laptop that advertises `llm` would
+/// otherwise be handed a 30 GiB model and fail after loading it. The planner
+/// already filters on this; the claim path must apply the same rule, or a task
+/// that no device could hold is simply run on whichever device polled first.
+fn claim_fits(caps: &NodeCapabilities, requirements: &TaskRequirements) -> bool {
+    if requirements.memory_bytes > 0 && caps.memory.available_bytes < requirements.memory_bytes {
+        return false;
+    }
+    if requirements.vram_bytes > 0 {
+        // A single card must hold the model: pooling VRAM across cards implies
+        // a layer split, which is a different mechanism entirely.
+        let best_card = caps
+            .gpus
+            .iter()
+            .map(|g| g.available_vram_bytes)
+            .max()
+            .unwrap_or(0);
+        if best_card < requirements.vram_bytes {
+            return false;
+        }
+    }
+    true
+}
+
 fn node_matches_runtime(caps: &NodeCapabilities, workload: &str) -> bool {
     if caps.runtimes.is_empty() {
         return true;
@@ -3437,6 +3513,91 @@ mod tests {
             .origin_node_id = admin.clone();
         let a = s.claim_next(&admin).expect("local origin is claimable");
         assert_eq!(a.task_id, resp.task_id);
+    }
+
+    #[test]
+    fn a_device_that_cannot_hold_the_declared_vram_does_not_claim_the_task() {
+        // The requirement is the user's statement of what the task needs. A
+        // CPU-only host asking for work must not be handed a 30 GiB model just
+        // because it polled first.
+        let mut reqs = TaskRequirements::default();
+        reqs.vram_bytes = 30 * 1024 * 1024 * 1024;
+        let cpu_only = NodeCapabilities::default();
+        assert!(!claim_fits(&cpu_only, &reqs));
+
+        let mut small_card = NodeCapabilities::default();
+        small_card.gpus.push(mesh_types::GpuResources {
+            vendor: "nvidia".into(),
+            model: "GTX 1650".into(),
+            backend: "cuda".into(),
+            device_id: "0".into(),
+            utilization_percent: 0.0,
+            is_integrated: false,
+            hardware_encoders: Vec::new(),
+            hardware_decoders: Vec::new(),
+            total_vram_bytes: 4 * 1024 * 1024 * 1024,
+            available_vram_bytes: 4 * 1024 * 1024 * 1024,
+        });
+        assert!(!claim_fits(&small_card, &reqs));
+
+        let mut big_card = NodeCapabilities::default();
+        big_card.gpus.push(mesh_types::GpuResources {
+            vendor: "nvidia".into(),
+            model: "RTX 4090".into(),
+            backend: "cuda".into(),
+            device_id: "0".into(),
+            utilization_percent: 0.0,
+            is_integrated: false,
+            hardware_encoders: Vec::new(),
+            hardware_decoders: Vec::new(),
+            total_vram_bytes: 48 * 1024 * 1024 * 1024,
+            available_vram_bytes: 48 * 1024 * 1024 * 1024,
+        });
+        assert!(claim_fits(&big_card, &reqs));
+    }
+
+    #[test]
+    fn vram_is_not_pooled_across_cards_when_admitting_work() {
+        // Two 16 GiB cards cannot hold a 30 GiB model: that needs a layer split,
+        // which is a different mechanism. Admitting it would fail at load time.
+        let mut reqs = TaskRequirements::default();
+        reqs.vram_bytes = 30 * 1024 * 1024 * 1024;
+        let mut two_cards = NodeCapabilities::default();
+        for _ in 0..2 {
+            two_cards.gpus.push(mesh_types::GpuResources {
+                vendor: "nvidia".into(),
+                model: "RTX 4080".into(),
+                backend: "cuda".into(),
+                device_id: "0".into(),
+                utilization_percent: 0.0,
+                is_integrated: false,
+                hardware_encoders: Vec::new(),
+                hardware_decoders: Vec::new(),
+                total_vram_bytes: 16 * 1024 * 1024 * 1024,
+                available_vram_bytes: 16 * 1024 * 1024 * 1024,
+            });
+        }
+        assert!(!claim_fits(&two_cards, &reqs));
+    }
+
+    #[test]
+    fn undeclared_requirements_are_admitted_anywhere() {
+        // A task that declares nothing must keep running everywhere; the check
+        // is a filter, not a new gate.
+        let reqs = TaskRequirements::default();
+        assert!(claim_fits(&NodeCapabilities::default(), &reqs));
+    }
+
+    #[test]
+    fn memory_requirements_are_enforced_too() {
+        let mut reqs = TaskRequirements::default();
+        reqs.memory_bytes = 64 * 1024 * 1024 * 1024;
+        let mut caps = NodeCapabilities::default();
+        caps.memory.total_bytes = 8 * 1024 * 1024 * 1024;
+        caps.memory.available_bytes = 8 * 1024 * 1024 * 1024;
+        assert!(!claim_fits(&caps, &reqs));
+        caps.memory.available_bytes = 128 * 1024 * 1024 * 1024;
+        assert!(claim_fits(&caps, &reqs));
     }
 
     #[test]

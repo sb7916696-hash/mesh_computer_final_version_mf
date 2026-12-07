@@ -205,6 +205,13 @@ pub fn route(
             .iter()
             .map(|(_, c)| c.gpus.iter().map(|g| g.available_vram_bytes).sum::<u64>())
             .sum();
+        // Serving a model on one card is the mechanism the user asked for: the
+        // model that fits a single device is served there, and only work that
+        // fits no single device is considered for a layer split. When a
+        // requirement is declared *and* no single device holds it, splitting
+        // would be worse than leaving it: it implies per-layer RPC that this
+        // build does not run. So the honest answer is a whole-task placement on
+        // the best device, or a block when nothing can hold the model.
         let needs_layer_split = any_single.is_none()
             && shape.vram_required_bytes > 0
             && total_vram >= shape.vram_required_bytes;
@@ -214,7 +221,7 @@ pub fn route(
                 mechanism: "layer_split".into(),
                 target_node: None,
                 reason: format!(
-                    "the model needs {} but fits no single device; it fits across the cluster by layer",
+                    "the model needs {} and fits no single device; it fits across the cluster by layer",
                     human_bytes(shape.vram_required_bytes)
                 ),
                 blocked: false,
@@ -238,9 +245,12 @@ pub fn route(
                     mode: ExecutionMode::Local,
                     mechanism: "local".into(),
                     target_node: Some(self_node.to_string()),
-                    reason: "no device can hold this model, and it does not fit across the cluster either"
-                        .into(),
-                    blocked: true,
+                    reason: if shape.vram_required_bytes > 0 {
+                        "no device in the cluster can hold this model; it is waiting for one that can".to_string()
+                    } else {
+                        "no device reported capacity; the task runs here".to_string()
+                    },
+                    blocked: shape.vram_required_bytes > 0,
                 },
             }
         });
