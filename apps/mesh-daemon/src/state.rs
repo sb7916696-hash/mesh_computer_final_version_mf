@@ -40,6 +40,12 @@ const POLL_LIVENESS_MS: i64 = 15_000;
 /// mistaken for an abandoned assignment.
 const ASSIGNED_STALL_MS: i64 = 45_000;
 
+/// How long a dissolved room keeps reporting closed. Joined devices poll the
+/// coordinator every few seconds; the window has to outlast a missed poll, and
+/// a device that was asleep through it still has the closed status persisted
+/// in metadata to find on its next fetch.
+const DISSOLVE_VISIBLE_MS: i64 = 5 * 60 * 1000;
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -551,6 +557,11 @@ pub struct AppState {
     /// call back into its own task API; it is learned after binding, so it is
     /// set at start-up rather than in the constructor.
     pub http_port: std::sync::atomic::AtomicU16,
+    /// When the host last dissolved its room, in milliseconds. While this is
+    /// recent the cluster reports itself as `closed`, which is how a joined
+    /// device learns that the host ended the network and disconnects instead of
+    /// polling a room that no longer exists. Zero means no recent dissolve.
+    pub dissolved_at_ms: std::sync::atomic::AtomicI64,
 }
 
 impl AppState {
@@ -670,6 +681,9 @@ impl AppState {
         )?;
 
         let saved_admin_agent = read_meta_opt(&store, "admin_agent_node_id");
+        let dissolved_at_ms = read_meta_opt(&store, "dissolved_at_ms")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
         let state = Arc::new(Self {
             store: Mutex::new(store),
             cluster: RwLock::new(ClusterView {
@@ -706,6 +720,7 @@ impl AppState {
             started_at_ms: now,
             // Overwritten once the REST listener has a real port.
             http_port: std::sync::atomic::AtomicU16::new(0),
+            dissolved_at_ms: std::sync::atomic::AtomicI64::new(dissolved_at_ms),
         });
 
         state.load_tasks_from_db()?;
@@ -736,7 +751,18 @@ impl AppState {
 
     pub fn cluster_view(&self) -> ClusterView {
         self.refresh_cluster_counts();
-        self.cluster.read().unwrap().clone()
+        let mut view = self.cluster.read().unwrap().clone();
+        // A dissolved room must look closed to every joined device for long
+        // enough that one polling interval cannot miss it. After the window it
+        // settles back to standalone, which is what the old host now is.
+        let dissolved = self.dissolved_at_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if dissolved > 0 {
+            let age = now_ms().saturating_sub(dissolved);
+            if age < DISSOLVE_VISIBLE_MS {
+                view.status = "closed".into();
+            }
+        }
+        view
     }
 
     fn refresh_cluster_counts(&self) {
@@ -2091,6 +2117,15 @@ impl AppState {
             )?;
         }
 
+        // A new room is a new network: forget that an older one was dissolved,
+        // or joined devices would read `closed` and leave immediately.
+        self.dissolved_at_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.store.lock().unwrap().execute(
+            "INSERT INTO schema_metadata (key, value) VALUES ('dissolved_at_ms', '0') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[],
+        );
+
         let code = self.create_pairing_code();
         tracing::info!(room = %room_name, cluster = %cluster_id, "network created");
 
@@ -2200,6 +2235,11 @@ impl AppState {
             nodes.retain(|id, _| id == &self.local_node_id);
         }
         *self.last_pairing_code.lock().unwrap() = None;
+        // Record the dissolve so a device that is still polling this coordinator
+        // sees `closed` and leaves. Without it a worker would keep heartbeating
+        // into a room whose host had already walked away.
+        let dissolved = now_ms();
+        self.dissolved_at_ms.store(dissolved, std::sync::atomic::Ordering::Relaxed);
         {
             let store = self.store.lock().unwrap();
             if let Err(e) = store.execute(
@@ -2208,6 +2248,13 @@ impl AppState {
                 &[&default_mode],
             ) {
                 tracing::warn!(error = %e, "could not persist network mode after reset");
+            }
+            if let Err(e) = store.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('dissolved_at_ms', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                &[&dissolved.to_string()],
+            ) {
+                tracing::warn!(error = %e, "could not persist dissolved marker");
             }
         }
         tracing::info!(cluster = %cluster_id, "network reset to standalone");

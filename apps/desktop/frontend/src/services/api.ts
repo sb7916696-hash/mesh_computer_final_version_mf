@@ -516,6 +516,7 @@ declare global {
       getAvailableRamBytes: () => number
       getTotalRamBytes: () => number
       getGatewayIp?: () => string
+      discoverRoomEndpoints?: () => string
     }
   }
 }
@@ -625,6 +626,110 @@ export function getMobileAgentStatus(): AgentStatus {
       allow_when_throttled: false,
     },
   }
+}
+
+// ---------------------------------------------------------------------------
+// LAN discovery for the phone build
+// ---------------------------------------------------------------------------
+
+/**
+ * Endpoints the native bridge heard answering the UDP discovery probe.
+ *
+ * The bridge returns a JSON array of `http://host:port` strings. A failure
+ * there is not fatal: the gateway address is still worth trying, because a
+ * host that shares this device's access point often is the gateway.
+ */
+async function mobileDiscoveryEndpoints(): Promise<string[]> {
+  const found: string[] = []
+  const push = (value: string | null | undefined) => {
+    const trimmed = (value ?? '').trim().replace(/\/+$/, '')
+    if (trimmed && !found.includes(trimmed)) found.push(trimmed)
+  }
+
+  try {
+    const raw = window.MeshAndroid?.discoverRoomEndpoints?.()
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed)) parsed.forEach((value) => push(typeof value === 'string' ? value : null))
+    }
+  } catch {
+    // a malformed bridge reply is the same as no reply
+  }
+
+  try {
+    const gateway = window.MeshAndroid?.getGatewayIp?.()
+    if (gateway) {
+      push(`http://${gateway}`)
+      push(`http://${gateway}:8080`)
+    }
+  } catch {
+    // no gateway knowledge; the bridge results stand on their own
+  }
+
+  const saved = typeof window !== 'undefined' ? localStorage.getItem('mesh_coordinator_url') : null
+  push(saved)
+
+  return found
+}
+
+/** GET JSON with a hard timeout, returning null on any failure. */
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<T | null> {
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+    clearTimeout(timer)
+    if (!res.ok) return null
+    return (await res.json()) as T
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Find the host that issued `code`.
+ *
+ * A pairing code is a secret for the room, so discovery announcements carry
+ * the address but never the code. The only honest way to match them is to ask
+ * each discovered host "is this your code?" and keep the one that says yes.
+ * An explicit address is still honoured first, which keeps the old manual
+ * entry working when broadcast is blocked by the access point.
+ */
+async function resolveHostByCode(code: string, explicit?: string): Promise<string | null> {
+  const normalizedExplicit = (explicit ?? '').trim()
+  const candidates: string[] = []
+  const push = (value: string) => {
+    const trimmed = value.trim().replace(/\/+$/, '')
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed)
+  }
+
+  if (normalizedExplicit) {
+    push(normalizedExplicit.startsWith('http') ? normalizedExplicit : `http://${normalizedExplicit}`)
+  }
+  for (const endpoint of await mobileDiscoveryEndpoints()) push(endpoint)
+
+  for (const endpoint of candidates) {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 1500)
+      const res = await fetch(`${endpoint}/api/v1/pairing/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ code }),
+        signal: controller.signal,
+      })
+      clearTimeout(timer)
+      if (!res.ok) continue
+      const body = (await res.json()) as { accepted?: boolean }
+      if (body.accepted) return endpoint
+    } catch {
+      // unreachable host; try the next one
+    }
+  }
+  return null
 }
 
 export const api = {
@@ -772,34 +877,86 @@ export const api = {
     ),
 
   discoverRooms: async (): Promise<DiscoveredRoom[]> => {
-    if (!isTauri) return []
-    return invoke<DiscoveredRoom[]>('discover_network_rooms')
+    if (isTauri) return invoke<DiscoveredRoom[]>('discover_network_rooms')
+
+    // On a phone the shell cannot sweep a subnet, so ask the native bridge
+    // which hosts answered the UDP discovery probe, then read each one's
+    // cluster document over HTTP.
+    const endpoints = await mobileDiscoveryEndpoints()
+    const rooms: DiscoveredRoom[] = []
+    const seen = new Set<string>()
+    for (const endpoint of endpoints) {
+      if (seen.has(endpoint)) continue
+      seen.add(endpoint)
+      const cluster = await fetchJsonWithTimeout<{
+        cluster_id?: string
+        room_name?: string
+        network_mode?: string
+        status?: string
+        node_count?: number
+        online_nodes?: number
+      }>(`${endpoint}/api/v1/cluster`, 1200)
+      if (!cluster?.cluster_id) continue
+      rooms.push({
+        cluster_id: cluster.cluster_id,
+        room_name: cluster.room_name ?? 'Mesh Room',
+        endpoint,
+        network_mode: cluster.network_mode ?? 'MULTIPLE',
+        status: cluster.status ?? 'running',
+        node_count: cluster.node_count ?? 0,
+        online_nodes: cluster.online_nodes ?? 0,
+        is_local: false,
+      })
+    }
+    return rooms
   },
 
-  joinNetwork: (
+  joinNetwork: async (
     code: string,
     displayName: string,
     coordinatorUrl?: string,
     capabilities?: NodeCapabilities,
     nodeId?: string,
-  ) => {
+  ): Promise<JoinNetworkResponse> => {
     const activeNodeId = nodeId || (typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') || undefined : undefined)
     const activeCaps = capabilities || (typeof window !== 'undefined' ? getMobileAgentStatus().capabilities : undefined)
 
-    return coordinatorCommand<JoinNetworkResponse>(
-      'coordinator_network_join',
-      { code, displayName, coordinatorUrl: coordinatorUrl?.trim() ? coordinatorUrl.trim() : null },
-      () =>
-        browserJson<JoinNetworkResponse>('/api/v1/network/join', {
-          method: 'POST',
-          body: JSON.stringify({
-            code,
-            display_name: displayName,
-            node_id: activeNodeId,
-            capabilities: activeCaps,
+    if (isTauri) {
+      return coordinatorCommand<JoinNetworkResponse>(
+        'coordinator_network_join',
+        { code, displayName, coordinatorUrl: coordinatorUrl?.trim() ? coordinatorUrl.trim() : null },
+        () =>
+          browserJson<JoinNetworkResponse>('/api/v1/network/join', {
+            method: 'POST',
+            body: JSON.stringify({
+              code,
+              display_name: displayName,
+              node_id: activeNodeId,
+              capabilities: activeCaps,
+            }),
           }),
-        }),
-    )
+      )
+    }
+
+    // Phone path: the code is the only input the user should need. Find the
+    // host that accepts it, then talk to that host directly.
+    const endpoint = await resolveHostByCode(code, coordinatorUrl)
+    if (!endpoint) {
+      throw new ApiError('No Mesh-Compute host on this Wi-Fi accepted that code. Ask the host to keep the mesh open and check the 6 digits.', 0)
+    }
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('mesh_coordinator_url', endpoint)
+    }
+    const resp = await browserJson<JoinNetworkResponse>('/api/v1/network/join', {
+      method: 'POST',
+      body: JSON.stringify({
+        code,
+        display_name: displayName,
+        node_id: activeNodeId,
+        capabilities: activeCaps,
+      }),
+    })
+    return { ...resp, coordinator_url: endpoint }
   },
 
   leaveNetwork: async (): Promise<void> => {

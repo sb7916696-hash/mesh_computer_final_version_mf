@@ -71,8 +71,11 @@ $ports = @(
 )
 
 foreach ($p in $ports) {
+    # Delete once, before adding either direction. Deleting inside the loop
+    # removed the inbound rule on the outbound pass, leaving every port
+    # outbound-only - workers could announce themselves but never be reached.
+    & netsh.exe advfirewall firewall delete rule ("name=" + $p.Name) | Out-Null
     foreach ($dir in @("in", "out")) {
-        & netsh.exe advfirewall firewall delete rule ("name=" + $p.Name) | Out-Null
         & netsh.exe advfirewall firewall add rule `
             ("name=" + $p.Name) `
             ("dir=" + $dir) `
@@ -96,8 +99,8 @@ $exes = @(
 
 foreach ($e in $exes) {
     if (Test-Path $e.Path) {
+        & netsh.exe advfirewall firewall delete rule ("name=" + $e.Name) | Out-Null
         foreach ($dir in @("in", "out")) {
-            & netsh.exe advfirewall firewall delete rule ("name=" + $e.Name) | Out-Null
             & netsh.exe advfirewall firewall add rule `
                 ("name=" + $e.Name) `
                 ("dir=" + $dir) `
@@ -116,8 +119,8 @@ Get-ChildItem (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\ggml.llama
     Select-Object -First 8 |
     ForEach-Object {
         $rule = "Mesh-Compute " + $_.BaseName
+        & netsh.exe advfirewall firewall delete rule ("name=" + $rule) | Out-Null
         foreach ($dir in @("in", "out")) {
-            & netsh.exe advfirewall firewall delete rule ("name=" + $rule) | Out-Null
             & netsh.exe advfirewall firewall add rule `
                 ("name=" + $rule) `
                 ("dir=" + $dir) `

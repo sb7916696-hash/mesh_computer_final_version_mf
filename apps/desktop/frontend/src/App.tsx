@@ -230,6 +230,9 @@ export default function App() {
   const isWorkerRole =
     settingsView?.network_role === 'WORKER' || localStorage.getItem('mesh_network_role') === 'WORKER'
   const isAdmin = Boolean(session.data?.is_admin) && !isWorkerRole
+  // Workers see work, not host configuration. Settings is the host's
+  // console: ports, data directory, reset. A worker only needs to leave.
+  const navItems = isAdmin ? NAV : NAV.filter((item) => item.to !== '/settings')
   const online = cluster.data?.online_nodes ?? null
   const total = cluster.data?.node_count ?? null
 
@@ -269,7 +272,7 @@ export default function App() {
       style={{ background: 'var(--canvas)', color: 'var(--ink)' }}
     >
       <aside
-        className="flex h-full w-[218px] shrink-0 flex-col border-r"
+        className="hidden h-full w-[218px] shrink-0 flex-col border-r md:flex"
         style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
       >
         <div className="flex items-center gap-2 px-4 pb-3 pt-4">
@@ -330,7 +333,7 @@ export default function App() {
         </div>
 
         <nav className="mt-3 space-y-0.5 px-3">
-          {NAV.map((item) => (
+          {navItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -366,7 +369,7 @@ export default function App() {
             </div>
           </dl>
           <button type="button" onClick={handleLeaveRoom} className="btn-secondary btn-sm mt-2.5 w-full">
-            {isAdmin ? 'Close room & go standalone' : 'Leave room'}
+            {isAdmin ? 'Close room & go standalone' : 'Quit network'}
           </button>
         </div>
       </aside>
@@ -390,7 +393,7 @@ export default function App() {
           </div>
 
           <div className="ml-auto flex items-center gap-2">
-            <div className="mr-1 hidden items-center gap-3 text-[11px] md:flex" style={{ color: 'var(--ink-3)' }}>
+            <div className="mr-1 hidden items-center gap-3 text-[11px] lg:flex" style={{ color: 'var(--ink-3)' }}>
               <span className="flex items-center gap-1.5">
                 <StatusDot state={agentDown ? 'bad' : agent.data ? 'ok' : 'idle'} />
                 {agentDown ? 'Agent down' : agent.data ? 'Agent up' : 'Agent ?'}
@@ -403,6 +406,19 @@ export default function App() {
               </span>
             </div>
 
+            {!isAdmin && (
+              <button
+                type="button"
+                onClick={() => void handleLeaveRoom()}
+                className="btn-secondary"
+                title="Disconnect this device from the room"
+              >
+                <Icon name="logout" className="h-3.5 w-3.5" />
+                Quit network
+              </button>
+            )}
+            {isAdmin && (
+            <>
             <button
               type="button"
               disabled={safetyBusy !== null || agentDown}
@@ -433,6 +449,8 @@ export default function App() {
               <Icon name="alert" className="h-3.5 w-3.5" />
               {safetyBusy === 'panic' ? 'Engaging…' : isPanic ? 'Panic mode' : 'Panic'}
             </button>
+            </>
+            )}
           </div>
         </header>
 
@@ -495,7 +513,7 @@ export default function App() {
           </Notice>
         )}
 
-        <main ref={scroller} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4">
+        <main ref={scroller} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-20 md:px-5 md:pb-4">
           <Routes>
             <Route path="/" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
             <Route path="/overview" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
@@ -504,18 +522,55 @@ export default function App() {
             <Route
               path="/settings"
               element={
+                !isAdmin ? (
+                  <Navigate to="/" replace />
+                ) : (
                 <SettingsView
                   nodeId={agentNodeId}
                   isAdmin={isAdmin}
                   onSaved={afterSettingsSaved}
                   onResetNetwork={handleLeaveRoom}
                 />
+                )
               }
             />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>
       </div>
+
+      {/* Phone navigation. The sidebar is hidden below md, so the same
+          destinations live here as icons, plus the one action a phone user
+          needs at hand: leaving the room. */}
+      <nav
+        className="fixed inset-x-0 bottom-0 z-20 flex border-t pb-[env(safe-area-inset-bottom)] md:hidden"
+        style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
+      >
+        {navItems.map((item) => (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            end={item.end}
+            className="flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-medium"
+            style={({ isActive }) => ({
+              color: isActive ? 'var(--accent-ink)' : 'var(--ink-3)',
+              background: isActive ? 'var(--accent-wash)' : 'transparent',
+            })}
+          >
+            <Icon name={item.icon} className="h-5 w-5" />
+            {item.label}
+          </NavLink>
+        ))}
+        <button
+          type="button"
+          onClick={() => void handleLeaveRoom()}
+          className="flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-medium"
+          style={{ color: 'var(--ink-3)' }}
+        >
+          <Icon name="logout" className="h-5 w-5" />
+          Quit
+        </button>
+      </nav>
     </div>
   )
 }

@@ -1751,8 +1751,12 @@ pub async fn quit_application(_app: &tauri::AppHandle, state: &DesktopState) {
 
     let local_node_id = read_identity(&resolve_data_dir(&settings)).node_id;
 
-    if is_admin && network_mode.eq_ignore_ascii_case("SINGLE") {
-        // SINGLE mode: As Admin/Host, quitting completely shuts down the room,
+    // Quitting while hosting ends the room, in every mode. The host process
+    // is going away; a joined device must be told so rather than being left
+    // to time out against a socket that will never answer again.
+    let _ = &network_mode;
+    if is_admin {
+        // As Admin/Host, quitting completely shuts down the room,
         // calling coordinator reset (DELETE /api/v1/network/room or coordinator_network_reset),
         // terminating the active pairing so connected workers are cleanly evicted with "room no longer exists".
         // The node id is required: the daemon only honours a reset from a
@@ -1835,7 +1839,13 @@ pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
 
     let local_node_id = read_identity(&resolve_data_dir(&settings)).node_id;
 
-    if is_admin && network_mode.eq_ignore_ascii_case("SINGLE") {
+    // Leaving a room ends it. A host that walks away must not leave workers
+    // pointing at a network nobody owns: the daemon marks the room `closed`
+    // and every joined device disconnects on its next poll. This applies in
+    // every mode - a swarm without its host is not a swarm, it is an
+    // orphan.
+    let _ = &network_mode;
+    if is_admin {
         let reset_path = match local_node_id.as_deref() {
             Some(nid) => format!("/api/v1/network/reset?node_id={nid}"),
             None => "/api/v1/network/reset".to_string(),
@@ -2055,7 +2065,29 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+
+                // Closing the host's window ends the room. It is the same act
+                // as Quit from the tray: the process is going away, so joined
+                // devices must be told rather than left polling a dead socket.
+                // A worker closing its window keeps providing compute in the
+                // tray, which is the whole point of leaving it running.
+                let app = window.app_handle().clone();
+                let hosting = {
+                    let state = app.state::<DesktopState>();
+                    let settings = state.settings();
+                    !settings.network_role.eq_ignore_ascii_case("WORKER")
+                        && is_loopback_url(&settings.coordinator_url)
+                };
+
+                if hosting {
+                    tauri::async_runtime::spawn(async move {
+                        let state = app.state::<DesktopState>();
+                        quit_application(&app, &state).await;
+                        app.exit(0);
+                    });
+                } else {
+                    let _ = window.hide();
+                }
             }
         })
         .setup(|app| {

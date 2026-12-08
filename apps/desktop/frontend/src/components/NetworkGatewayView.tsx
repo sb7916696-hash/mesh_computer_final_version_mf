@@ -169,7 +169,8 @@ export default function NetworkGatewayView({
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'join' && api.isDesktop) void scanRooms()
+    // A phone needs the scan most: it has no way to guess the host address.
+    if (activeTab === 'join') void scanRooms()
   }, [activeTab, scanRooms])
 
   const coordinatorDown = isUnreachable(cluster.error)
@@ -238,10 +239,8 @@ export default function NetworkGatewayView({
       setJoinError('Enter the 6-digit code shown on the host device.')
       return
     }
-    if (!api.isDesktop && !coordinatorIp.trim()) {
-      setJoinError('Enter the host address, or use Scan to find it.')
-      return
-    }
+    // The code is the only input that should be required. The host is found
+    // by discovery, or by the address here when broadcast is blocked.
     setJoining(true)
     setJoinError(null)
 
@@ -300,10 +299,6 @@ export default function NetworkGatewayView({
     const cleanCode = joinCode.trim().replace(/\s+/g, '')
     if (!cleanCode || cleanCode.length !== 6) {
       setJoinError('Enter the 6-digit code shown on the host device.')
-      return
-    }
-    if (!api.isDesktop && !coordinatorIp.trim()) {
-      setJoinError('Enter the host address, or use Scan to find it.')
       return
     }
     const scope = (coordinatorIp.trim() || cleanCode).toLowerCase()
@@ -453,8 +448,8 @@ export default function NetworkGatewayView({
                   Join a room that is already running.
                 </p>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-3)' }}>
-                  Enter the 6-digit code from the host device. On a desktop the host address is
-                  resolved automatically; on a phone, scan first.
+                  Enter the 6-digit code from the host device. The host is found on this
+                  Wi-Fi automatically, so the address is only needed if discovery is blocked.
                 </p>
               </div>
 
@@ -490,9 +485,7 @@ export default function NetworkGatewayView({
                   required
                 />
                 <span className="mt-1 block text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
-                  {api.isDesktop
-                    ? 'Shown on the host’s Overview screen. The host address is found for you.'
-                    : 'Shown on the host machine’s Overview screen.'}
+                  Shown on the host device’s Overview screen. The host address is found for you.
                 </span>
               </label>
 
@@ -576,7 +569,7 @@ export default function NetworkGatewayView({
                 />
               </label>
 
-              {api.isDesktop && !showManualHost && !coordinatorIp ? (
+              {!showManualHost && !coordinatorIp ? (
                 <button
                   type="button"
                   onClick={() => setShowManualHost(true)}
@@ -587,7 +580,7 @@ export default function NetworkGatewayView({
               ) : (
                 <label className="block">
                   <span className="label">
-                    Host address{api.isDesktop ? ' (optional)' : ''}
+                    Host address (optional)
                   </span>
                   <div className="mt-1 flex gap-2">
                     <input
@@ -596,7 +589,6 @@ export default function NetworkGatewayView({
                       onChange={(e) => setCoordinatorIp(e.target.value)}
                       placeholder="192.168.1.20:8080"
                       className="input mono"
-                      required={!api.isDesktop}
                     />
                     {coordinatorIp && (
                       <button

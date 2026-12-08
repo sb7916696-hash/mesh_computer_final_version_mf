@@ -25,9 +25,16 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 public class MainActivity extends Activity {
 
@@ -136,6 +143,7 @@ public class MainActivity extends Activity {
         });
 
         // Load the local web application over virtual localhost origin
+        webView.clearCache(true);
         webView.loadUrl("http://localhost/index.html");
         setContentView(webView);
     }
@@ -158,7 +166,7 @@ public class MainActivity extends Activity {
             headers.put("Access-Control-Allow-Origin", "*");
             headers.put("Access-Control-Allow-Methods", "GET, OPTIONS");
             headers.put("Access-Control-Allow-Headers", "*");
-            headers.put("Cache-Control", "no-cache");
+            headers.put("Cache-Control", "no-store, must-revalidate");
 
             return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, is);
         } catch (Exception e) {
@@ -264,6 +272,101 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
             return 0;
+        }
+
+        /**
+         * Find Mesh-Compute hosts on this Wi-Fi without an IP address.
+         *
+         * The phone cannot cheaply sweep a subnet, and asking the user for the
+         * host's address defeats the point of a 6-digit code. The coordinator
+         * already answers "MESH_DISCOVER" broadcasts on UDP 50000 with its own
+         * control endpoint, so the phone only has to listen.
+         *
+         * Returns a JSON array of endpoint strings, e.g.
+         * ["http://192.168.1.5:8080"]. Empty when nothing answered.
+         */
+        @JavascriptInterface
+        public String discoverRoomEndpoints() {
+            Set<String> endpoints = new LinkedHashSet<>();
+            DatagramSocket socket = null;
+            try {
+                socket = new DatagramSocket();
+                socket.setBroadcast(true);
+                socket.setSoTimeout(300);
+                byte[] probe = "MESH_DISCOVER".getBytes("UTF-8");
+                // Global broadcast, then the subnet broadcast: some access points
+                // drop 255.255.255.255 but forward the directed address.
+                sendProbe(socket, probe, "255.255.255.255");
+                String directed = subnetBroadcast();
+                if (directed != null) sendProbe(socket, probe, directed);
+
+                long deadline = System.currentTimeMillis() + 1600;
+                byte[] buf = new byte[2048];
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        DatagramPacket reply = new DatagramPacket(buf, buf.length);
+                        socket.receive(reply);
+                        String body = new String(reply.getData(), 0, reply.getLength(), "UTF-8").trim();
+                        String endpoint = jsonStringField(body, "control_endpoint");
+                        if (endpoint == null || endpoint.isEmpty()) {
+                            endpoint = "http://" + reply.getAddress().getHostAddress() + ":8080";
+                        }
+                        endpoints.add(endpoint.replaceAll("/+$", ""));
+                    } catch (SocketTimeoutException ignored) {
+                        // keep listening until the deadline
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "discovery failed: " + e.getMessage());
+            } finally {
+                if (socket != null) socket.close();
+            }
+
+            StringBuilder json = new StringBuilder("[");
+            boolean first = true;
+            for (String ep : endpoints) {
+                if (!first) json.append(',');
+                json.append('"').append(ep.replace("\"", "")).append('"');
+                first = false;
+            }
+            json.append(']');
+            return json.toString();
+        }
+
+        private void sendProbe(DatagramSocket socket, byte[] probe, String address) {
+            try {
+                socket.send(new DatagramPacket(probe, probe.length, InetAddress.getByName(address), 50000));
+            } catch (IOException ignored) {
+                // one broadcast address failing must not stop the other
+            }
+        }
+
+        /** The x.x.x.255 address for this Wi-Fi network, or null when unknown. */
+        private String subnetBroadcast() {
+            try {
+                android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm == null) return null;
+                android.net.DhcpInfo dhcp = wm.getDhcpInfo();
+                if (dhcp == null || dhcp.ipAddress == 0 || dhcp.netmask == 0) return null;
+                int bcast = (dhcp.ipAddress & dhcp.netmask) | ~dhcp.netmask;
+                return (bcast & 0xFF) + "." + ((bcast >> 8) & 0xFF) + "." + ((bcast >> 16) & 0xFF) + "." + ((bcast >> 24) & 0xFF);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        /** Read a top-level string field from a small JSON object without a parser. */
+        private String jsonStringField(String json, String key) {
+            String needle = "\"" + key + "\"";
+            int k = json.indexOf(needle);
+            if (k < 0) return null;
+            int colon = json.indexOf(':', k + needle.length());
+            if (colon < 0) return null;
+            int quote = json.indexOf('"', colon + 1);
+            if (quote < 0) return null;
+            int end = json.indexOf('"', quote + 1);
+            if (end < 0) return null;
+            return json.substring(quote + 1, end);
         }
 
         @JavascriptInterface

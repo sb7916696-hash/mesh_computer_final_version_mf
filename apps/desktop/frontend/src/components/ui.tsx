@@ -292,6 +292,7 @@ export const ICONS: Record<string, string> = {
   play: 'M8 5l11 7-11 7V5Z',
   check: 'M5 12.5 9.5 17 19 7',
   alert: 'M12 8v5m0 3.5v.5M12 3l9 17H3L12 3Z',
+  logout: 'M15 4h4v16h-4M11 8l-4 4 4 4M7 12h8',
 }
 
 export function Icon({
