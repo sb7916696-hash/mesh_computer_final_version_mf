@@ -210,10 +210,102 @@ pub fn extract_restartable_run_request(
         program,
         args,
         cwd: cwd_dir.to_string_lossy().to_string(),
+        // Only what this job actually reads. Capturing the whole folder was
+        // wrong twice over: it shipped unrelated (sometimes personal) files off
+        // the device without being asked, and one large neighbouring file could
+        // fail the staging of a job that never referenced it.
+        inputs: auto_capture_inputs(&cmd_args, &cwd_dir),
         memory_bytes: Some(rss_bytes.max(256 * 1024 * 1024)),
         cpu_millis: Some(1_000),
         ..Default::default()
     })
+}
+
+/// File extensions small enough to travel with a script: a job that imports a
+/// neighbouring module or reads a config file keeps working, while media and
+/// archives are only staged when the command names them.
+const COMPANION_EXTENSIONS: &[&str] = &[
+    "py", "pyw", "js", "mjs", "cjs", "ts", "json", "txt", "cfg", "ini", "toml", "yaml", "yml",
+    "csv", "tsv", "md", "shade", "sh", "bat", "cmd", "ps1", "lua", "r", "sql", "glsl", "frag",
+    "vert", "obj", "mtl", "svg", "html", "css", "xml",
+];
+
+/// Largest companion file that is assumed to belong to the job (1 MiB).
+const COMPANION_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The files an automatically detected job needs, as workspace-relative names.
+///
+/// Two rules, both deliberately narrow because this happens without the user
+/// asking for it:
+/// 1. A file named on the command line is an input (`ffmpeg -i clip.mp4`,
+///    `python train.py`, `blender scene.blend`) - whatever its size.
+/// 2. Small source/config files beside it are inputs too, so a script that
+///    imports a sibling module still runs.
+///
+/// Paths outside the working directory are never staged: they are not ours to
+/// copy, and the remote end could not place them anyway.
+fn auto_capture_inputs(args: &[String], cwd: &Path) -> Vec<String> {
+    let mut inputs: Vec<String> = Vec::new();
+
+    for arg in args.iter().skip(1) {
+        if arg.starts_with('-') {
+            continue;
+        }
+        let candidate = Path::new(arg);
+        let absolute = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        };
+        if !absolute.is_file() {
+            continue;
+        }
+        if let Some(relative) = relative_to(&absolute, cwd) {
+            if !inputs.contains(&relative) {
+                inputs.push(relative);
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(cwd) else {
+        return inputs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > COMPANION_MAX_BYTES {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !COMPANION_EXTENSIONS.iter().any(|e| *e == extension) {
+            continue;
+        }
+        if let Some(relative) = relative_to(&path, cwd) {
+            if !inputs.contains(&relative) {
+                inputs.push(relative);
+            }
+        }
+    }
+
+    inputs
+}
+
+/// `path` as a `/`-separated name relative to `root`, when it really is inside.
+fn relative_to(path: &Path, root: &Path) -> Option<String> {
+    let absolute = std::fs::canonicalize(path).ok()?;
+    let base = std::fs::canonicalize(root).ok()?;
+    let relative = absolute.strip_prefix(&base).ok()?;
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// Start the always-on auto-offload watcher loop.
@@ -395,9 +487,18 @@ pub fn spawn(
                 };
 
                 let task_id = format!("auto-{}", uuid::Uuid::new_v4().simple());
-                let can_restart_remote = class_res.restartability == Restartability::Restartable
-                    && state.coordinator.is_some()
-                    && state.runtime.registered();
+                // Chunkable work is offloadable too: an ffmpeg transcode or a
+                // Blender render is the most parallel thing a person runs, and
+                // sending it whole to one worker is still better than freezing
+                // this laptop. It was previously left out because only
+                // `Restartable` was accepted, so the best candidates were the
+                // ones that got relieved locally.
+                let placeable = matches!(
+                    class_res.restartability,
+                    Restartability::Restartable | Restartability::Chunkable(_)
+                );
+                let can_restart_remote =
+                    placeable && state.coordinator.is_some() && state.runtime.registered();
 
                 if can_restart_remote {
                     if let Some(req) =
@@ -531,6 +632,107 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway working directory with the files a real job folder holds.
+    fn job_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-auto-capture-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create job dir");
+        std::fs::write(dir.join("mesh_job.py"), "print('hi')\n").expect("script");
+        std::fs::write(dir.join("helper.py"), "VALUE = 1\n").expect("module");
+        std::fs::write(dir.join("source_clip.mp4"), vec![0u8; 4096]).expect("media");
+        std::fs::write(dir.join("notes.bin"), vec![0u8; 4096]).expect("binary");
+        dir
+    }
+
+    #[test]
+    fn a_script_named_on_the_command_line_is_staged() {
+        let dir = job_dir();
+        let inputs = auto_capture_inputs(
+            &["python".to_string(), "mesh_job.py".to_string()],
+            &dir,
+        );
+        assert!(inputs.contains(&"mesh_job.py".to_string()), "got {inputs:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_sibling_module_is_staged_so_imports_keep_working() {
+        let dir = job_dir();
+        let inputs = auto_capture_inputs(
+            &["python".to_string(), "mesh_job.py".to_string()],
+            &dir,
+        );
+        assert!(inputs.contains(&"helper.py".to_string()), "got {inputs:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unrelated_media_next_to_the_script_is_not_shipped() {
+        // The failure this prevents: a 50 MB video beside a 2 KB script failed
+        // the staging of a job that never opened it, so the job failed too.
+        let dir = job_dir();
+        let inputs = auto_capture_inputs(
+            &["python".to_string(), "mesh_job.py".to_string()],
+            &dir,
+        );
+        assert!(
+            !inputs.contains(&"source_clip.mp4".to_string()),
+            "media nobody asked for must not leave the device: {inputs:?}"
+        );
+        assert!(
+            !inputs.contains(&"notes.bin".to_string()),
+            "unknown files must not leave the device: {inputs:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn media_named_on_the_command_line_is_staged() {
+        // ffmpeg -i clip.mp4: the file *is* the job, so it must travel whatever
+        // its size or extension.
+        let dir = job_dir();
+        let inputs = auto_capture_inputs(
+            &[
+                "ffmpeg".to_string(),
+                "-i".to_string(),
+                "source_clip.mp4".to_string(),
+                "out.mp4".to_string(),
+            ],
+            &dir,
+        );
+        assert!(
+            inputs.contains(&"source_clip.mp4".to_string()),
+            "a named input must be staged: {inputs:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_outside_the_working_directory_are_never_staged() {
+        let dir = job_dir();
+        let outside = std::env::temp_dir().join(format!(
+            "mesh-outside-{}.py",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&outside, "secret = 1\n").expect("outside file");
+
+        let inputs = auto_capture_inputs(
+            &[
+                "python".to_string(),
+                outside.to_string_lossy().to_string(),
+            ],
+            &dir,
+        );
+        assert!(
+            inputs.iter().all(|name| !name.contains("mesh-outside-")),
+            "a path outside the job folder is not ours to copy: {inputs:?}"
+        );
+        std::fs::remove_file(&outside).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn protected_host_exes_are_never_intercepted() {

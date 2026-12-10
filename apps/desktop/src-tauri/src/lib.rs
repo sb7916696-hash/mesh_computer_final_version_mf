@@ -2032,6 +2032,25 @@ async fn app_quit(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Resu
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Send a background service's stdout and stderr to `path`.
+///
+/// The shell spawns these with no redirection, so everything they report went to
+/// a pipe nobody read. A failure then looked like a healthy node that quietly
+/// stopped doing its job, which is impossible for a user to diagnose.
+fn attach_service_log(cmd: &mut std::process::Command, path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let Ok(dup) = file.try_clone() else {
+        return;
+    };
+    cmd.stdout(std::process::Stdio::from(file));
+    cmd.stderr(std::process::Stdio::from(dup));
+}
+
 fn ensure_background_services(app_dir: &Path) {
     let settings = load_settings(app_dir);
     let data_dir = resolve_data_dir(&settings);
@@ -2062,6 +2081,7 @@ fn ensure_background_services(app_dir: &Path) {
             cmd.args(["--coordinator", "--port", "8080", "--no-local-worker", "--db"]);
             cmd.arg(&db_path);
             cmd.current_dir(&coord_dir);
+            attach_service_log(&mut cmd, &coord_dir.join("daemon.log"));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -2105,6 +2125,7 @@ fn ensure_background_services(app_dir: &Path) {
                 cmd.arg("--allow-on-battery");
             }
             cmd.current_dir(exe_dir);
+            attach_service_log(&mut cmd, &data_dir.join("agent.log"));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;

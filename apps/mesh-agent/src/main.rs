@@ -26,6 +26,11 @@ const SLEEP_SLICE: Duration = Duration::from_millis(250);
 /// How long shutdown waits for a task to wind down before giving up on it.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+/// How many times a crashing auto-offload watcher is restarted before it is
+/// left stopped. A few restarts ride out a transient fault; more than that is
+/// a real bug, and endless retries would hide it.
+const MAX_WATCHER_RESTARTS: u32 = 5;
+
 #[derive(Parser, Debug)]
 #[command(name = "mesh-agent", version, about = "Mesh-Compute resident device agent")]
 struct Args {
@@ -173,11 +178,53 @@ async fn main() -> Result<()> {
         shutdown_rx.clone(),
     ));
 
-    let auto_offload_task = mesh_agent::auto_offload::spawn(
-        config.clone(),
-        state.clone(),
-        shutdown_rx.clone(),
-    );
+    // Supervised, not fire-and-forget: an always-on watcher that dies must not
+    // take "automatic" quietly with it, leaving a node that reports healthy and
+    // never offloads anything again.
+    let auto_offload_task = {
+        let watch_config = config.clone();
+        let watch_state = state.clone();
+        let watch_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if !watch_config.auto_offload.enabled {
+                tracing::info!("auto_offload disabled in configuration; watcher not started");
+                return;
+            }
+            let mut restarts: u32 = 0;
+            loop {
+                let outcome = mesh_agent::auto_offload::spawn(
+                    watch_config.clone(),
+                    watch_state.clone(),
+                    watch_shutdown.clone(),
+                )
+                .await;
+                if *watch_shutdown.borrow() {
+                    break;
+                }
+                restarts = restarts.saturating_add(1);
+                match outcome {
+                    Ok(()) => tracing::error!(
+                        restarts,
+                        "auto-offload watcher stopped without being asked; restarting it"
+                    ),
+                    Err(error) => tracing::error!(
+                        restarts,
+                        %error,
+                        "auto-offload watcher panicked; restarting it"
+                    ),
+                }
+                if restarts >= MAX_WATCHER_RESTARTS {
+                    tracing::error!(
+                        restarts,
+                        "auto-offload watcher keeps failing; leaving it stopped so the \
+                         failure is visible instead of silently retrying for ever"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+    };
 
     let telemetry = Telemetry::start(collector, first_sample, runtime.clone());
 
