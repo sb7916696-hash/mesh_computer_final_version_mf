@@ -1031,7 +1031,16 @@ async fn probe_coordinator_url(client: &reqwest::Client, endpoint: &str, is_loca
     })
 }
 
-fn udp_listen_coordinators(duration: Duration) -> Vec<String> {
+/// A discovery reply: the endpoint the host advertised, plus the address the
+/// reply actually arrived from. The advertised endpoint is what the host
+/// believes it is; the source address is what the network proved it is.
+#[derive(Debug, Clone)]
+struct Announcement {
+    endpoint: String,
+    source: String,
+}
+
+fn udp_listen_coordinators(duration: Duration) -> Vec<Announcement> {
     use socket2::{Domain, Protocol, Socket, Type};
     let mut endpoints = Vec::new();
     let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
@@ -1068,17 +1077,21 @@ fn udp_listen_coordinators(duration: Duration) -> Vec<String> {
     while std::time::Instant::now() < deadline {
         match udp.recv_from(&mut buf) {
             Ok((n, src)) => {
+                let source = format!("http://{}:8080", src.ip());
                 if let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) {
                     if let Some(ep) = v.get("control_endpoint").and_then(Value::as_str) {
                         let s = ep.trim().trim_end_matches('/').to_string();
-                        if !s.is_empty() && !endpoints.contains(&s) {
-                            endpoints.push(s);
+                        if !s.is_empty() && !endpoints.iter().any(|a| a.endpoint == s) {
+                            endpoints.push(Announcement {
+                                endpoint: s,
+                                source: source.clone(),
+                            });
                         }
-                    } else {
-                        let s = format!("http://{}:8080", src.ip());
-                        if !endpoints.contains(&s) {
-                            endpoints.push(s);
-                        }
+                    } else if !endpoints.iter().any(|a| a.endpoint == source) {
+                        endpoints.push(Announcement {
+                            endpoint: source.clone(),
+                            source,
+                        });
                     }
                 }
             }
@@ -1249,27 +1262,31 @@ async fn scan_lan_rooms(exclude_local: bool) -> Vec<DiscoveredRoom> {
     //    run on another port.
     let mut priority_ips: Vec<String> = Vec::new();
     let mut priority_endpoints: Vec<String> = Vec::new();
-    for ep in udp_endpoints {
-        let host_part = ep
-            .strip_prefix("http://")
-            .or_else(|| ep.strip_prefix("https://"))
-            .unwrap_or(&ep);
-        let ip = host_part
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if ip.is_empty() {
-            continue;
-        }
-        if !priority_ips.contains(&ip) {
-            priority_ips.push(ip);
-        }
-        if !priority_endpoints.contains(&ep) {
-            priority_endpoints.push(ep);
+    for announcement in udp_endpoints {
+        // The source address first: it is proven reachable by the packet that
+        // just arrived, so it cannot be a stale address on a dead adapter.
+        for ep in [&announcement.source, &announcement.endpoint] {
+            let host_part = ep
+                .strip_prefix("http://")
+                .or_else(|| ep.strip_prefix("https://"))
+                .unwrap_or(ep);
+            let ip = host_part
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if ip.is_empty() {
+                continue;
+            }
+            if !priority_ips.contains(&ip) {
+                priority_ips.push(ip);
+            }
+            if !priority_endpoints.contains(ep) {
+                priority_endpoints.push(ep.clone());
+            }
         }
     }
     for ep in &priority_endpoints {
@@ -1473,8 +1490,13 @@ async fn coordinator_network_join(
         // cause instead of blaming the user's code for a blocked port.
         let mut rejected = 0usize;
         let mut unreachable = 0usize;
+        // One room can announce several addresses (its LAN address and a stale
+        // one on a virtual adapter). Every one is tried, because the first is
+        // not necessarily the one that answers.
+        let mut attempted = 0usize;
         for room in &rooms {
             let verify_url = format!("{}/api/v1/pairing/verify", room.endpoint);
+            attempted += 1;
             let verify_reply = send(
                 &probe_client,
                 reqwest::Method::POST,
@@ -1497,6 +1519,11 @@ async fn coordinator_network_join(
             } else {
                 unreachable += 1;
             }
+        }
+        if attempted > 1 {
+            eprintln!(
+                "join: tried {attempted} discovered address(es); {rejected} rejected the code, {unreachable} did not answer"
+            );
         }
         Err(Reply::failure(if rejected > 0 {
             format!(

@@ -114,6 +114,9 @@ pub struct NodeView {
     pub vram_total_bytes: u64,
     pub storage_available_bytes: u64,
     pub runtimes: Vec<String>,
+    /// `host:port` of this node's llama.cpp RPC device, when it offers one.
+    /// This is what makes the node a target for part of a split model.
+    pub rpc_endpoint: Option<String>,
     pub queue_depth: u32,
     pub rtt_ms: f32,
     pub last_seen_ms: i64,
@@ -142,6 +145,7 @@ impl NodeView {
             vram_total_bytes: gpu.map(|g| g.total_vram_bytes).unwrap_or(0),
             storage_available_bytes: e.capabilities.storage.available_bytes,
             runtimes: e.capabilities.runtimes.clone(),
+            rpc_endpoint: e.capabilities.rpc_endpoint.clone(),
             queue_depth: e.queue_depth,
             rtt_ms: e.rtt_ms,
             last_seen_ms: e.last_seen_ms,
@@ -1577,14 +1581,32 @@ impl AppState {
 
         // Read the node registry before the task map: other paths lock nodes
         // first, so this order cannot deadlock.
-        let (caps, node_name, other_online) = {
+        let (caps, node_name, other_online, rpc_devices) = {
             let nodes = self.nodes.read().unwrap();
             let other_online = nodes
                 .values()
                 .any(|n| n.node_id != node_id && n.status == "online");
+            // Every online device that exports an RPC endpoint can hold layers,
+            // including this one: a split is between machines, and the runner is
+            // one of them.
+            let rpc_devices: Vec<String> = nodes
+                .values()
+                .filter(|n| n.status == "online")
+                .filter_map(|n| n.capabilities.rpc_endpoint.clone())
+                .collect();
             match nodes.get(node_id) {
-                Some(n) => (n.capabilities.clone(), n.display_name.clone(), other_online),
-                None => (NodeCapabilities::default(), node_id.to_string(), other_online),
+                Some(n) => (
+                    n.capabilities.clone(),
+                    n.display_name.clone(),
+                    other_online,
+                    rpc_devices,
+                ),
+                None => (
+                    NodeCapabilities::default(),
+                    node_id.to_string(),
+                    other_online,
+                    rpc_devices,
+                ),
             }
         };
         let single_mode = self.network_mode.read().unwrap().as_str() == "SINGLE";
@@ -1662,6 +1684,19 @@ impl AppState {
         t.fencing_token = t.fencing_token.saturating_add(1);
         t.attempt_id = Some(new_id("attempt"));
         t.lease_id = Some(new_id("lease"));
+
+        // A split task is told which devices will hold its layers. Without this
+        // the runner has no way to reach the other machines, and the task would
+        // fail with "no model server" instead of running as a split.
+        if t.workload_type == "distributed_llm" && rpc_devices.len() >= 2 {
+            if let Some(object) = t.payload.as_object_mut() {
+                object.insert(
+                    "rpc_endpoints".to_string(),
+                    serde_json::json!(rpc_devices.clone()),
+                );
+            }
+        }
+
         let snapshot = t.clone();
         let assignment = TaskAssignment {
             task_id: snapshot.task_id.clone(),

@@ -121,6 +121,9 @@ async fn main() -> Result<()> {
                 .replace(' ', "-")
                 .to_lowercase(),
         );
+        // Export the RPC device before registering: the capability report is
+        // what tells the room this machine can hold part of a model.
+        let _ = mesh_daemon::rpc_device::start();
         let handle = start_agent(agent, rx).await?;
         info!("worker registered as {} against {}", handle.node_id, url);
         tokio::signal::ctrl_c().await?;
@@ -138,6 +141,10 @@ async fn main() -> Result<()> {
         run_local_worker: !args.no_local_worker,
         bind_public: true,
     };
+
+    // The coordinator is also a worker on this machine, so its layers belong
+    // in a split as much as any joined device's.
+    let _ = mesh_daemon::rpc_device::start();
 
     let mut plane = ControlPlane::start(config.clone(), db_path.clone(), opts).await?;
 

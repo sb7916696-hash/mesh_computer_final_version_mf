@@ -261,6 +261,13 @@ pub struct NodeCapabilities {
     pub network: NetworkResources,
     pub platform: PlatformInfo,
     pub runtimes: Vec<String>,
+    /// `host:port` of this node's llama.cpp RPC device, when one is running.
+    ///
+    /// The device is what makes a layer split executable: `llama-server --rpc`
+    /// on another node assigns model layers to it. Absent means the node offers
+    /// no split target, which is also what an older build reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_endpoint: Option<String>,
     /// `None` when the agent cannot measure it. Never a fabricated value.
     pub power: Option<PowerState>,
     /// `None` when the agent cannot measure it. Never a fabricated value.

@@ -151,6 +151,10 @@ fn advertised_capabilities(
     if !caps.runtimes.iter().any(|r| r.eq_ignore_ascii_case("llm")) {
         caps.runtimes.push("llm".to_string());
     }
+    // Publishing the RPC device is what lets another node split a model onto
+    // this one. Absent when llama.cpp's RPC server is not installed, because a
+    // device that is not listening must not be offered as a target.
+    caps.rpc_endpoint = crate::rpc_device::endpoint();
     caps
 }
 
@@ -429,9 +433,13 @@ async fn re_register(
     node_id: &str,
     collector: &SharedTelemetry,
 ) -> Result<()> {
-    let caps = sample_off_thread(Arc::clone(collector))
-        .await
-        .unwrap_or_default();
+    // Same advertisement as the first registration: a node that re-registers
+    // must not quietly stop offering its split target.
+    let caps = advertised_capabilities(
+        sample_off_thread(Arc::clone(collector))
+            .await
+            .unwrap_or_default(),
+    );
     let body = json!({
         "node_id": node_id,
         "display_name": cfg.display_name,
@@ -480,7 +488,11 @@ pub async fn execute_task_in(
 ) -> ExecOutcome {
     match workload.to_lowercase().as_str() {
         "python" => run_python(payload, timeout_ms, work_dir).await,
-        "llm" => run_llm(payload, timeout_ms, work_dir).await,
+        // A split is still an LLM run: it is the same work with the model's
+        // layers on more than one device, so it belongs to the same runner.
+        "llm" | "distributed_llm" | "model_serving" => {
+            run_llm(payload, timeout_ms, work_dir).await
+        }
         "harness" | "thevel" | "agent" => run_harness(payload, timeout_ms).await,
         "render" => run_render(payload, timeout_ms, work_dir).await,
         // Training is a real job on real data; it is not a separate scheduler.
@@ -1021,6 +1033,73 @@ async fn run_llm_with_policy(
     for key in ["endpoint", "lan_endpoint", "base_url"] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             extra_endpoints.push(s.to_string());
+        }
+    }
+
+    // A task that carries RPC devices is a layer split: the coordinator named
+    // the machines that will hold the layers, so no single endpoint is asked.
+    // This runs before the endpoint path because there is no endpoint yet -
+    // the server that answers does not exist until these devices are joined.
+    if let Some(rpc) = payload.get("rpc_endpoints").and_then(|v| v.as_array()) {
+        let devices: Vec<String> = rpc
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !devices.is_empty() {
+            let Some(model_path) = payload
+                .get("model_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ExecOutcome {
+                    success: false,
+                    result: Value::Null,
+                    error: Some(
+                        "this task asked for a layer split but named no model_path, so there is \
+                         nothing to divide between the devices"
+                            .into(),
+                    ),
+                };
+            };
+            let started = std::time::Instant::now();
+            let split = tokio::time::timeout(
+                Duration::from_millis(timeout_ms.clamp(10_000, 30 * 60 * 1_000)),
+                crate::llm_split::ask(&model_path, &devices, &prompt, max_tokens, timeout_ms),
+            )
+            .await;
+            return match split {
+                Ok(Ok(answer)) => ExecOutcome {
+                    success: true,
+                    result: json!({
+                        "response": answer.response,
+                        "model": answer.model,
+                        "usage": answer.usage,
+                        "mechanism": "layer_split",
+                        // The placement llama.cpp reported: this is what proves
+                        // the layers were divided rather than merely attempted.
+                        "placement": answer.placement,
+                        "rpc": answer.rpc,
+                        "duration_ms": started.elapsed().as_millis() as u64,
+                    }),
+                    error: None,
+                },
+                Ok(Err(error)) => ExecOutcome {
+                    success: false,
+                    result: Value::Null,
+                    error: Some(error.to_string()),
+                },
+                Err(_) => ExecOutcome {
+                    success: false,
+                    result: Value::Null,
+                    error: Some(format!(
+                        "the layer split did not produce an answer within {timeout_ms} ms"
+                    )),
+                },
+            };
         }
     }
 

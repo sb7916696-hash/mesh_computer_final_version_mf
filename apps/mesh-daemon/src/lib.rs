@@ -14,6 +14,11 @@ pub mod jobs;
 pub mod llm;
 pub mod llm_cluster;
 pub mod llm_gateway;
+/// Running a model whose layers are divided between devices.
+pub mod llm_split;
+/// This node's llama.cpp RPC device, which is what a layer split places
+/// layers on.
+pub mod rpc_device;
 pub mod state;
 pub mod transfer;
 pub mod worker;

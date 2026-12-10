@@ -238,26 +238,74 @@ pub fn route(
         // would be worse than leaving it: it implies per-layer RPC that this
         // build does not run. So the honest answer is a whole-task placement on
         // the best device, or a block when nothing can hold the model.
+        // Devices that export a llama.cpp RPC device. A split needs at least
+        // two: one to hold the layers and one to hold the rest.
+        let split_targets: Vec<&str> = candidates
+            .iter()
+            .filter(|(_, c)| c.rpc_endpoint.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect();
+
+        // `distributed_llm` is an explicit request for a split, so it is
+        // answered directly rather than inferred from a VRAM shortfall.
+        if shape.workload == "distributed_llm" {
+            return Ok(if split_targets.len() >= 2 {
+                MechanismDecision {
+                    mode: ExecutionMode::Distributed,
+                    mechanism: "layer_split".into(),
+                    target_node: split_targets.first().map(|id| id.to_string()),
+                    reason: format!(
+                        "the model is split across {} devices: layers are divided between {} \
+                         over llama.cpp's RPC backend, so no single device holds the whole model",
+                        split_targets.len(),
+                        split_targets.join(", ")
+                    ),
+                    blocked: false,
+                }
+            } else {
+                MechanismDecision {
+                    mode: ExecutionMode::Distributed,
+                    mechanism: "layer_split".into(),
+                    target_node: None,
+                    reason: format!(
+                        "a layer split needs at least two devices offering an RPC device, and \
+                         {} do. Start llama.cpp's RPC server on another device in this room, or \
+                         run the model whole on one device.",
+                        if split_targets.is_empty() {
+                            "none".to_string()
+                        } else {
+                            format!("only {}", split_targets.join(", "))
+                        }
+                    ),
+                    blocked: true,
+                }
+            });
+        }
+
+        // The mechanism is what the task needs, not what is possible right
+        // now: `blocked` answers the second question. A model no card can hold
+        // needs a split whether or not a second split target is online.
         let needs_layer_split = any_single.is_none()
             && shape.vram_required_bytes > 0
             && total_vram >= shape.vram_required_bytes;
         return Ok(if needs_layer_split {
-            // The cluster has the memory in total, but no single card holds the
-            // model and a layer split cannot actually be executed here. Leaving
-            // this unblocked queued work that could never be claimed, which is
-            // the worst of the three outcomes: it looked planned and never ran.
+            // Naming the mechanism and deciding whether it can run are separate
+            // questions. Leaving an unrunnable split unblocked queued work that
+            // could never be claimed: it looked planned and never ran.
+            // `blocked` is now false exactly when two devices offer a target.
             MechanismDecision {
                 mode: ExecutionMode::Distributed,
                 mechanism: "layer_split".into(),
                 target_node: None,
                 reason: format!(
-                    "the model needs {} and fits no single device. Together the cluster has \
-                     {} of VRAM, but splitting a model across devices is not implemented in \
-                     this build, so it cannot start. Use a smaller model or a single larger GPU.",
+                    "the model needs {} and fits no single card. Together the room has {} of \
+                     VRAM, but a split needs two devices that offer an RPC device and {} do. \
+                     Use a smaller model, or start llama.cpp's RPC server on another device.",
                     human_bytes(shape.vram_required_bytes),
-                    human_bytes(total_vram)
+                    human_bytes(total_vram),
+                    split_targets.len()
                 ),
-                blocked: true,
+                blocked: split_targets.len() < 2,
             }
         } else {
             match any_single {
@@ -621,10 +669,12 @@ mod tests {
             d.mechanism != "local" || d.blocked,
             "a model no card holds must not be answered as a plain local run: {d:?}"
         );
-        assert!(d.blocked, "60 GiB fits no 8 GiB card, so it must be blocked");
+        // No device here exports an RPC device, so there is nothing to split
+        // onto and the task must be blocked rather than queued forever.
+        assert!(d.blocked, "no split target exists, so it must be blocked");
         assert!(
-            d.reason.contains("cannot start") || d.reason.contains("fits no single device"),
-            "the reason must explain why it cannot run: {}",
+            d.reason.contains("RPC device"),
+            "the reason must say what is missing: {}",
             d.reason
         );
     }
@@ -647,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_too_large_for_one_device_is_blocked_because_splitting_is_not_executable() {
+    fn a_model_too_large_for_one_device_is_blocked_when_no_device_offers_a_split() {
         let cands = vec![
             gpu_device("origin", 8, 32, 8),
             gpu_device("lab-1", 16, 64, 8),
@@ -660,15 +710,62 @@ mod tests {
             ..Default::default()
         };
         let d = route(&shape, "origin", &cands).unwrap();
-        // It still names the mechanism that would be needed, but it must be
-        // blocked: an unblocked `layer_split` queued work that `claim_fits`
-        // then refused, so it sat in PENDING for ever.
+        // Blocked, and for the real reason: an unblocked `layer_split` queued
+        // work that `claim_fits` then refused, so it sat in PENDING for ever.
         assert_eq!(d.mechanism, "layer_split");
         assert_eq!(d.mode, ExecutionMode::Distributed);
-        assert!(d.blocked, "layer split cannot run, so the task must be blocked");
+        assert!(d.blocked, "no device offers an RPC device, so it must be blocked");
         assert!(
-            d.reason.contains("not implemented"),
+            d.reason.contains("RPC device"),
             "the reason must explain why: {}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn distributed_llm_splits_across_two_devices_that_offer_an_rpc_device() {
+        // The mechanism verified on real hardware: layers 0-12 on one RPC
+        // device, 13-24 on another. Two devices that publish an endpoint are
+        // enough, and the decision must name them.
+        let mut a = gpu_device("origin", 8, 32, 8);
+        a.1.rpc_endpoint = Some("10.0.0.2:50052".into());
+        let mut b = gpu_device("lab-1", 16, 64, 8);
+        b.1.rpc_endpoint = Some("10.0.0.3:50052".into());
+        let cands = vec![a, b];
+
+        let shape = TaskShape {
+            workload: "distributed_llm".into(),
+            vram_required_bytes: 60 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let d = route(&shape, "origin", &cands).unwrap();
+
+        assert!(!d.blocked, "two split targets exist, so it can run: {}", d.reason);
+        assert_eq!(d.mechanism, "layer_split");
+        assert_eq!(d.mode, ExecutionMode::Distributed);
+        assert!(d.reason.contains("origin"), "{}", d.reason);
+        assert!(d.reason.contains("lab-1"), "{}", d.reason);
+    }
+
+    #[test]
+    fn a_single_device_cannot_be_called_a_layer_split() {
+        // One device holding every layer is a whole-task run, not a split, and
+        // saying otherwise would claim parallelism that does not exist.
+        let mut only = gpu_device("origin", 8, 32, 8);
+        only.1.rpc_endpoint = Some("10.0.0.2:50052".into());
+        let cands = vec![only];
+
+        let shape = TaskShape {
+            workload: "distributed_llm".into(),
+            vram_required_bytes: 60 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let d = route(&shape, "origin", &cands).unwrap();
+
+        assert!(d.blocked, "a split onto one device is not a split");
+        assert!(
+            d.reason.contains("only origin"),
+            "the reason must name the single device: {}",
             d.reason
         );
     }

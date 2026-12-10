@@ -406,29 +406,123 @@ async fn start_grpc(
     ))
 }
 
-/// Best-effort primary LAN IPv4 address of this host.
-///
-/// Connecting a UDP socket sends no packets, but it makes the OS pick the
-/// interface it would use for outbound traffic, so we get the real LAN address
-/// instead of `127.0.0.1`.
-/// Collect non-loopback LAN IPv4 addresses on this machine.
-pub fn local_lan_ips() -> Vec<String> {
+/// Addresses that are known to be virtual, tunnelled, or otherwise not the
+/// LAN a peer can reach. Announcing one of these made a room discoverable but
+/// unjoinable, because discovery worked and the TCP connection did not.
+const VIRTUAL_ADAPTER_HINTS: &[&str] = &[
+    "tap-windows",
+    "tap adapter",
+    "v9 tap",
+    "hyper-v",
+    "vethernet",
+    "vmware",
+    "virtualbox",
+    "wsl",
+    "docker",
+    "npcap",
+    "loopback",
+    "bluetooth",
+    "teredo",
+    "vpn",
+    "wireguard",
+    "openvpn",
+    "zerotier",
+    "tailscale",
+];
+
+/// The local address the OS would use to reach `target`, leaving `0.0.0.0`
+/// out of the answer. A connected UDP socket sends nothing, so this is a
+/// routing-table lookup rather than a network call.
+fn route_lookup_ip(target: &str) -> Option<String> {
     use std::net::UdpSocket;
-    let mut ips = Vec::new();
-    for target in [
-        "8.8.8.8:80",
-        "1.1.1.1:80",
-        "192.168.1.1:80",
-        "192.168.43.1:80",
-        "10.0.0.1:80",
-    ] {
-        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            if s.connect(target).is_ok() {
-                if let Ok(addr) = s.local_addr() {
-                    let ip = addr.ip().to_string();
-                    if ip != "127.0.0.1" && !ip.starts_with("169.254.") && !ips.contains(&ip) {
-                        ips.push(ip);
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect(target).ok()?;
+    let ip = socket.local_addr().ok()?.ip().to_string();
+    if ip == "0.0.0.0" || ip == "127.0.0.1" || ip.starts_with("169.254.") {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// Every IPv4 address on an interface the OS reports as Up and connected,
+/// with virtual adapters removed.
+///
+/// This is the authoritative list, but it shells out to PowerShell, so it is
+/// for the background refresh path only - never for a reply to a discovery
+/// packet. Returns an empty vector when the query fails so callers can fall
+/// back to [`local_lan_ips`].
+pub fn connected_lan_ips() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        // Join the address to its adapter so an address left over on a
+        // disconnected TAP/VPN adapter cannot masquerade as the LAN address.
+        let script = "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $ip = $_; $a = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex -ErrorAction SilentlyContinue; if ($a -and $a.Status -eq 'Up') { \"$($ip.IPAddress)|$($a.InterfaceDescription)\" } }";
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let mut out: Vec<String> = Vec::new();
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
+                    let (ip, description) = match trimmed.split_once('|') {
+                        Some((ip, description)) => (ip.trim(), description.to_ascii_lowercase()),
+                        None => (trimmed, String::new()),
+                    };
+                    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+                        continue;
+                    }
+                    if VIRTUAL_ADAPTER_HINTS
+                        .iter()
+                        .any(|hint| description.contains(hint))
+                    {
+                        continue;
+                    }
+                    if !out.contains(&ip.to_string()) {
+                        out.push(ip.to_string());
+                    }
+                }
+                return out;
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Collect non-loopback LAN IPv4 addresses on this machine, best first.
+///
+/// The first entry is always the address the default route uses, because that
+/// is the one a peer on the same LAN can actually reach. On-link probes are
+/// only used when there is no default route at all: they happily select an
+/// address that sits on a disconnected adapter, and announcing that address
+/// is what produced "the scan finds one host but the code cannot reach it".
+pub fn local_lan_ips() -> Vec<String> {
+    let mut ips = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Some(ip) = route_lookup_ip(target) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    // No default route (a room on an isolated hotspot): fall back to the
+    // on-link routes, which are the only hint the OS will give us.
+    if ips.is_empty() {
+        for target in ["192.168.1.1:80", "192.168.43.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+            if let Some(ip) = route_lookup_ip(target) {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
                 }
             }
         }
@@ -528,6 +622,24 @@ impl LanInterfaces {
     /// This shells out to the OS, so call it off the reply path.
     pub fn collect(port: u16) -> Self {
         let mut snapshot = Self::ips_only();
+        // Prefer the interfaces the OS says are Up and connected. This is the
+        // one place allowed to shell out, and it runs every 30 s in the
+        // background, so discovery replies stay instant.
+        let connected = connected_lan_ips();
+        if !connected.is_empty() {
+            let mut ips: Vec<String> = Vec::new();
+            for ip in &connected {
+                if !ips.contains(ip) {
+                    ips.push(ip.clone());
+                }
+            }
+            for ip in &snapshot.announce_ips {
+                if ip != "127.0.0.1" && !ips.contains(ip) {
+                    ips.push(ip.clone());
+                }
+            }
+            snapshot.announce_ips = ips;
+        }
         snapshot.broadcast_addrs = local_broadcast_addrs(port);
         snapshot
     }
