@@ -323,6 +323,15 @@ export default function OverviewView({
                       ? `expires in ~${Math.max(1, Math.round((roomSession.pairing_code.expires_at_ms - Date.now()) / 60000))} min`
                       : 'ask the host for a fresh code'}
                   </p>
+                  {hostAddress && roomSession?.pairing_code?.code && (
+                    <p className="mt-1 text-[10px] leading-snug" style={{ color: 'var(--accent-ink)', opacity: 0.7 }}>
+                      Or send the invite{' '}
+                      <span className="mono select-all">
+                        {roomSession.pairing_code.code}@{hostAddress}
+                      </span>{' '}
+                      - the other device can paste it as-is.
+                    </p>
+                  )}
                 </div>
 
                 <div className="mt-3 space-y-1">
@@ -362,6 +371,20 @@ export default function OverviewView({
                       onClick={() => copy(roomSession.pairing_code!.code, 'Join code')}
                     >
                       Copy code
+                    </button>
+                  )}
+                  {roomSession?.pairing_code?.code && hostAddress && (
+                    <button
+                      type="button"
+                      className="btn-quiet btn-sm"
+                      onClick={() =>
+                        copy(
+                          `${roomSession.pairing_code!.code}@${hostAddress}`,
+                          'Invite',
+                        )
+                      }
+                    >
+                      Copy invite
                     </button>
                   )}
                   {copyNotice && (

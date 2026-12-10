@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, getMobileAgentStatus, isUnreachable, type DiscoveredRoom } from '../services/api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  api,
+  getMobileAgentStatus,
+  isUnreachable,
+  parseJoinInvite,
+  withTimeout,
+  type DiscoveredRoom,
+} from '../services/api'
 import { useApi } from '../hooks/useApi'
 import {
   Badge,
@@ -71,6 +78,12 @@ export default function NetworkGatewayView({
   const [showManualHost, setShowManualHost] = useState(false)
   const [consentModalMode, setConsentModalMode] = useState<'create' | 'join' | null>(null)
   const [consentTick, setConsentTick] = useState(0)
+  // A host whose firewall blocks inbound traffic looks identical to a host that
+  // is not running: discovery broadcasts leave, and nothing ever answers. Ask
+  // Windows directly so the screen can say which one it is.
+  const [firewallBlocked, setFirewallBlocked] = useState(false)
+  const [firewallBusy, setFirewallBusy] = useState(false)
+  const [firewallNote, setFirewallNote] = useState<string | null>(null)
 
   const deviceKey =
     displayName.trim() || agent.data?.display_name?.trim() || nodeId || 'local-device'
@@ -96,6 +109,57 @@ export default function NetworkGatewayView({
       agent.data?.capabilities?.platform?.hostname?.trim() || agent.data?.display_name?.trim()
     if (realName) setDisplayName(realName)
   }, [agent.data, nameEdited, displayName])
+
+  const refreshFirewall = useCallback(async () => {
+    if (!api.isDesktop) return
+    try {
+      const status = await api.firewallStatus()
+      setFirewallBlocked(!status.reachable)
+    } catch {
+      // an unreadable firewall is not evidence of a blocked one
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeTab === 'join' || activeTab === 'create') void refreshFirewall()
+  }, [activeTab, refreshFirewall])
+
+  // First run: if Windows has no inbound rules for us, ask once, unprompted.
+  // Declining leaves the banner in place rather than failing silently.
+  const autoAsked = useRef(false)
+  useEffect(() => {
+    if (!api.isDesktop || !firewallBlocked || autoAsked.current) return
+    let asked = false
+    try {
+      asked = localStorage.getItem('mesh_firewall_asked') === 'true'
+    } catch {}
+    if (asked) return
+    autoAsked.current = true
+    try {
+      localStorage.setItem('mesh_firewall_asked', 'true')
+    } catch {}
+    void allowFirewall()
+  }, [firewallBlocked])
+
+  async function allowFirewall() {
+    setFirewallBusy(true)
+    setFirewallNote('Waiting for Windows to confirm the permission prompt...')
+    try {
+      const result = await api.requestFirewallAccess()
+      setFirewallBlocked(!result.reachable)
+      setFirewallNote(
+        result.declined
+          ? 'The permission prompt was dismissed. Mesh-Compute cannot accept connections until Windows Firewall allows it.'
+          : result.reachable
+            ? 'Firewall updated. Other devices can reach this one now.'
+            : 'The rules were not applied. Run the installer again and allow the Windows prompt.',
+      )
+    } catch (err) {
+      setFirewallNote(err instanceof Error ? err.message : 'Could not change the firewall rules.')
+    } finally {
+      setFirewallBusy(false)
+    }
+  }
 
   const scanRooms = useCallback(async () => {
     setScanning(true)
@@ -192,6 +256,13 @@ export default function NetworkGatewayView({
         return
       } catch {}
 
+      const invited = parseJoinInvite(text)
+      if (invited.code && invited.host) {
+        setJoinCode(text.trim())
+        setCoordinatorIp(invited.host)
+        setScanNotice('Imported the host address and code from the clipboard.')
+        return
+      }
       const hostMatch = text.match(/(?:https?:\/\/)?([0-9a-zA-Z.:-]+:8080)/)
       if (hostMatch && hostMatch[1]) {
         setCoordinatorIp(hostMatch[1])
@@ -234,18 +305,20 @@ export default function NetworkGatewayView({
   }
 
   async function executeJoinRoom() {
-    const cleanCode = joinCode.trim().replace(/\s+/g, '')
+    // The host screen shows one string, `043369@192.168.1.20`, so a person can
+    // pass along a single thing. Typing only the six digits still works and
+    // falls back to discovery.
+    const invite = parseJoinInvite(joinCode)
+    const cleanCode = invite.code || joinCode.trim().replace(/\s+/g, '')
     if (!cleanCode || cleanCode.length !== 6) {
-      setJoinError('Enter the 6-digit code shown on the host device.')
+      setJoinError('Enter the 6-digit code, or paste the whole invite (for example 043369@192.168.1.20).')
       return
     }
-    // The code is the only input that should be required. The host is found
-    // by discovery, or by the address here when broadcast is blocked.
     setJoining(true)
     setJoinError(null)
 
     try {
-      const manualHost = coordinatorIp.trim()
+      const manualHost = (coordinatorIp.trim() || invite.host).trim()
       const normalizedHost = manualHost
         ? manualHost.startsWith('http')
           ? manualHost
@@ -267,12 +340,18 @@ export default function NetworkGatewayView({
         mobileStatus?.display_name ||
         'Worker-Node'
 
-      const resp = await api.joinNetwork(
-        cleanCode.toUpperCase(),
-        resolvedName,
-        normalizedHost,
-        mobileStatus?.capabilities,
-        mobileStatus?.node_id,
+      const resp = await withTimeout(
+        api.joinNetwork(
+          cleanCode.toUpperCase(),
+          resolvedName,
+          normalizedHost,
+          mobileStatus?.capabilities,
+          mobileStatus?.node_id,
+        ),
+        45_000,
+        normalizedHost
+          ? `No answer from ${normalizedHost}. Check the host is running and that Windows Firewall on the host allows Mesh-Compute.`
+          : 'Searching the network for the host timed out. Paste the full invite from the host (for example 043369@192.168.1.20) into the code box.',
       )
 
       const finalHost = resp.coordinator_url || normalizedHost || 'http://127.0.0.1:8080'
@@ -289,6 +368,12 @@ export default function NetworkGatewayView({
           ? err.message
           : 'Could not join. Check that both devices are on the same network and the code has not expired.',
       )
+      if (api.isDesktop) {
+        // A failed join is the moment the firewall matters, so re-check and
+        // offer the fix inline rather than leaving the user with an error.
+        void refreshFirewall()
+        setShowManualHost(true)
+      }
     } finally {
       setJoining(false)
     }
@@ -296,12 +381,13 @@ export default function NetworkGatewayView({
 
   async function handleJoinRoom(e: React.FormEvent) {
     e.preventDefault()
-    const cleanCode = joinCode.trim().replace(/\s+/g, '')
+    const invite = parseJoinInvite(joinCode)
+    const cleanCode = invite.code || joinCode.trim().replace(/\s+/g, '')
     if (!cleanCode || cleanCode.length !== 6) {
-      setJoinError('Enter the 6-digit code shown on the host device.')
+      setJoinError('Enter the 6-digit code, or paste the whole invite (for example 043369@192.168.1.20).')
       return
     }
-    const scope = (coordinatorIp.trim() || cleanCode).toLowerCase()
+    const scope = (coordinatorIp.trim() || invite.host || cleanCode).toLowerCase()
     const key = `mesh_v2_consent:join:${scope}:${deviceKey.toLowerCase()}`
     if (!isConsentAccepted(key)) {
       setConsentModalMode('join')
@@ -473,7 +559,7 @@ export default function NetworkGatewayView({
               )}
 
               <label className="block">
-                <span className="label">6-digit join code</span>
+                <span className="label">6-digit join code or invite</span>
                 <input
                   type="text"
                   value={joinCode}
@@ -545,6 +631,28 @@ export default function NetworkGatewayView({
                 </div>
               )}
 
+              {firewallBlocked && (
+                <div
+                  className="rounded-md border px-3 py-2.5 text-[11px] leading-relaxed"
+                  style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--warn)' }}
+                >
+                  <p className="font-semibold">Windows Firewall is blocking inbound connections.</p>
+                  <p className="mt-1">
+                    Joining a room still works. Hosting one does not: no other device can
+                    reach this machine until Mesh-Compute is allowed. Windows asks once.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void allowFirewall()}
+                    disabled={firewallBusy}
+                    className="btn-secondary btn-sm mt-2"
+                  >
+                    {firewallBusy ? 'Waiting for Windows...' : 'Allow through Windows Firewall'}
+                  </button>
+                  {firewallNote && <p className="mt-1.5">{firewallNote}</p>}
+                </div>
+              )}
+
               {isLocalhostOnMobile && (
                 <div
                   className="rounded-md border px-3 py-2 text-[11px] leading-relaxed"
@@ -608,7 +716,7 @@ export default function NetworkGatewayView({
                 style={{ borderColor: 'var(--line)' }}
               >
                 <span className="text-[11px] leading-snug" style={{ color: 'var(--ink-3)' }}>
-                  Remote tasks run in a restricted sandbox on this device.
+                  Remote tasks run in a temporary folder here, under your own account.
                 </span>
                 <button
                   type="button"
@@ -703,10 +811,11 @@ export default function NetworkGatewayView({
                 className="rounded-md border px-3 py-2"
                 style={{ borderColor: 'var(--ok-line)', background: 'var(--ok-wash)', color: 'var(--ok)' }}
               >
-                <p className="font-semibold">3. Remote work is sandboxed</p>
+                <p className="font-semibold">3. What remote work can touch</p>
                 <p className="mt-0.5">
-                  Jobs that arrive from another device run with restricted privileges, resource caps
-                  and no network access.
+                  Each job runs in its own temporary folder with a time limit and capped output, under
+                  your Windows account. It is not sandboxed: this build does not restrict its files or
+                  its network access. Only accept work from a host you trust.
                 </p>
               </div>
             </div>

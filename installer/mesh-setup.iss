@@ -3,7 +3,7 @@
 ; Supported OS: Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 (x64)
 
 #define MyAppName "Mesh-Compute"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.3"
 #define MyAppPublisher "Mesh-Compute Project"
 #define MyAppURL "https://github.com/mesh-compute/mesh-compute"
 #define MyAppExeName "mesh-desktop.exe"
@@ -22,7 +22,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir={#SourceDir}\installer\dist
-OutputBaseFilename=MeshComputeSetup-v2.0.1
+OutputBaseFilename=MeshComputeSetup-v2.0.3
 SetupIconFile={#SourceDir}\apps\desktop\src-tauri\icons\icon.ico
 Compression=lzma2/fast
 SolidCompression=yes

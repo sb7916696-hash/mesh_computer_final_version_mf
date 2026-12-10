@@ -454,6 +454,17 @@ pub struct ExecOutcome {
     pub error: Option<String>,
 }
 
+/// The first non-empty line of a child's stderr, for a failure message.
+///
+/// A bare "exited with 1" leaves the user with nothing to act on; the process
+/// almost always said why, and that text was being thrown away.
+fn exit_reason(kind: &str, code: i32, stderr: &str) -> String {
+    match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) => format!("{kind} exited with {code}: {line}"),
+        None => format!("{kind} exited with {code} and wrote nothing to stderr"),
+    }
+}
+
 /// Execute one task according to its workload type.
 pub async fn execute_task(workload: &str, payload: &Value, timeout_ms: u64) -> ExecOutcome {
     execute_task_in(workload, payload, timeout_ms, None).await
@@ -836,7 +847,7 @@ async fn run_native(
                 error: if r.exit_code == 0 {
                     None
                 } else {
-                    Some(format!("process exited with {}", r.exit_code))
+                    Some(exit_reason("program", r.exit_code, &r.stderr))
                 },
             },
             Err(e) => ExecOutcome {
@@ -891,7 +902,7 @@ async fn run_native(
             error: if r.exit_code == 0 {
                 None
             } else {
-                Some(format!("process exited with {}", r.exit_code))
+                Some(exit_reason("program", r.exit_code, &r.stderr))
             },
         },
         Err(e) => ExecOutcome {
@@ -944,7 +955,7 @@ async fn run_python(
             error: if r.exit_code == 0 {
                 None
             } else {
-                Some(format!("python exited with {}", r.exit_code))
+                Some(exit_reason("python", r.exit_code, &r.stderr))
             },
         },
         Err(e) => ExecOutcome {

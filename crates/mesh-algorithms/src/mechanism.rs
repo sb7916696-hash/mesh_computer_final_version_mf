@@ -175,30 +175,56 @@ pub fn route(
         });
     }
 
-    // 2. Interactive GPU work is streamed, never replayed. A game's state is a
-    //    window and a swap chain; there is nothing to replay. The worker runs
-    //    it and the origin receives pixels and input.
+    // 2. Interactive GPU work.
+    //
+    // Streaming a session - pixels out to the origin, input back - is not part
+    // of this build. The honest disposition is therefore a whole-task run on
+    // the best device, labelled as one, with the limitation stated rather than
+    // hidden behind a `remote_session` verdict that would imply a stream. When
+    // the transport exists this branch is where it belongs.
     if shape.interactive || shape.class == Some(TaskClass::C) {
-        let target = pick_best(candidates, shape);
-        return Ok(MechanismDecision {
-            mode: ExecutionMode::RemoteSession,
-            mechanism: "remote_session".into(),
-            target_node: target.map(|(id, _)| id.clone()),
-            reason: match target {
-                Some((id, _)) if id == self_node => {
-                    "interactive workload runs here; no other device is a better fit".to_string()
-                }
-                Some(_) => "interactive workload: the worker runs it and streams the session back".into(),
-                None => "interactive workload, but no device reported a usable GPU".into(),
+        let best = best_fitting(candidates, shape);
+        return Ok(match best.first() {
+            Some((id, _)) if id == self_node => MechanismDecision {
+                mode: ExecutionMode::Local,
+                mechanism: "local".into(),
+                target_node: Some(self_node.to_string()),
+                reason: "interactive workload: it runs here. Session streaming is not \
+                         available in this build, so it runs as a detached process."
+                    .into(),
+                blocked: false,
             },
-            blocked: target.is_none(),
+            Some((id, _)) => MechanismDecision {
+                mode: ExecutionMode::RemoteSingle,
+                mechanism: "remote_single".into(),
+                target_node: Some(id.clone()),
+                reason: format!(
+                    "interactive workload: `{id}` runs it as a detached process. Session \
+                     streaming is not available in this build, so no pixels are returned."
+                ),
+                blocked: false,
+            },
+            None => MechanismDecision {
+                mode: ExecutionMode::Local,
+                mechanism: "local".into(),
+                target_node: Some(self_node.to_string()),
+                reason: "interactive workload, but no device reported the capacity to run it"
+                    .into(),
+                blocked: true,
+            },
         });
     }
 
     // 3. Model serving. A model that fits on one device is served there; only
     //    when it fits nowhere alone does layer splitting make sense, and that
     //    is a different mechanism with real constraints of its own.
-    if shape.class == Some(TaskClass::B) || shape.workload == "llm" {
+    // Model serving is one decision however the submitter spells it:
+    // `distributed_llm` is the same question as `llm` - which card holds the
+    // model - and used to fall through to the generic branch, where a model no
+    // device could hold was described as "runs here" while nothing ran it.
+    if shape.class == Some(TaskClass::B)
+        || matches!(shape.workload.as_str(), "llm" | "distributed_llm" | "model_serving")
+    {
         let fits = best_fitting(candidates, shape);
         let any_single = fits.first();
         let total_vram: u64 = candidates
@@ -216,15 +242,22 @@ pub fn route(
             && shape.vram_required_bytes > 0
             && total_vram >= shape.vram_required_bytes;
         return Ok(if needs_layer_split {
+            // The cluster has the memory in total, but no single card holds the
+            // model and a layer split cannot actually be executed here. Leaving
+            // this unblocked queued work that could never be claimed, which is
+            // the worst of the three outcomes: it looked planned and never ran.
             MechanismDecision {
                 mode: ExecutionMode::Distributed,
                 mechanism: "layer_split".into(),
                 target_node: None,
                 reason: format!(
-                    "the model needs {} and fits no single device; it fits across the cluster by layer",
-                    human_bytes(shape.vram_required_bytes)
+                    "the model needs {} and fits no single device. Together the cluster has \
+                     {} of VRAM, but splitting a model across devices is not implemented in \
+                     this build, so it cannot start. Use a smaller model or a single larger GPU.",
+                    human_bytes(shape.vram_required_bytes),
+                    human_bytes(total_vram)
                 ),
-                blocked: false,
+                blocked: true,
             }
         } else {
             match any_single {
@@ -245,8 +278,15 @@ pub fn route(
                     mode: ExecutionMode::Local,
                     mechanism: "local".into(),
                     target_node: Some(self_node.to_string()),
+                    // A model no card holds cannot start anywhere in this
+                    // room. State the size it needs so the user knows what to
+                    // shrink or which GPU would be enough.
                     reason: if shape.vram_required_bytes > 0 {
-                        "no device in the cluster can hold this model; it is waiting for one that can".to_string()
+                        format!(
+                            "the model needs {} of VRAM and no device in this room has that much, \
+                             so it cannot start until one joins that does",
+                            human_bytes(shape.vram_required_bytes)
+                        )
                     } else {
                         "no device reported capacity; the task runs here".to_string()
                     },
@@ -325,8 +365,12 @@ pub fn route(
         None => MechanismDecision {
             mode: ExecutionMode::Local,
             mechanism: "local".into(),
-            target_node: Some(self_node.to_string()),
-            reason: "no other device can hold this task, so it runs here".into(),
+            target_node: None,
+            // `blocked` means nothing can run it, here or elsewhere. Saying
+            // "so it runs here" would be the opposite of what happens.
+            reason: "no device in this room, including this one, reported the capacity to \
+                     run this task, so it cannot start until one joins that can"
+                .into(),
             blocked: true,
         },
     })
@@ -499,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn an_interactive_task_is_streamed_not_replayed() {
+    fn an_interactive_task_is_placed_whole_without_pretending_to_stream() {
         let cands = vec![device("origin", 4, 8), gpu_device("lab-1", 16, 32, 12)];
         let shape = TaskShape {
             class: Some(TaskClass::C),
@@ -508,8 +552,40 @@ mod tests {
             ..Default::default()
         };
         let d = route(&shape, "origin", &cands).unwrap();
-        assert_eq!(d.mode, ExecutionMode::RemoteSession);
+        // Streaming is not implemented, so the task is an ordinary remote run.
+        // Claiming `remote_session` here would promise pixels that never arrive.
+        assert_eq!(d.mode, ExecutionMode::RemoteSingle);
+        assert_eq!(d.mechanism, "remote_single");
         assert_eq!(d.target_node.as_deref(), Some("lab-1"));
+        assert!(!d.blocked);
+        assert!(
+            d.reason.contains("streaming is not available"),
+            "the reason must state the limitation: {}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn an_interactive_task_with_no_capable_device_is_blocked() {
+        // Not an empty candidate list: `route` refuses that outright with
+        // `NoCandidates`. The case that matters is a room whose devices are
+        // present but too small, which must come back blocked rather than
+        // queued.
+        let cands = vec![device("origin", 2, 2)];
+        let shape = TaskShape {
+            class: Some(TaskClass::C),
+            interactive: true,
+            workload: "remote_session".into(),
+            memory_required_bytes: 128 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let d = route(&shape, "origin", &cands).unwrap();
+        assert!(d.blocked, "no device fits, so the task must be blocked");
+        assert!(
+            d.reason.contains("no device reported the capacity"),
+            "the reason must explain why: {}",
+            d.reason
+        );
     }
 
     #[test]
@@ -531,7 +607,47 @@ mod tests {
     }
 
     #[test]
-    fn a_model_too_large_for_one_device_splits_by_layer() {
+    fn distributed_llm_is_routed_as_model_serving_not_as_a_generic_task() {
+        // The workload key a submitter actually sends. When this fell into the
+        // generic branch the task was reported as "runs here" and never ran.
+        let cands = vec![gpu_device("origin", 8, 32, 8), gpu_device("lab-1", 16, 64, 8)];
+        let shape = TaskShape {
+            workload: "distributed_llm".into(),
+            vram_required_bytes: 60 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let d = route(&shape, "origin", &cands).unwrap();
+        assert!(
+            d.mechanism != "local" || d.blocked,
+            "a model no card holds must not be answered as a plain local run: {d:?}"
+        );
+        assert!(d.blocked, "60 GiB fits no 8 GiB card, so it must be blocked");
+        assert!(
+            d.reason.contains("cannot start") || d.reason.contains("fits no single device"),
+            "the reason must explain why it cannot run: {}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn a_blocked_generic_task_never_claims_it_runs_here() {
+        let cands = vec![device("origin", 2, 2)];
+        let shape = TaskShape {
+            workload: "native".into(),
+            memory_required_bytes: 512 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let d = route(&shape, "origin", &cands).unwrap();
+        assert!(d.blocked);
+        assert!(
+            !d.reason.contains("runs here"),
+            "a blocked task does not run: {}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn a_model_too_large_for_one_device_is_blocked_because_splitting_is_not_executable() {
         let cands = vec![
             gpu_device("origin", 8, 32, 8),
             gpu_device("lab-1", 16, 64, 8),
@@ -544,8 +660,17 @@ mod tests {
             ..Default::default()
         };
         let d = route(&shape, "origin", &cands).unwrap();
+        // It still names the mechanism that would be needed, but it must be
+        // blocked: an unblocked `layer_split` queued work that `claim_fits`
+        // then refused, so it sat in PENDING for ever.
         assert_eq!(d.mechanism, "layer_split");
         assert_eq!(d.mode, ExecutionMode::Distributed);
+        assert!(d.blocked, "layer split cannot run, so the task must be blocked");
+        assert!(
+            d.reason.contains("not implemented"),
+            "the reason must explain why: {}",
+            d.reason
+        );
     }
 
     #[test]

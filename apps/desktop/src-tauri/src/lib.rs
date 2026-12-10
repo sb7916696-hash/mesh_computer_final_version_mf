@@ -1436,16 +1436,47 @@ async fn coordinator_network_join(
 ) -> Result<Reply, String> {
     let clean_code = code.trim().to_string();
     let resolve_by_code = || async {
-        let rooms = scan_lan_rooms(true).await;
+        // Discovery must never be able to stall a join. A /20 sweep plus ARP
+        // and UDP probing is bounded here, and a timeout is reported as "not
+        // found" so the user gets a next step instead of a spinner.
+        let rooms = match tokio::time::timeout(
+            Duration::from_secs(10),
+            scan_lan_rooms(true),
+        )
+        .await
+        {
+            Ok(rooms) => rooms,
+            Err(_) => {
+                return Err(Reply::failure(
+                    "Scanning the network took too long. Open Windows Firewall and allow Mesh-Compute, or paste the host's invite (it looks like 123456@192.168.1.20) into the code box.",
+                ))
+            }
+        };
         if rooms.is_empty() {
             return Err(Reply::failure(
-                "No Mesh-Compute host was found on your local Wi-Fi/LAN. Make sure both laptops are on the same network, the Host has created a room, and Windows Firewall allows Mesh-Compute (or enter the Host IP manually).",
+                "No Mesh-Compute host answered on this network. This is usually Windows Firewall on the host: allow Mesh-Compute there, or paste the invite shown on the host's Overview screen.",
             ));
         }
+        // Each candidate gets a short, fixed budget. Using the shared client
+        // here meant one host that had gone away could spend 30 s on connect
+        // alone, so a join with two dead rooms looked like a frozen app even
+        // though every live host had already answered.
+        let probe_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .connect_timeout(Duration::from_millis(600))
+            .build()
+            .unwrap_or_else(|_| state.client.clone());
+        // Two very different failures look alike from here:
+        //   * the host answered and refused the code  -> the code is wrong
+        //   * the host never answered                 -> firewall or not running
+        // Counting them separately is what lets the message point at the real
+        // cause instead of blaming the user's code for a blocked port.
+        let mut rejected = 0usize;
+        let mut unreachable = 0usize;
         for room in &rooms {
             let verify_url = format!("{}/api/v1/pairing/verify", room.endpoint);
             let verify_reply = send(
-                &state.client,
+                &probe_client,
                 reqwest::Method::POST,
                 &verify_url,
                 None,
@@ -1461,12 +1492,25 @@ async fn coordinator_network_join(
             {
                 return Ok(room.endpoint.clone());
             }
+            if verify_reply.ok {
+                rejected += 1;
+            } else {
+                unreachable += 1;
+            }
         }
-        Err(Reply::failure(format!(
-            "Found {} Mesh host(s) on your LAN, but none accepted pairing code '{}'. Check the 6-digit code on the Host's Overview screen.",
-            rooms.len(),
-            clean_code
-        )))
+        Err(Reply::failure(if rejected > 0 {
+            format!(
+                "Found {} Mesh host(s) on your LAN, but none accepted pairing code '{}'. Check the 6-digit code on the Host's Overview screen.",
+                rooms.len(),
+                clean_code
+            )
+        } else {
+            format!(
+                "Found {} Mesh host(s) on your LAN, but none answered on the coordinator port ({} unreachable). Windows Firewall on the host is the usual cause: allow Mesh-Compute there, or paste the invite shown on the host's Overview screen.",
+                rooms.len(),
+                unreachable
+            )
+        }))
     };
 
     let explicit_url = coordinator_url
@@ -1480,6 +1524,7 @@ async fn coordinator_network_join(
         // if unreachable or rejected, auto-resolve across LAN by 6-digit code.
         let fast_client = reqwest::Client::builder()
             .timeout(Duration::from_millis(1200))
+            .connect_timeout(Duration::from_millis(600))
             .build()
             .unwrap_or_else(|_| state.client.clone());
         let verify_reply = send(
@@ -1499,9 +1544,20 @@ async fn coordinator_network_join(
         {
             url
         } else {
+            // `verify_reply.ok` is false for a transport failure, so `err_reply`
+            // distinguishes "that address refused the code" from "that address
+            // never answered" and the user is told which one happened.
             match resolve_by_code().await {
                 Ok(found) => found,
-                Err(err_reply) => return Ok(err_reply),
+                Err(err_reply) => {
+                    if !verify_reply.ok {
+                        return Ok(Reply::failure(format!(
+                            "{} ({url} did not answer on port 8080; check the address and the host's firewall.)",
+                            err_reply.error.unwrap_or_default().trim(),
+                        )));
+                    }
+                    return Ok(err_reply);
+                }
             }
         }
     } else {
@@ -2059,6 +2115,142 @@ fn ensure_background_services(app_dir: &Path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Windows Firewall
+//
+// The installer creates the rules, but a user who declined the UAC prompt (or
+// an older build) ends up with a coordinator nothing on the LAN can reach:
+// discovery broadcasts go out, and no reply ever comes back. That failure is
+// invisible in the UI, so the app asks directly and repairs the rules on
+// consent instead of leaving the user guessing.
+// ---------------------------------------------------------------------------
+
+/// The rules every working install needs, as (protocol, port) or program.
+fn mesh_firewall_ports() -> Vec<(&'static str, &'static str)> {
+    vec![("TCP", "8080"), ("TCP", "50051"), ("UDP", "50000"), ("TCP", "11434")]
+}
+
+/// Count of enabled inbound allow rules this app owns.
+async fn mesh_inbound_rule_count() -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-NetFirewallRule -DisplayName 'Mesh-Compute*' -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Measure-Object).Count",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                return String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+/// Whether this device can currently be reached by other devices on the LAN.
+///
+/// Deliberately reported as `reachable: false` only when the inbound rules are
+/// missing, not when the user is offline: the two need different advice.
+#[tauri::command]
+async fn firewall_status() -> Result<Value, String> {
+    let inbound = mesh_inbound_rule_count().await;
+    Ok(json!({
+        "inbound_rules": inbound,
+        // Four ports, each needing an inbound allow rule.
+        "reachable": inbound >= 4,
+        "platform": std::env::consts::OS,
+    }))
+}
+
+/// Ask Windows for firewall permission, elevating once through the UAC prompt.
+///
+/// This is the "allow or it stays blocked" step: the script only runs if the
+/// user accepts the prompt, and the caller re-reads [`firewall_status`] after.
+#[tauri::command]
+async fn request_firewall_access() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default();
+        let install_dir = exe_dir.to_string_lossy().to_string();
+
+        // Installed layout first, then the repo layout used when running from
+        // `target/release` during development.
+        let script = [
+            exe_dir.join("config").join("register-permissions.ps1"),
+            exe_dir.join("installer").join("register-permissions.ps1"),
+            exe_dir
+                .parent()
+                .map(|p| p.join("installer").join("register-permissions.ps1"))
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+
+        let inner = match &script {
+            Some(path) => format!(
+                "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -InstallDir \"{}\"",
+                path.display(),
+                install_dir
+            ),
+            // No script on disk: fall back to the rules themselves so a
+            // portable build still works.
+            None => {
+                let mut parts: Vec<String> = Vec::new();
+                for (proto, port) in mesh_firewall_ports() {
+                    for dir in ["in", "out"] {
+                        parts.push(format!(
+                            "netsh advfirewall firewall delete rule name=\"Mesh-Compute {} {}\" dir={} | Out-Null; netsh advfirewall firewall add rule name=\"Mesh-Compute {} {}\" dir={} action=allow protocol={} localport={} profile=any enable=yes | Out-Null",
+                            proto, port, dir, proto, port, dir, proto, port
+                        ));
+                    }
+                }
+                format!("-NoProfile -Command \"{}\"", parts.join("; "))
+            }
+        };
+
+        let outer = format!(
+            "$p = Start-Process powershell -ArgumentList '{}' -Verb RunAs -PassThru -Wait; if ($p) {{ Write-Output $p.ExitCode }} else {{ Write-Output 'cancelled' }}",
+            inner.replace('\'', "''")
+        );
+
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &outer])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("could not start the permission prompt: {e}"))?;
+
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let declined = text.to_lowercase().contains("cancelled")
+            || text.contains("The operation was canceled")
+            || output.status.code() == Some(1223);
+
+        let inbound = mesh_inbound_rule_count().await;
+        return Ok(json!({
+            "declined": declined,
+            "inbound_rules": inbound,
+            "reachable": inbound >= 4,
+            "detail": text,
+        }));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(json!({ "declined": false, "reachable": true, "inbound_rules": 0 }))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2186,6 +2378,8 @@ pub fn run() {
             coordinator_network_leave,
             coordinator_network_reset,
             discover_network_rooms,
+            firewall_status,
+            request_firewall_access,
             coordinator_nodes,
             coordinator_tasks,
             coordinator_task_submit,

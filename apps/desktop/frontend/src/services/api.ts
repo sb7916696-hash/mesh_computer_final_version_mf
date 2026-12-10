@@ -319,6 +319,19 @@ export interface JoinNetworkResponse {
   coordinator_url?: string
 }
 
+export interface FirewallStatus {
+  inbound_rules: number
+  reachable: boolean
+  platform: string
+}
+
+export interface FirewallAccessResult {
+  declined: boolean
+  inbound_rules: number
+  reachable: boolean
+  detail?: string
+}
+
 export interface DiscoveredRoom {
   cluster_id: string
   room_name: string
@@ -732,6 +745,63 @@ async function resolveHostByCode(code: string, explicit?: string): Promise<strin
   return null
 }
 
+/**
+ * Split what a user typed into a code and an optional host.
+ *
+ * The host screen shows one string - `043369@192.168.1.20:8080` - so a person
+ * can read out, text or paste a single thing. Accepting it here is what makes
+ * joining survive a network where broadcast discovery is blocked by the access
+ * point, which is the common case on venue and mobile-hotspot Wi-Fi.
+ */
+export function parseJoinInvite(raw: string): { code: string; host: string } {
+  const text = (raw ?? '').trim()
+  if (!text) return { code: '', host: '' }
+
+  // JSON form, as copied from an older build or a script.
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as { code?: string; host?: string }
+      return {
+        code: String(parsed.code ?? '').replace(/\D/g, '').slice(0, 6),
+        host: String(parsed.host ?? '').trim(),
+      }
+    } catch {
+      // fall through to text parsing
+    }
+  }
+
+  const codeMatch = text.match(/(\d{6})/)
+  const code = codeMatch ? codeMatch[1] : ''
+  const hostMatch = text.match(
+    /(?:@|\s|,|;)(?:https?:\/\/)?([0-9a-zA-Z][0-9a-zA-Z.-]*)(?::(\d+))?/,
+  )
+  let host = ''
+  if (hostMatch) {
+    const name = hostMatch[1]
+    const port = hostMatch[2] || '8080'
+    // A bare second number group would otherwise be read as the host.
+    if (!/^\d+$/.test(name)) host = `${name}:${port}`
+  }
+  return { code, host }
+}
+
+/** Reject after `ms` so a stalled request cannot leave a button spinning. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ApiError(message, 0)), ms)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
 export const api = {
   isDesktop: isTauri,
 
@@ -875,6 +945,16 @@ export const api = {
           }),
         }),
     ),
+
+  firewallStatus: () =>
+    isTauri
+      ? invoke<FirewallStatus>('firewall_status')
+      : Promise.resolve({ inbound_rules: 0, reachable: true, platform: 'web' }),
+
+  requestFirewallAccess: () =>
+    isTauri
+      ? invoke<FirewallAccessResult>('request_firewall_access')
+      : Promise.resolve({ declined: true, inbound_rules: 0, reachable: false }),
 
   discoverRooms: async (): Promise<DiscoveredRoom[]> => {
     if (isTauri) return invoke<DiscoveredRoom[]>('discover_network_rooms')
