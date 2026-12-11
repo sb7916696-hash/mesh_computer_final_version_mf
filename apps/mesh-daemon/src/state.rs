@@ -88,6 +88,11 @@ pub struct ClusterView {
     pub protocol_version: i64,
     pub status: String,
     pub created_at_ms: i64,
+    /// Start of the current room's task ledger. Creating or joining a room
+    /// resets this, so the ledger of a new room begins at zero even though the
+    /// rows of earlier rooms still exist in the database.
+    #[serde(default)]
+    pub ledger_epoch_ms: i64,
     pub version: String,
     pub node_count: usize,
     pub online_nodes: usize,
@@ -570,6 +575,14 @@ pub struct AppState {
     /// device learns that the host ended the network and disconnects instead of
     /// polling a room that no longer exists. Zero means no recent dissolve.
     pub dissolved_at_ms: std::sync::atomic::AtomicI64,
+    /// When the current room's ledger started. Tasks created earlier belong to
+    /// a previous room and are hidden from every member.
+    pub ledger_epoch_ms: std::sync::atomic::AtomicI64,
+    /// When each device joined the current room. A device sees only tasks
+    /// created at or after its own join time.
+    pub joined_at: RwLock<HashMap<String, i64>>,
+    /// Games that can be streamed from this host, plus the live session.
+    pub stream: crate::stream::StreamManager,
 }
 
 impl AppState {
@@ -692,6 +705,20 @@ impl AppState {
         let dissolved_at_ms = read_meta_opt(&store, "dissolved_at_ms")
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(0);
+        // The ledger epoch survives restarts: resuming the same room keeps its
+        // history, while creating a new room resets it to that moment.
+        let ledger_epoch_ms = read_meta_opt(&store, "ledger_epoch_ms")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(now);
+        let joined_at = nodes
+            .iter()
+            .map(|(id, n)| (id.clone(), n.registered_at_ms))
+            .collect::<HashMap<String, i64>>();
+        // The stream library and its session live beside the database.
+        let stream_data_dir = artifacts_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| artifacts_root.clone());
         let state = Arc::new(Self {
             store: Mutex::new(store),
             cluster: RwLock::new(ClusterView {
@@ -703,6 +730,7 @@ impl AppState {
                 protocol_version: PROTOCOL_VERSION,
                 status: "running".into(),
                 created_at_ms: now,
+                ledger_epoch_ms,
                 version: VERSION.into(),
                 node_count: 1,
                 online_nodes: 1,
@@ -729,6 +757,9 @@ impl AppState {
             // Overwritten once the REST listener has a real port.
             http_port: std::sync::atomic::AtomicU16::new(0),
             dissolved_at_ms: std::sync::atomic::AtomicI64::new(dissolved_at_ms),
+            ledger_epoch_ms: std::sync::atomic::AtomicI64::new(ledger_epoch_ms),
+            joined_at: RwLock::new(joined_at),
+            stream: crate::stream::StreamManager::new(&stream_data_dir),
         });
 
         state.load_tasks_from_db()?;
@@ -770,7 +801,53 @@ impl AppState {
                 view.status = "closed".into();
             }
         }
+        view.ledger_epoch_ms = self.ledger_epoch_at();
         view
+    }
+
+    /// Start of the current room's task ledger, in milliseconds.
+    pub fn ledger_epoch_at(&self) -> i64 {
+        self.ledger_epoch_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reset the ledger to zero. Called when a room is created, so a new room
+    /// never inherits the history of the last one. Rows are kept (tasks are
+    /// referenced by foreign keys) but nothing older than the epoch is shown.
+    fn begin_ledger_epoch(&self, now: i64) {
+        self.ledger_epoch_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut joined = self.joined_at.write().unwrap();
+            joined.clear();
+            joined.insert(self.local_node_id.clone(), now);
+        }
+        let _ = self.store.lock().unwrap().execute(
+            "INSERT INTO schema_metadata (key, value) VALUES ('ledger_epoch_ms', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[&now.to_string()],
+        );
+        self.cluster.write().unwrap().ledger_epoch_ms = now;
+    }
+
+    /// When `node_id` joined the current room, in milliseconds.
+    pub fn joined_at_for(&self, node_id: &str) -> Option<i64> {
+        let id = node_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.joined_at
+            .read()
+            .unwrap()
+            .get(id)
+            .copied()
+            .or_else(|| {
+                self.nodes
+                    .read()
+                    .unwrap()
+                    .get(id)
+                    .map(|n| n.registered_at_ms)
+            })
     }
 
     /// Whether the host has dissolved this room recently enough that a joined
@@ -797,7 +874,10 @@ impl AppState {
             c.node_count = nodes.len();
             c.online_nodes = nodes.values().filter(|n| n.status == "online").count();
         }
-        c.task_count = tasks.len();
+        c.task_count = tasks
+            .values()
+            .filter(|t| t.created_at_ms >= self.ledger_epoch_at())
+            .count();
     }
 
     pub fn register_node(&self, req: RegisterNodeRequest) -> Result<RegisterNodeResponse> {
@@ -820,6 +900,19 @@ impl AppState {
             .clone()
             .unwrap_or_else(NodeCapabilities::default);
 
+        // Keep the first join time for a device that re-registers after a
+        // reconnect. It is the watermark that decides which tasks it can see.
+        let joined_at_ms = {
+            let mut joined = self.joined_at.write().unwrap();
+            match joined.get(&node_id).copied() {
+                Some(at) => at,
+                None => {
+                    joined.insert(node_id.clone(), now);
+                    now
+                }
+            }
+        };
+
         let entry = NodeEntry {
             node_id: node_id.clone(),
             display_name: req.display_name.clone(),
@@ -831,7 +924,7 @@ impl AppState {
             trust_state: "trusted".into(),
             status: "online".into(),
             last_seen_ms: now,
-            registered_at_ms: now,
+            registered_at_ms: joined_at_ms,
             capabilities: caps,
             queue_depth: 0,
             rtt_ms: 0.0,
@@ -1550,7 +1643,13 @@ impl AppState {
         let nodes = self.nodes.read().unwrap();
         nodes
             .values()
-            .filter(|n| n.role != "COORDINATOR" && Self::node_is_live(n, now))
+            // The coordinator host is this process: it cannot have "missed a
+            // heartbeat", and judging it by one made placement depend on how
+            // busy the machine was. Only a remote node has to prove liveness.
+            .filter(|n| {
+                n.role != "COORDINATOR"
+                    && (n.node_id == self.local_node_id || Self::node_is_live(n, now))
+            })
             .map(|n| {
                 let c = &n.capabilities;
                 // CPU headroom, floored so momentary load cannot make a capable
@@ -2042,11 +2141,28 @@ impl AppState {
     }
 
     pub fn list_tasks(&self) -> Vec<TaskView> {
+        self.list_tasks_scoped(None)
+    }
+
+    /// Tasks visible to one caller.
+    ///
+    /// `node_id` is the device asking; `None` means the host itself. A device
+    /// only sees tasks created at or after the moment it joined the room, and
+    /// nobody sees anything from before the room's ledger epoch.
+    pub fn list_tasks_scoped(&self, node_id: Option<&str>) -> Vec<TaskView> {
+        let epoch = self.ledger_epoch_at();
+        let since = node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| self.joined_at_for(id))
+            .map(|at| at.max(epoch))
+            .unwrap_or(epoch);
         let mut v: Vec<TaskView> = self
             .tasks
             .read()
             .unwrap()
             .values()
+            .filter(|t| t.created_at_ms >= since)
             .map(|t| t.view())
             .collect();
         v.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
@@ -2059,7 +2175,14 @@ impl AppState {
 
     pub fn metrics(&self) -> MetricsView {
         let nodes = self.nodes.read().unwrap();
-        let tasks = self.tasks.read().unwrap();
+        let epoch = self.ledger_epoch_at();
+        let all_tasks = self.tasks.read().unwrap();
+        // Counters describe the current room, so they follow the same ledger
+        // epoch as the task list.
+        let tasks: Vec<&TaskEntry> = all_tasks
+            .values()
+            .filter(|t| t.created_at_ms >= epoch)
+            .collect();
         let online: Vec<&NodeEntry> = nodes.values().filter(|n| n.status == "online").collect();
         let avg_cpu = if online.is_empty() {
             0.0
@@ -2075,13 +2198,13 @@ impl AppState {
             nodes_total: nodes.len(),
             nodes_online: online.len(),
             tasks_total: tasks.len(),
-            tasks_pending: tasks.values().filter(|t| t.state == "PENDING").count(),
+            tasks_pending: tasks.iter().filter(|t| t.state == "PENDING").count(),
             tasks_running: tasks
-                .values()
+                .iter()
                 .filter(|t| t.state == "RUNNING" || t.state == "ASSIGNED")
                 .count(),
-            tasks_completed: tasks.values().filter(|t| t.state == "COMPLETED").count(),
-            tasks_failed: tasks.values().filter(|t| t.state == "FAILED").count(),
+            tasks_completed: tasks.iter().filter(|t| t.state == "COMPLETED").count(),
+            tasks_failed: tasks.iter().filter(|t| t.state == "FAILED").count(),
             avg_cpu_utilization: avg_cpu,
             total_memory_bytes: nodes.values().map(|n| n.capabilities.memory.total_bytes).sum(),
             available_memory_bytes: nodes
@@ -2139,6 +2262,8 @@ impl AppState {
             c.cluster_id.clone()
         };
         *self.network_mode.write().unwrap() = mode.clone();
+        // A freshly created room starts its task ledger at zero.
+        self.begin_ledger_epoch(now);
 
         if let Some(admin_id) = req
             .admin_node_id
@@ -2333,6 +2458,8 @@ impl AppState {
             }
         }
         tracing::info!(cluster = %cluster_id, "network reset to standalone");
+        // The next room starts with an empty ledger as well.
+        self.begin_ledger_epoch(dissolved);
         Ok(self.network_session())
     }
 
@@ -3787,7 +3914,9 @@ mod tests {
         let resp = s.submit_task(submit("one small step")).unwrap();
         assert_eq!(
             resp.state, "ASSIGNED",
-            "a saturated but capable device must still be offered a small task"
+            "a saturated but capable device must still be offered a small task; \
+             coordinator said: {:?}",
+            resp.plan_reason
         );
 
         // The floor is one core, not "everything": a task that genuinely needs
@@ -3974,5 +4103,112 @@ mod tests {
         s.submit_task(both).expect("program takes precedence");
 
         assert_eq!(s.list_tasks().len(), 3);
+    }
+
+    /// A room's ledger starts at zero: creating the next room must not show the
+    /// previous room's tasks, even though their rows are kept (tasks are
+    /// referenced by foreign keys, so they are hidden, not deleted).
+    #[test]
+    fn a_new_room_starts_with_an_empty_ledger() {
+        let s = state();
+        let create = |name: &str| CreateNetworkRequest {
+            room_name: name.into(),
+            admin_name: None,
+            admin_node_id: None,
+            network_mode: Some("MULTIPLE".into()),
+        };
+
+        s.create_network(create("First")).unwrap();
+        s.submit_task(submit("old work")).unwrap();
+        assert_eq!(s.list_tasks().len(), 1);
+
+        s.create_network(create("Second")).unwrap();
+        assert_eq!(s.list_tasks().len(), 0, "a new room must not inherit tasks");
+        assert_eq!(s.metrics().tasks_total, 0, "counters follow the room too");
+        assert_eq!(s.cluster_view().task_count, 0, "the summary follows too");
+    }
+
+    /// A device that joins mid-room sees the work submitted from then on, never
+    /// the tasks that were already in the ledger when it arrived.
+    #[test]
+    fn a_device_sees_only_tasks_created_after_it_joined() {
+        let s = state();
+        s.create_network(CreateNetworkRequest {
+            room_name: "Scoped".into(),
+            admin_name: None,
+            admin_node_id: None,
+            network_mode: Some("MULTIPLE".into()),
+        })
+        .unwrap();
+
+        let early = s.submit_task(submit("before the device joined")).unwrap();
+        let early_at = s.get_task(&early.task_id).unwrap().created_at_ms;
+
+        let worker = s
+            .register_node(RegisterNodeRequest {
+                node_id: None,
+                display_name: "late-joiner".into(),
+                role: Some("WORKER".into()),
+                capabilities: None,
+                public_key: None,
+            })
+            .unwrap()
+            .node_id;
+
+        let late = s
+            .submit_task(SubmitTaskRequest {
+                submitted_by: Some(worker.clone()),
+                ..submit("after the device joined")
+            })
+            .unwrap();
+
+        // Pin the boundary so the assertion does not depend on the clock.
+        s.joined_at
+            .write()
+            .unwrap()
+            .insert(worker.clone(), early_at + 1);
+        s.tasks
+            .write()
+            .unwrap()
+            .get_mut(&late.task_id)
+            .unwrap()
+            .created_at_ms = early_at + 2;
+
+        assert_eq!(s.list_tasks().len(), 2, "the host sees the whole room");
+
+        let seen = s.list_tasks_scoped(Some(&worker));
+        assert_eq!(seen.len(), 1, "only the task created after the join");
+        assert_eq!(seen[0].task_id, late.task_id);
+        assert_ne!(seen[0].task_id, early.task_id);
+    }
+
+    /// Re-registering after a reconnect must not move a device's watermark
+    /// forward, or the work it already could see would disappear.
+    #[test]
+    fn re_registering_does_not_move_the_join_watermark() {
+        let s = state();
+        let first = s
+            .register_node(RegisterNodeRequest {
+                node_id: None,
+                display_name: "reconnecting".into(),
+                role: Some("WORKER".into()),
+                capabilities: None,
+                public_key: None,
+            })
+            .unwrap()
+            .node_id;
+        let at = s.joined_at_for(&first).expect("join time recorded");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.register_node(RegisterNodeRequest {
+            node_id: Some(first.clone()),
+            display_name: "reconnecting".into(),
+            role: Some("WORKER".into()),
+            capabilities: None,
+            public_key: None,
+        })
+        .unwrap();
+
+        assert_eq!(s.joined_at_for(&first), Some(at));
     }
 }

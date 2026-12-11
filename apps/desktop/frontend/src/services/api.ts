@@ -289,6 +289,8 @@ export interface ClusterView {
   protocol_version: number
   status: string
   created_at_ms: number
+  /** Start of this room's task ledger. Earlier tasks belong to another room. */
+  ledger_epoch_ms?: number
   version: string
   node_count: number
   online_nodes: number
@@ -791,6 +793,99 @@ export function parseJoinInvite(raw: string): { code: string; host: string } {
   return { code, host }
 }
 
+// --- stream with mesh ------------------------------------------------------
+
+export interface StreamProbe {
+  host_name: string
+  os: string
+  /** `host:port` a Moonlight client enters. */
+  address: string
+  lan_ips: string[]
+  sunshine_installed: boolean
+  sunshine_path: string | null
+  sunshine_running: boolean
+  ffmpeg: boolean
+  gpu_model: string
+  encoders: string[]
+  codec: string
+  ready: boolean
+  blockers: string[]
+  notes: string[]
+}
+
+export interface StreamGame {
+  id: string
+  name: string
+  path: string
+  exe: string
+  kind: string
+  added_at_ms: number
+}
+
+export interface StreamSession {
+  session_id: string
+  game_id: string
+  game_name: string
+  endpoint: string
+  state: string
+  started_at_ms: number
+  width: number
+  height: number
+  fps: number
+  bitrate_kbps: number
+  codec: string
+  warning: string | null
+}
+
+/** What the player's device reports about itself. */
+export interface StreamClientSpec {
+  width: number
+  height: number
+  dpr: number
+  touch: boolean
+  platform: string
+  gamepad: boolean
+  refresh_hz: number
+}
+
+export interface ControlBinding {
+  id: string
+  label: string
+  kind: string
+  action: string
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface ControllerLayout {
+  profile: string
+  width: number
+  height: number
+  dpr: number
+  aspect_ratio: number
+  video_rect: [number, number, number, number]
+  touch_target_px: number
+  controls: ControlBinding[]
+  recommend_landscape: boolean
+  notes: string[]
+}
+
+export interface BrowseEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  is_exe: boolean
+}
+
+export interface BrowseResult {
+  path: string
+  parent: string | null
+  entries: BrowseEntry[]
+  executables: BrowseEntry[]
+}
+
 /** Reject after `ms` so a stalled request cannot leave a button spinning. */
 export function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -915,14 +1010,100 @@ export const api = {
     return unwrap<SafetyActionResponse>(reply)
   },
 
-  coordinatorTasks: () =>
-    coordinatorCommand<CoordinatorTask[]>('coordinator_tasks', {}, () =>
-      browserJson<CoordinatorTask[]>('/api/v1/tasks'),
-    ),
+  coordinatorTasks: (nodeId?: string | null) => {
+    const id = nodeId?.trim() || null
+    const path = id ? `/api/v1/tasks?node_id=${encodeURIComponent(id)}` : '/api/v1/tasks'
+    return coordinatorCommand<CoordinatorTask[]>('coordinator_tasks', { nodeId: id }, () =>
+      browserJson<CoordinatorTask[]>(path),
+    )
+  },
 
   coordinatorNodes: () =>
     coordinatorCommand<CoordinatorNode[]>('coordinator_nodes', {}, () =>
       browserJson<CoordinatorNode[]>('/api/v1/nodes'),
+    ),
+
+  // --- stream with mesh ----------------------------------------------------
+  // The daemon owns the library, the launch and the controller maths; the
+  // shell only routes the call.
+  streamProbe: () =>
+    coordinatorCommand<StreamProbe>('coordinator_stream', { action: 'probe' }, () =>
+      browserJson<StreamProbe>('/api/v1/stream/probe'),
+    ),
+
+  streamLibrary: () =>
+    coordinatorCommand<{ games: StreamGame[] }>('coordinator_stream', { action: 'library' }, () =>
+      browserJson<{ games: StreamGame[] }>('/api/v1/stream/library'),
+    ),
+
+  streamAddGame: (path: string) =>
+    coordinatorCommand<{ game: StreamGame; games: StreamGame[] }>(
+      'coordinator_stream',
+      { action: 'add', payload: { path } },
+      () =>
+        browserJson<{ game: StreamGame; games: StreamGame[] }>('/api/v1/stream/library/add', {
+          method: 'POST',
+          body: JSON.stringify({ path }),
+        }),
+    ),
+
+  streamRemoveGame: (id: string) =>
+    coordinatorCommand<{ games: StreamGame[] }>(
+      'coordinator_stream',
+      { action: 'remove', payload: { id } },
+      () =>
+        browserJson<{ games: StreamGame[] }>('/api/v1/stream/library/remove', {
+          method: 'POST',
+          body: JSON.stringify({ id }),
+        }),
+    ),
+
+  streamSession: () =>
+    coordinatorCommand<{ session: StreamSession | null }>(
+      'coordinator_stream',
+      { action: 'session' },
+      () => browserJson<{ session: StreamSession | null }>('/api/v1/stream/session'),
+    ),
+
+  streamStart: (gameId: string, client: StreamClientSpec) =>
+    coordinatorCommand<{ session: StreamSession }>(
+      'coordinator_stream',
+      { action: 'start', payload: { game_id: gameId, client } },
+      () =>
+        browserJson<{ session: StreamSession }>('/api/v1/stream/start', {
+          method: 'POST',
+          body: JSON.stringify({ game_id: gameId, client }),
+        }),
+    ),
+
+  streamStop: () =>
+    coordinatorCommand<{ session: StreamSession | null }>(
+      'coordinator_stream',
+      { action: 'stop' },
+      () =>
+        browserJson<{ session: StreamSession | null }>('/api/v1/stream/stop', {
+          method: 'POST',
+          body: '{}',
+        }),
+    ),
+
+  streamController: (client: StreamClientSpec) =>
+    coordinatorCommand<ControllerLayout>(
+      'coordinator_stream',
+      { action: 'controller', payload: { client } },
+      () =>
+        browserJson<ControllerLayout>('/api/v1/stream/controller', {
+          method: 'POST',
+          body: JSON.stringify({ client }),
+        }),
+    ),
+
+  streamBrowse: (path: string) =>
+    coordinatorCommand<BrowseResult>(
+      'coordinator_stream',
+      { action: 'browse', payload: { path } },
+      () =>
+        browserJson<BrowseResult>(`/api/v1/stream/browse?path=${encodeURIComponent(path)}`),
     ),
 
   coordinatorCluster: () =>
@@ -938,16 +1119,16 @@ export const api = {
       }),
     ),
 
-  createNetwork: (roomName: string) =>
+  createNetwork: (roomName: string, networkMode: 'SINGLE' | 'MULTIPLE' = 'MULTIPLE') =>
     coordinatorCommand<NetworkSession>(
       'coordinator_network_create',
-      { roomName, networkMode: 'MULTIPLE' },
+      { roomName, networkMode },
       () =>
         browserJson<NetworkSession>('/api/v1/network/create', {
           method: 'POST',
           body: JSON.stringify({
             room_name: roomName,
-            network_mode: 'MULTIPLE',
+            network_mode: networkMode,
           }),
         }),
     ),

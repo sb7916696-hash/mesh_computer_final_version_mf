@@ -8,23 +8,19 @@ import {
   type DiscoveredRoom,
 } from '../services/api'
 import { useApi } from '../hooks/useApi'
-import {
-  Badge,
-  ErrorNote,
-  Icon,
-  Logo,
-  Panel,
-  ScopeLabel,
-  StatusDot,
-} from './ui'
+import { Badge, ErrorNote, Icon, Logo, ScopeLabel, StatusDot } from './ui'
 
 // ---------------------------------------------------------------------------
-// First run. One decision: host a room here, or join one that already exists.
+// First run. One screen, one decision: host a room here, or join one that
+// already exists.
 //
-// There is no mode switch. A room always has one coordinator and an arbitrary
-// number of workers, which the daemon expresses as `network_mode: MULTIPLE`
-// (SINGLE would let only the host submit work, so workers could never offload
-// back to the host — the opposite of a mesh).
+// The screen is a fixed frame, not a dashboard: a dark rail that explains the
+// product, and one card that holds the choice. Nothing on it moves because of
+// polling, so the page cannot reflow while someone is typing a join code.
+//
+// Creating a room also chooses who may send work: MULTIPLE (everyone) or
+// SINGLE (only the host, while joined devices process and return). The daemon
+// enforces that, not this form.
 // ---------------------------------------------------------------------------
 
 interface NetworkGatewayProps {
@@ -54,6 +50,10 @@ export default function NetworkGatewayView({
 
   // create
   const [roomName, setRoomName] = useState('Mesh-Cluster')
+  // MULTIPLE: every device may send and run work. SINGLE: only this host may
+  // send work; joined devices only process and return results. The daemon
+  // enforces this, not the form.
+  const [roomMode, setRoomMode] = useState<'MULTIPLE' | 'SINGLE'>('MULTIPLE')
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
 
@@ -281,9 +281,10 @@ export default function NetworkGatewayView({
     setCreating(true)
     setCreateError(null)
     try {
-      await api.createNetwork(roomName.trim())
+      await api.createNetwork(roomName.trim(), roomMode)
       localStorage.setItem('mesh_network_joined', 'true')
       localStorage.setItem('mesh_network_role', 'ADMIN')
+      localStorage.setItem('mesh_network_mode', roomMode)
       localStorage.setItem('mesh_room_name', roomName.trim())
       localStorage.setItem('mesh_coordinator_url', 'http://127.0.0.1:8080')
       onJoined()
@@ -429,21 +430,119 @@ export default function NetworkGatewayView({
 
   return (
     <div
-      className="flex h-full w-full items-start justify-center overflow-y-auto px-4 py-10"
+      className="relative flex min-h-full w-full items-center justify-center overflow-y-auto px-3 py-6 sm:px-6 sm:py-10"
       style={{ background: 'var(--canvas)' }}
     >
-      <div className="w-full max-w-[440px]">
-        {/* --- Identity -------------------------------------------------- */}
-        <div className="mb-5 flex items-center gap-2.5">
-          <Logo className="h-8 w-8" />
-          <div>
-            <p className="text-[14px] font-semibold leading-none tracking-tight">Mesh-Compute</p>
-            <p className="mt-1 text-[11px]" style={{ color: 'var(--ink-3)' }}>
-              Start or join a room, then this device's work goes to whichever
-              machine has room to run it.
-            </p>
-          </div>
-        </div>
+      {/* A static backdrop. Nothing in here reacts to state, so the page never
+          reflows underneath the form. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(900px 420px at 50% -8%, var(--accent-wash) 0%, transparent 68%), radial-gradient(700px 500px at 100% 110%, var(--surface-sunken) 0%, transparent 70%)',
+        }}
+      />
+
+      {/* The tablet: a fixed frame around two columns. The rail explains the
+          product, the right column holds the single decision (host or join).
+          Both columns keep a floor height so switching tabs cannot move the
+          frame. */}
+      <div
+        className="relative w-full max-w-[960px] overflow-hidden rounded-[26px] border"
+        style={{
+          borderColor: 'var(--line)',
+          background: 'var(--surface)',
+          boxShadow: '0 1px 2px rgba(16,18,24,0.05), 0 30px 70px -28px rgba(16,18,24,0.35)',
+        }}
+      >
+        <div className="grid min-h-[560px] grid-rows-[auto_1fr] md:min-h-[580px] md:grid-cols-[minmax(0,0.86fr)_minmax(0,1.14fr)] md:grid-rows-1">
+          {/* --- Brand rail ------------------------------------------------ */}
+          <aside
+            className="relative flex flex-col justify-between gap-4 px-5 py-4 md:gap-8 md:px-7 md:py-8"
+            style={{
+              background: 'linear-gradient(168deg, #1b2432 0%, #131a26 58%, #0e141d 100%)',
+              color: '#e8edf6',
+            }}
+          >
+            <div>
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="flex h-9 w-9 items-center justify-center rounded-[10px]"
+                  style={{ background: '#f4f6fa' }}
+                >
+                  <Logo className="h-6 w-6" />
+                </span>
+                <div>
+                  <p className="text-[13.5px] font-semibold leading-none tracking-tight">
+                    Mesh-Compute
+                  </p>
+                  <p
+                    className="mt-1 text-[10px] uppercase tracking-[0.14em]"
+                    style={{ color: '#8d9bb3' }}
+                  >
+                    Room gateway
+                  </p>
+                </div>
+              </div>
+
+              <h1 className="mt-7 hidden text-[22px] font-semibold leading-[1.25] tracking-tight md:block">
+                One room.
+                <br />
+                Every machine.
+              </h1>
+              <p
+                className="mt-2 hidden max-w-[300px] text-[11.5px] leading-relaxed md:block"
+                style={{ color: '#a9b6cc' }}
+              >
+                Offload any task — a render, a fine-tune, a script — to whichever
+                device in the room can actually run it.
+              </p>
+
+              <ul className="mt-6 hidden space-y-3 md:block">
+                {[
+                  ['01', 'Host or join', 'One 6-digit code. No accounts, no cloud.'],
+                  ['02', 'Send the work', 'Whole tasks or split layers, chosen per job.'],
+                  ['03', 'Keep the result', 'Output returns to the device that asked.'],
+                ].map(([step, title, detail]) => (
+                  <li key={step} className="flex gap-3">
+                    <span className="mono mt-0.5 text-[10px]" style={{ color: '#6f7f99' }}>
+                      {step}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[11.5px] font-medium" style={{ color: '#dbe3f0' }}>
+                        {title}
+                      </span>
+                      <span className="block text-[10.5px] leading-snug" style={{ color: '#8695ad' }}>
+                        {detail}
+                      </span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div
+              className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[10.5px]"
+              style={{ color: '#93a2ba' }}
+            >
+              <span className="flex items-center gap-1.5">
+                <StatusDot state={agentDown ? 'bad' : agent.data ? 'ok' : 'idle'} />
+                {agentDown ? 'Agent not running' : agent.data ? 'Agent ready' : 'Agent starting'}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <StatusDot state={coordinatorDown ? 'bad' : cluster.data ? 'ok' : 'idle'} />
+                {coordinatorDown
+                  ? 'Coordinator not running'
+                  : cluster.data
+                    ? 'Coordinator ready'
+                    : 'Coordinator starting'}
+              </span>
+            </div>
+          </aside>
+
+          {/* --- Decision --------------------------------------------------- */}
+          <section className="flex min-h-0 flex-col gap-3 px-4 py-4 sm:px-6 sm:py-6">
 
         {notice && (
           <div
@@ -459,8 +558,12 @@ export default function NetworkGatewayView({
           </div>
         )}
 
-        <Panel>
-          {/* Two choices, not two modes: host or join. */}
+        {/* The decision card. Not a `Panel`: it lives inside the tablet frame
+            and a second raised card inside it looked doubled. */}
+        <div
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border"
+          style={{ borderColor: 'var(--line)' }}
+        >
           <div
             className="grid grid-cols-2 gap-1 border-b p-1.5"
             style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)' }}
@@ -507,6 +610,66 @@ export default function NetworkGatewayView({
                   Visible to every device that joins.
                 </span>
               </label>
+
+              <div>
+                <span className="label">Who can send work</span>
+                <div className="mt-1 grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Room mode">
+                  {(
+                    [
+                      ['MULTIPLE', 'Multiple', 'Every device can send work and run work.'],
+                      ['SINGLE', 'Single', 'Only this device sends; others only process.'],
+                    ] as const
+                  ).map(([value, title, detail]) => {
+                    const active = roomMode === value
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setRoomMode(value)}
+                        className="rounded-md border px-3 py-2 text-left transition-colors"
+                        style={
+                          active
+                            ? { borderColor: 'var(--accent)', background: 'var(--accent-wash)' }
+                            : { borderColor: 'var(--line)' }
+                        }
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <span
+                            className="flex h-3 w-3 items-center justify-center rounded-full border"
+                            style={{
+                              borderColor: active ? 'var(--accent)' : 'var(--line-strong)',
+                              background: 'var(--surface)',
+                            }}
+                          >
+                            {active && (
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: 'var(--accent)' }}
+                              />
+                            )}
+                          </span>
+                          <span className="text-[12px] font-medium" style={{ color: 'var(--ink)' }}>
+                            {title}
+                          </span>
+                        </span>
+                        <span
+                          className="mt-1 block text-[10.5px] leading-snug"
+                          style={{ color: 'var(--ink-3)' }}
+                        >
+                          {detail}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="mt-1.5 text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                  {roomMode === 'SINGLE'
+                    ? 'Single mode: joined devices receive work and send results back, but cannot start their own tasks.'
+                    : 'Multiple mode: the full mesh. Everyone sends work and everyone can be picked to run it.'}
+                </p>
+              </div>
 
               <div
                 className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
@@ -566,9 +729,16 @@ export default function NetworkGatewayView({
                   value={joinCode}
                   onChange={(e) => setJoinCode(e.target.value)}
                   placeholder="000000"
-                  maxLength={6}
+                  // Long enough for a pasted invite (`123456@192.168.1.20`).
+                  // Capping this at 6 silently truncated the invite the label
+                  // promises, so pasting one produced a code with no host.
+                  maxLength={64}
                   inputMode="numeric"
-                  className="input mono mt-1 h-10 text-center text-[18px] font-bold tracking-[0.32em]"
+                  className={
+                    joinCode.includes('@')
+                      ? 'input mono mt-1 h-10 text-[13px]'
+                      : 'input mono mt-1 h-10 text-center text-[18px] font-bold tracking-[0.32em]'
+                  }
                   required
                 />
                 <span className="mt-1 block text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
@@ -738,27 +908,21 @@ export default function NetworkGatewayView({
               </button>
             </form>
           )}
-        </Panel>
+        </div>
 
-        {/* --- Local services ------------------------------------------- */}
-        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 px-1 text-[11px]" style={{ color: 'var(--ink-3)' }}>
-          <span className="flex items-center gap-1.5">
-            <StatusDot state={agentDown ? 'bad' : agent.data ? 'ok' : 'idle'} />
-            {agentDown ? 'Agent not running' : agent.data ? 'Agent ready' : 'Agent starting'}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <StatusDot state={coordinatorDown ? 'bad' : cluster.data ? 'ok' : 'idle'} />
-            {coordinatorDown
-              ? 'Coordinator not running'
-              : cluster.data
-                ? 'Coordinator ready'
-                : 'Coordinator starting'}
-          </span>
-          {api.isDesktop && agent.data && (
-            <span className="mono ml-auto">
-              127.0.0.1:{agent.data.control_port ?? 9797}
+          <div
+            className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pt-1 text-[10.5px]"
+            style={{ color: 'var(--ink-4)' }}
+          >
+            <span className="mono">
+              {api.isDesktop && agent.data
+                ? `127.0.0.1:${agent.data.control_port ?? 9797}`
+                : 'LAN mode'}
             </span>
-          )}
+            <span aria-hidden="true">·</span>
+            <span>Nothing leaves your local network.</span>
+          </div>
+          </section>
         </div>
       </div>
 

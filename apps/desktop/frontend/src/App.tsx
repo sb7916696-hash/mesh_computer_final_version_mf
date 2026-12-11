@@ -5,6 +5,7 @@ import OverviewView from './components/OverviewView'
 import TasksView from './components/TasksView'
 import NodesView from './components/NodesView'
 import SettingsView from './components/SettingsView'
+import StreamView from './components/StreamView'
 import { Icon, Logo, StatusDot } from './components/ui'
 import {
   AGENT_DOWN_LINE,
@@ -26,6 +27,7 @@ import { useApi } from './hooks/useApi'
 const NAV: Array<{ to: string; label: string; icon: string; end: boolean }> = [
   { to: '/', label: 'Overview', icon: 'dashboard', end: true },
   { to: '/tasks', label: 'Tasks', icon: 'tasks', end: false },
+  { to: '/stream', label: 'Stream', icon: 'stream', end: false },
   { to: '/nodes', label: 'Nodes', icon: 'agent', end: false },
   { to: '/settings', label: 'Settings', icon: 'settings', end: false },
 ]
@@ -34,6 +36,7 @@ const TITLES: Record<string, string> = {
   '/': 'Overview',
   '/overview': 'Overview',
   '/tasks': 'Tasks',
+  '/stream': 'Stream',
   '/nodes': 'Nodes',
   '/settings': 'Settings',
 }
@@ -537,7 +540,8 @@ export default function App() {
           <Routes>
             <Route path="/" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
             <Route path="/overview" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
-            <Route path="/tasks" element={<TasksView />} />
+            <Route path="/tasks" element={<TasksView nodeId={agentNodeId} isAdmin={isAdmin} />} />
+            <Route path="/stream" element={<StreamView isAdmin={isAdmin} />} />
             <Route path="/nodes" element={<NodesView nodeId={agentNodeId} />} />
             <Route
               path="/settings"

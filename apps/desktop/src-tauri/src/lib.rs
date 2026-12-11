@@ -1728,8 +1728,84 @@ async fn coordinator_nodes(state: State<'_, DesktopState>) -> Result<Reply, Stri
 }
 
 #[tauri::command]
-async fn coordinator_tasks(state: State<'_, DesktopState>) -> Result<Reply, String> {
-    Ok(coordinator_call(&state, "/api/v1/tasks", None, true).await)
+async fn coordinator_tasks(
+    state: State<'_, DesktopState>,
+    node_id: Option<String>,
+) -> Result<Reply, String> {
+    // A joined device passes its own id so the coordinator can hide tasks from
+    // before it entered the room (and from any earlier room).
+    let path = match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let safe: String = id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            format!("/api/v1/tasks?node_id={safe}")
+        }
+        None => "/api/v1/tasks".to_string(),
+    };
+    Ok(coordinator_call(&state, &path, None, true).await)
+}
+
+/// Percent-encode one query-string value (RFC 3986 unreserved characters are
+/// left alone). Windows paths contain spaces, `&` and `+`, so this cannot be a
+/// couple of string replacements.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn coordinator_stream(
+    state: State<'_, DesktopState>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Reply, String> {
+    // One command for the whole "Stream with mesh" surface: the daemon owns
+    // the library, the launch and the controller maths, so there is nothing to
+    // duplicate here.
+    let (path, body) = match action.as_str() {
+        "probe" => ("/api/v1/stream/probe".to_string(), None),
+        "library" => ("/api/v1/stream/library".to_string(), None),
+        "session" => ("/api/v1/stream/session".to_string(), None),
+        "add" => (
+            "/api/v1/stream/library/add".to_string(),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "remove" => (
+            "/api/v1/stream/library/remove".to_string(),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "start" => (
+            "/api/v1/stream/start".to_string(),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "stop" => ("/api/v1/stream/stop".to_string(), Some(json!({}))),
+        "controller" => (
+            "/api/v1/stream/controller".to_string(),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "browse" => {
+            let path = payload
+                .as_ref()
+                .and_then(|v| v.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let encoded = encode_query_value(&path);
+            (format!("/api/v1/stream/browse?path={encoded}"), None)
+        }
+        other => return Err(format!("unknown stream action: {other}")),
+    };
+    Ok(coordinator_call(&state, &path, body, true).await)
 }
 
 #[tauri::command]
@@ -2538,6 +2614,7 @@ pub fn run() {
             request_firewall_access,
             coordinator_nodes,
             coordinator_tasks,
+            coordinator_stream,
             coordinator_task_submit,
             coordinator_task_cancel,
             coordinator_events,

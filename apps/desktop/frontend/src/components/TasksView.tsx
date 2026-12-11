@@ -27,13 +27,27 @@ import {
 // running it, where it came from, and how it ended. Read-only except for
 // cancelling work still in flight. Nothing here submits work — offloading is a
 // decision mesh-agent makes on the device that owns the task.
+//
+// The ledger is scoped twice. A room starts its ledger at zero when it is
+// created, and a device only sees tasks created after it joined. Both rules are
+// enforced by the coordinator from the id passed here; the UI never filters
+// away another device's work on its own.
 // ---------------------------------------------------------------------------
 
 const TERMINAL = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const STATES = ['ALL', 'PENDING', 'ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED'] as const
 
-export default function TasksView() {
-  const fetcher = useCallback(() => api.coordinatorTasks(), [])
+export default function TasksView({
+  nodeId,
+  isAdmin,
+}: {
+  nodeId: string | null
+  isAdmin: boolean
+}) {
+  const fetcher = useCallback(
+    () => api.coordinatorTasks(isAdmin ? null : nodeId),
+    [isAdmin, nodeId],
+  )
   const tasks = useApi(fetcher, 5000)
 
   const [query, setQuery] = useState('')
@@ -89,7 +103,11 @@ export default function TasksView() {
       <Panel>
         <PanelHead
           title="Room task ledger"
-          detail="Every task the coordinator knows about, newest first."
+          detail={
+            isAdmin
+              ? 'Everything in this room, from the moment it was created. Newest first.'
+              : 'Tasks since this device joined the room. Newest first.'
+          }
           action={
             <div className="flex items-center gap-2">
               <Badge tone={unreachable ? 'bad' : unauthorized ? 'warn' : 'neutral'}>

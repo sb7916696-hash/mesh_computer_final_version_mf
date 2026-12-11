@@ -20,6 +20,8 @@ pub mod llm_split;
 /// layers on.
 pub mod rpc_device;
 pub mod state;
+/// "Stream with mesh": run a game here and let the room play it.
+pub mod stream;
 pub mod transfer;
 pub mod worker;
 

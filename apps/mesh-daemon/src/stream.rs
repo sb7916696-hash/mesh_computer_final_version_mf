@@ -1,0 +1,997 @@
+//! "Stream with mesh": run a game on one machine and let the room play it.
+//!
+//! The video path is the one real cloud-gaming stacks use: the host captures
+//! and encodes with Sunshine (NVENC / Quick Sync / AMF, H.264 by default) and
+//! the player decodes with Moonlight. Moonlight ships an `armeabi-v7a` build,
+//! so a 32-bit Android phone is a supported client rather than an exception.
+//!
+//! Mesh-Compute owns the pieces around that path:
+//!
+//!   * a game library (an `.exe`, or a folder that contains one),
+//!   * launching the game and Sunshine together, and stopping both,
+//!   * the session the rest of the room sees,
+//!   * the control overlay, computed from the client's own screen size,
+//!     pixel ratio, touch support and whether it has a physical gamepad.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Sunshine's control port. Moonlight pairs on 47984 and streams on 47989;
+/// 47989 is the one a player types in.
+pub const STREAM_PORT: u16 = 47989;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameEntry {
+    pub id: String,
+    pub name: String,
+    /// The path the user picked: an executable or a game folder.
+    pub path: String,
+    /// The executable actually launched, resolved from `path`.
+    pub exe: String,
+    /// "exe" or "folder".
+    pub kind: String,
+    pub added_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamProbe {
+    pub host_name: String,
+    pub os: String,
+    /// `host:port` a Moonlight client enters.
+    pub address: String,
+    pub lan_ips: Vec<String>,
+    pub sunshine_installed: bool,
+    pub sunshine_path: Option<String>,
+    pub sunshine_running: bool,
+    pub ffmpeg: bool,
+    pub gpu_model: String,
+    pub encoders: Vec<String>,
+    pub codec: String,
+    /// True when the host can actually accept a stream right now.
+    pub ready: bool,
+    pub blockers: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// What the client device says about itself. The phone reports this; it is the
+/// only honest source for screen ratio, pixel density and touch support.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamClientSpec {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_dpr")]
+    pub dpr: f32,
+    #[serde(default)]
+    pub touch: bool,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub gamepad: bool,
+    /// Display refresh rate the device reports, in Hz. Used to pick a frame
+    /// rate the panel can actually show.
+    #[serde(default = "default_refresh")]
+    pub refresh_hz: f32,
+}
+
+fn default_refresh() -> f32 {
+    60.0
+}
+
+fn default_dpr() -> f32 {
+    1.0
+}
+
+impl Default for StreamClientSpec {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            dpr: 1.0,
+            touch: false,
+            platform: "unknown".into(),
+            gamepad: false,
+            refresh_hz: 60.0,
+        }
+    }
+}
+
+/// One drawable control. Coordinates are fractions of the video area, so the
+/// client can place them without us knowing its exact pixel size.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlBinding {
+    pub id: String,
+    pub label: String,
+    /// stick | button | shoulder | trigger | dpad | system
+    pub kind: String,
+    /// What the client should send: move, look, a | b | x | y, l1, r1, start...
+    pub action: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerLayout {
+    /// desktop | gamepad | landscape_touch | portrait_touch
+    pub profile: String,
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f32,
+    pub aspect_ratio: f32,
+    /// Video window inside the client viewport: x, y, w, h.
+    pub video_rect: [f32; 4],
+    /// Smallest comfortable touch target in CSS pixels.
+    pub touch_target_px: f32,
+    pub controls: Vec<ControlBinding>,
+    pub recommend_landscape: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamSessionView {
+    pub session_id: String,
+    pub game_id: String,
+    pub game_name: String,
+    /// `host:port` for Moonlight.
+    pub endpoint: String,
+    /// starting | active | game_only | stopped
+    pub state: String,
+    pub started_at_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub codec: String,
+    pub warning: Option<String>,
+}
+
+struct LiveSession {
+    view: StreamSessionView,
+    game: Option<Child>,
+    sunshine: Option<Child>,
+}
+
+pub struct StreamManager {
+    library_path: PathBuf,
+    games: Mutex<Vec<GameEntry>>,
+    live: Mutex<Option<LiveSession>>,
+}
+
+impl StreamManager {
+    pub fn new(data_dir: &Path) -> Self {
+        let library_path = data_dir.join("stream-library.json");
+        let games = std::fs::read_to_string(&library_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<GameEntry>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            library_path,
+            games: Mutex::new(games),
+            live: Mutex::new(None),
+        }
+    }
+
+    fn persist(&self, games: &[GameEntry]) {
+        if let Ok(raw) = serde_json::to_string_pretty(games) {
+            if let Err(e) = std::fs::write(&self.library_path, raw) {
+                tracing::warn!(error = %e, "could not save the stream library");
+            }
+        }
+    }
+
+    pub fn library(&self) -> Vec<GameEntry> {
+        self.games.lock().unwrap().clone()
+    }
+
+    pub fn add_game(&self, raw_path: &str) -> Result<GameEntry> {
+        let trimmed = raw_path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            anyhow::bail!("choose a game executable or a game folder");
+        }
+        let picked = PathBuf::from(trimmed);
+        if !picked.exists() {
+            anyhow::bail!("{trimmed} does not exist on this machine");
+        }
+        let picked = picked.canonicalize().unwrap_or(picked);
+        let (name, exe, kind) = resolve_game(&picked)?;
+
+        let mut hasher = DefaultHasher::new();
+        exe.hash(&mut hasher);
+        let id = format!("game_{:x}", hasher.finish());
+
+        let entry = GameEntry {
+            id: id.clone(),
+            name,
+            path: picked.to_string_lossy().to_string(),
+            exe: exe.to_string_lossy().to_string(),
+            kind,
+            added_at_ms: now_ms(),
+        };
+
+        {
+            let mut games = self.games.lock().unwrap();
+            if let Some(existing) = games.iter().find(|g| g.id == id) {
+                return Ok(existing.clone());
+            }
+            games.push(entry.clone());
+            self.persist(&games);
+        }
+        Ok(entry)
+    }
+
+    pub fn remove_game(&self, id: &str) -> bool {
+        let mut games = self.games.lock().unwrap();
+        let before = games.len();
+        games.retain(|g| g.id != id);
+        let removed = games.len() != before;
+        if removed {
+            self.persist(&games);
+        }
+        removed
+    }
+
+    pub fn session(&self) -> Option<StreamSessionView> {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.view.clone())
+    }
+
+    pub fn start(&self, game_id: &str, spec: &StreamClientSpec) -> Result<StreamSessionView> {
+        {
+            let live = self.live.lock().unwrap();
+            if let Some(s) = live.as_ref() {
+                if s.view.state == "active" || s.view.state == "game_only" {
+                    anyhow::bail!(
+                        "\"{}\" is already streaming. Stop it before starting another.",
+                        s.view.game_name
+                    );
+                }
+            }
+        }
+
+        let game = self
+            .games
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("that game is no longer in the library"))?;
+
+        let exe = PathBuf::from(&game.exe);
+        if !exe.exists() {
+            anyhow::bail!("{} is missing. Remove it and add it again.", game.exe);
+        }
+
+        // Launch the game from its own folder: most titles resolve assets and
+        // saves relative to the working directory.
+        let mut command = Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            command.current_dir(dir);
+        }
+        let game_child = command
+            .spawn()
+            .with_context(|| format!("could not start {}", exe.display()))?;
+
+        let sunshine_path = find_sunshine();
+        let sunshine_child = sunshine_path.as_ref().and_then(|p| {
+            match Command::new(p)
+                .arg("--quiet")
+                .spawn()
+            {
+                Ok(child) => Some(child),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not start sunshine");
+                    None
+                }
+            }
+        });
+
+        let sunshine_active = sunshine_child.is_some() || sunshine_listening();
+        let state = if sunshine_active { "active" } else { "game_only" };
+        let warning = if sunshine_active {
+            None
+        } else {
+            Some(
+                "The game is running, but no encoder is listening. Install Sunshine on this \
+                 machine to capture and stream it; Moonlight on the player's device then \
+                 connects to the address below."
+                    .to_string(),
+            )
+        };
+
+        let (width, height, fps, bitrate) = encode_plan(spec);
+        let view = StreamSessionView {
+            session_id: format!("stream_{:x}", now_ms() as u64),
+            game_id: game.id.clone(),
+            game_name: game.name.clone(),
+            endpoint: format!("{}:{}", lan_address(), STREAM_PORT),
+            state: state.into(),
+            started_at_ms: now_ms(),
+            width,
+            height,
+            fps,
+            bitrate_kbps: bitrate,
+            codec: "h264".into(),
+            warning,
+        };
+
+        *self.live.lock().unwrap() = Some(LiveSession {
+            view: view.clone(),
+            game: Some(game_child),
+            sunshine: sunshine_child,
+        });
+
+        tracing::info!(
+            game = %game.name,
+            endpoint = %view.endpoint,
+            "streaming session started"
+        );
+        Ok(view)
+    }
+
+    pub fn stop(&self) -> Result<Option<StreamSessionView>> {
+        let mut live = self.live.lock().unwrap();
+        let Some(mut session) = live.take() else {
+            return Ok(None);
+        };
+        let mut handed_off = false;
+        if let Some(child) = session.game.as_mut() {
+            // A launcher (Steam, an app-exec alias, a Store app) can spawn the
+            // real program and exit at once. When that happened there is no
+            // process here to kill, and pretending otherwise would leave the
+            // game running behind a "stopped" label.
+            handed_off = matches!(child.try_wait(), Ok(Some(_)));
+            kill_tree(child);
+        }
+        if let Some(child) = session.sunshine.as_mut() {
+            kill_tree(child);
+        }
+        session.view.state = "stopped".into();
+        if handed_off {
+            let note = "The program handed off to Windows (a launcher or Store app) and is \
+                        running in a process Mesh-Compute did not create, so Stop could not end \
+                        it. Close it from its own window.";
+            session.view.warning = Some(match session.view.warning.take() {
+                Some(existing) => format!("{existing} {note}"),
+                None => note.to_string(),
+            });
+        }
+        tracing::info!(game = %session.view.game_name, handed_off, "streaming session stopped");
+        Ok(Some(session.view))
+    }
+}
+
+/// Turn whatever the user picked into the executable that actually launches.
+fn resolve_game(picked: &Path) -> Result<(String, PathBuf, String)> {
+    let is_exe = picked
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+
+    if picked.is_file() {
+        if !is_exe {
+            anyhow::bail!("{} is not an executable", picked.display());
+        }
+        let name = picked
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Game".into());
+        return Ok((name, picked.to_path_buf(), "exe".into()));
+    }
+
+    if !picked.is_dir() {
+        anyhow::bail!("{} is neither a file nor a folder", picked.display());
+    }
+
+    let name = picked
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Game".into());
+
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(picked)
+        .with_context(|| format!("reading {}", picked.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    // Ignore the helpers that ship beside a game and are never the game.
+    candidates.retain(|p| {
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        !(stem.contains("unins")
+            || stem.contains("setup")
+            || stem.contains("redist")
+            || stem.contains("vcredist")
+            || stem.contains("crash")
+            || stem == "dxsetup")
+    });
+    candidates.sort();
+
+    match candidates.len() {
+        0 => anyhow::bail!(
+            "no executable found in {}. Pick the game's .exe inside the folder instead.",
+            picked.display()
+        ),
+        1 => Ok((name, candidates.remove(0), "folder".into())),
+        _ => {
+            let list = candidates
+                .iter()
+                .take(5)
+                .map(|p| {
+                    p.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "{} has several executables ({list}). Pick the game's .exe instead of the folder.",
+                picked.display()
+            )
+        }
+    }
+}
+
+fn encode_plan(spec: &StreamClientSpec) -> (u32, u32, u32, u32) {
+    let short = spec.width.min(spec.height).max(360);
+    let long = spec.width.max(spec.height).max(640);
+    // A 30 Hz panel cannot show 60 fps, and asking for it only wastes bitrate.
+    let refresh = if spec.refresh_hz.is_finite() && spec.refresh_hz >= 1.0 {
+        spec.refresh_hz
+    } else {
+        60.0
+    };
+    let fps = if refresh < 45.0 { 30 } else { 60 };
+    // Only screens at least 1500 px on the long edge get 1080p. Anything
+    // smaller is shown at 720p, where the extra bitrate of 1080p buys no
+    // visible detail and only costs latency. The long edge decides because a
+    // phone reports the same panel whichever way it is held.
+    if long >= 1500 {
+        (1920, 1080, fps, 24_000)
+    } else if short >= 600 {
+        (1280, 720, fps, 12_000)
+    } else {
+        (960, 540, 30.min(fps), 6_000)
+    }
+}
+
+/// Control overlay derived from what the device reports about itself.
+pub fn controller_layout(spec: &StreamClientSpec) -> ControllerLayout {
+    let w = spec.width.max(240);
+    let h = spec.height.max(240);
+    let aspect = w as f32 / h as f32;
+    let dpr = if spec.dpr.is_finite() && spec.dpr > 0.0 {
+        spec.dpr
+    } else {
+        1.0
+    };
+    // Comfortable target, in CSS pixels, that also stays reachable on a small
+    // screen held in one hand. 44px is the floor for a finger target.
+    let target = ((w.min(h) as f32) * 0.11).clamp(44.0, 72.0);
+
+    let mut notes = Vec::new();
+
+    if !spec.touch {
+        notes.push(
+            "Keyboard, mouse and any connected gamepad go to the game unchanged. No overlay is drawn."
+                .to_string(),
+        );
+        return ControllerLayout {
+            profile: "desktop".into(),
+            width: w,
+            height: h,
+            dpr,
+            aspect_ratio: aspect,
+            video_rect: [0.0, 0.0, 1.0, 1.0],
+            touch_target_px: 0.0,
+            controls: Vec::new(),
+            recommend_landscape: false,
+            notes,
+        };
+    }
+
+    if spec.gamepad {
+        notes.push(
+            "A physical gamepad is connected, so the overlay stays hidden and its input is passed through."
+                .to_string(),
+        );
+        return ControllerLayout {
+            profile: "gamepad".into(),
+            width: w,
+            height: h,
+            dpr,
+            aspect_ratio: aspect,
+            video_rect: [0.0, 0.0, 1.0, 1.0],
+            touch_target_px: target,
+            controls: Vec::new(),
+            recommend_landscape: aspect < 1.5,
+            notes,
+        };
+    }
+
+    let landscape = aspect >= 1.4;
+    if !landscape {
+        notes.push(
+            "Rotate the phone to landscape: the overlay below is the portrait fallback and covers less of the game."
+                .to_string(),
+        );
+    } else {
+        notes.push(
+            "Two thumbs: movement on the left, camera and buttons on the right. Shoulders sit where index fingers rest."
+                .to_string(),
+        );
+    }
+
+    let mut controls = Vec::new();
+    if landscape {
+        // Left thumb: stick zone in the lower-left corner, dpad just above it.
+        controls.push(ctl("move", "Move", "stick", "move", 0.03, 0.56, 0.26, 0.40));
+        controls.push(ctl("look", "Look", "stick", "look", 0.71, 0.56, 0.26, 0.40));
+        controls.push(ctl("dpad", "D-pad", "dpad", "dpad", 0.055, 0.37, 0.17, 0.17));
+        // Right thumb: a four-button diamond; A is nearest the thumb rest.
+        controls.push(ctl("btn_a", "A", "button", "a", 0.865, 0.66, 0.075, 0.13));
+        controls.push(ctl("btn_b", "B", "button", "b", 0.795, 0.585, 0.075, 0.13));
+        controls.push(ctl("btn_x", "X", "button", "x", 0.795, 0.735, 0.075, 0.13));
+        controls.push(ctl("btn_y", "Y", "button", "y", 0.725, 0.66, 0.075, 0.13));
+        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.015, 0.02, 0.20, 0.10));
+        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.785, 0.02, 0.20, 0.10));
+        controls.push(ctl("l2", "L2", "trigger", "l2", 0.015, 0.12, 0.14, 0.08));
+        controls.push(ctl("r2", "R2", "trigger", "r2", 0.845, 0.12, 0.14, 0.08));
+        controls.push(ctl("select", "View", "system", "select", 0.415, 0.90, 0.055, 0.07));
+        controls.push(ctl("start", "Menu", "system", "start", 0.53, 0.90, 0.055, 0.07));
+        controls.push(ctl("guide", "Guide", "system", "guide", 0.475, 0.925, 0.05, 0.065));
+    } else {
+        // Portrait: the video keeps the top half at its natural ratio, and the
+        // controls live in a band underneath so nothing sits on the picture.
+        let video_h = (w as f32 / 16.0 * 9.0 / h as f32).clamp(0.30, 0.56);
+        notes.push(format!(
+            "Portrait layout: video keeps 16:9 in the top {:.0}% of the screen.",
+            video_h * 100.0
+        ));
+        controls.push(ctl("move", "Move", "stick", "move", 0.04, 0.70, 0.26, 0.20));
+        controls.push(ctl("look", "Look", "stick", "look", 0.70, 0.70, 0.26, 0.20));
+        controls.push(ctl("dpad", "D-pad", "dpad", "dpad", 0.06, 0.58, 0.18, 0.12));
+        controls.push(ctl("btn_a", "A", "button", "a", 0.845, 0.575, 0.09, 0.075));
+        controls.push(ctl("btn_b", "B", "button", "b", 0.755, 0.60, 0.09, 0.075));
+        controls.push(ctl("btn_x", "X", "button", "x", 0.755, 0.665, 0.09, 0.075));
+        controls.push(ctl("btn_y", "Y", "button", "y", 0.665, 0.635, 0.09, 0.075));
+        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.02, 0.52, 0.24, 0.06));
+        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.74, 0.52, 0.24, 0.06));
+        controls.push(ctl("start", "Menu", "system", "start", 0.44, 0.92, 0.12, 0.06));
+
+        let video_rect = [0.0, 0.0, 1.0, video_h];
+        return ControllerLayout {
+            profile: "portrait_touch".into(),
+            width: w,
+            height: h,
+            dpr,
+            aspect_ratio: aspect,
+            video_rect,
+            touch_target_px: target,
+            controls,
+            recommend_landscape: true,
+            notes,
+        };
+    }
+
+    ControllerLayout {
+        profile: "landscape_touch".into(),
+        width: w,
+        height: h,
+        dpr,
+        aspect_ratio: aspect,
+        video_rect: [0.0, 0.0, 1.0, 1.0],
+        touch_target_px: target,
+        controls,
+        recommend_landscape: false,
+        notes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ctl(
+    id: &str,
+    label: &str,
+    kind: &str,
+    action: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> ControlBinding {
+    ControlBinding {
+        id: id.into(),
+        label: label.into(),
+        kind: kind.into(),
+        action: action.into(),
+        x,
+        y,
+        w,
+        h,
+    }
+}
+
+pub fn probe() -> StreamProbe {
+    let sunshine_path = find_sunshine();
+    let sunshine_installed = sunshine_path.is_some();
+    let sunshine_running = sunshine_listening();
+    let (gpu_model, encoders) = detect_gpu();
+    let ffmpeg = which("ffmpeg").is_some();
+    let lan_ips = crate::control::local_lan_ips();
+    let host_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "this-host".into());
+
+    let mut blockers = Vec::new();
+    if !sunshine_installed {
+        blockers.push(
+            "Sunshine is not installed on this machine, so there is no encoder to capture the game."
+                .into(),
+        );
+    }
+
+    let mut notes = Vec::new();
+    notes.push(
+        "Players use Moonlight. Its Android build ships armeabi-v7a, so 32-bit phones work."
+            .into(),
+    );
+    notes.push(
+        "720p30 needs about 10 Mbps on the LAN; 1080p60 needs about 25 Mbps.".into(),
+    );
+    if sunshine_installed && !sunshine_running {
+        notes.push("Sunshine is installed but not listening yet. Starting a game starts it.".into());
+    }
+    if let Some(enc) = encoders.first() {
+        notes.push(format!("Preferred encoder: {enc}."));
+    }
+
+    StreamProbe {
+        host_name,
+        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        address: format!("{}:{}", lan_address(), STREAM_PORT),
+        lan_ips,
+        sunshine_installed,
+        sunshine_path: sunshine_path.map(|p| p.to_string_lossy().to_string()),
+        sunshine_running,
+        ffmpeg,
+        gpu_model,
+        encoders,
+        codec: "h264".into(),
+        ready: sunshine_installed,
+        blockers,
+        notes,
+    }
+}
+
+/// End a process and everything it started.
+///
+/// A plain `Child::kill` only ends the process we spawned. Games routinely
+/// start a launcher, a crash handler or a child renderer, and killing the
+/// parent alone leaves those running while the UI says the stream stopped.
+/// Windows can end the whole tree itself, so use that when it is available and
+/// fall back to the single process if it is not.
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn find_sunshine() -> Option<PathBuf> {
+    let mut known = vec![
+        PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Sunshine\sunshine.exe"),
+    ];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        known.push(PathBuf::from(local).join("Sunshine").join("sunshine.exe"));
+    }
+    if let Some(found) = known.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    which("sunshine")
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}.exe");
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(&exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sunshine_listening() -> bool {
+    let addr: SocketAddr = match format!("127.0.0.1:{STREAM_PORT}").parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn detect_gpu() -> (String, Vec<String>) {
+    let mut model = String::new();
+    let mut encoders = Vec::new();
+    if let Ok(output) = Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                model = first.to_string();
+                encoders.push("nvenc".to_string());
+            }
+        }
+    }
+    let lower = model.to_lowercase();
+    if lower.contains("intel") && !encoders.iter().any(|e| e.as_str() == "qsv") {
+        encoders.push("qsv".to_string());
+    }
+    if (lower.contains("amd") || lower.contains("radeon"))
+        && !encoders.iter().any(|e| e.as_str() == "amf")
+    {
+        encoders.push("amf".to_string());
+    }
+    // Everything can fall back to software H.264; it is slower, not absent.
+    if encoders.is_empty() {
+        encoders.push("software".to_string());
+    }
+    (model, encoders)
+}
+
+fn lan_address() -> String {
+    crate::control::local_lan_ips()
+        .into_iter()
+        .find(|ip| ip != "127.0.0.1")
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+pub fn parse_client(value: Value) -> StreamClientSpec {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+// -- picking a game off this machine ---------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_exe: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowseResult {
+    /// The folder being listed; empty string means "the drives".
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<BrowseEntry>,
+    /// Every executable in the folder, so a game folder can be picked in one click.
+    pub executables: Vec<BrowseEntry>,
+}
+
+/// List drives, or one folder, so the UI can offer a real picker without a
+/// native dialog plugin.
+pub fn browse(raw: &str) -> Result<BrowseResult> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            let mut entries = Vec::new();
+            for letter in b'C'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                if Path::new(&drive).exists() {
+                    entries.push(BrowseEntry {
+                        name: format!("{}:", letter as char),
+                        path: drive,
+                        is_dir: true,
+                        is_exe: false,
+                    });
+                }
+            }
+            return Ok(BrowseResult {
+                path: String::new(),
+                parent: None,
+                entries,
+                executables: Vec::new(),
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return browse("/");
+        }
+    }
+
+    let dir = PathBuf::from(trimmed);
+    if !dir.is_dir() {
+        anyhow::bail!("{trimmed} is not a folder");
+    }
+
+    let mut entries = Vec::new();
+    let mut executables = Vec::new();
+    for item in std::fs::read_dir(&dir).with_context(|| format!("reading {trimmed}"))? {
+        let Ok(item) = item else { continue };
+        let path = item.path();
+        let name = item.file_name().to_string_lossy().to_string();
+        // Hidden and system folders are noise in a game picker.
+        if name.starts_with('.') || name == "System Volume Information" || name == "$RECYCLE.BIN" {
+            continue;
+        }
+        let is_dir = path.is_dir();
+        let is_exe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        let entry = BrowseEntry {
+            name,
+            path: path.to_string_lossy().to_string(),
+            is_dir,
+            is_exe,
+        };
+        if is_exe {
+            executables.push(entry.clone());
+        }
+        entries.push(entry);
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(BrowseResult {
+        path: dir.to_string_lossy().to_string(),
+        parent: dir
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| Some(String::new())),
+        entries,
+        executables,
+    })
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(width: u32, height: u32) -> StreamClientSpec {
+        StreamClientSpec {
+            width,
+            height,
+            dpr: 2.0,
+            touch: true,
+            platform: "android".into(),
+            gamepad: false,
+            refresh_hz: 60.0,
+        }
+    }
+
+    #[test]
+    fn desktop_has_no_overlay() {
+        let spec = StreamClientSpec::default();
+        let layout = controller_layout(&spec);
+        assert_eq!(layout.profile, "desktop");
+        assert!(layout.controls.is_empty());
+    }
+
+    #[test]
+    fn landscape_phone_gets_two_sticks_and_buttons() {
+        let layout = controller_layout(&touch(2400, 1080));
+        assert_eq!(layout.profile, "landscape_touch");
+        assert!(layout.controls.iter().any(|c| c.action == "move"));
+        assert!(layout.controls.iter().any(|c| c.action == "look"));
+        for action in ["a", "b", "x", "y", "l1", "r1", "start"] {
+            assert!(
+                layout.controls.iter().any(|c| c.action == action),
+                "missing {action}"
+            );
+        }
+        assert!(!layout.recommend_landscape);
+    }
+
+    #[test]
+    fn portrait_phone_keeps_video_above_controls() {
+        let layout = controller_layout(&touch(1080, 2400));
+        assert_eq!(layout.profile, "portrait_touch");
+        assert!(layout.recommend_landscape);
+        assert!(layout.video_rect[3] < 0.6);
+        assert!(layout.controls.iter().all(|c| c.y >= 0.5));
+    }
+
+    #[test]
+    fn touch_targets_stay_above_the_finger_floor() {
+        for (w, h) in [(360, 640), (1080, 2400), (1440, 3200)] {
+            let layout = controller_layout(&touch(w, h));
+            assert!(layout.touch_target_px >= 44.0);
+        }
+    }
+
+    #[test]
+    fn every_control_stays_on_screen() {
+        for spec in [touch(2400, 1080), touch(1080, 2400)] {
+            let layout = controller_layout(&spec);
+            for c in &layout.controls {
+                assert!(c.x >= 0.0 && c.y >= 0.0, "{} starts off-screen", c.id);
+                assert!(c.x + c.w <= 1.001, "{} overflows right", c.id);
+                assert!(c.y + c.h <= 1.001, "{} overflows bottom", c.id);
+            }
+        }
+    }
+
+    #[test]
+    fn encode_plan_downshifts_for_small_screens() {
+        assert_eq!(encode_plan(&touch(1080, 2400)), (1920, 1080, 60, 24_000));
+        assert_eq!(encode_plan(&touch(720, 1280)), (1280, 720, 60, 12_000));
+        assert_eq!(encode_plan(&touch(480, 800)), (960, 540, 30, 6_000));
+    }
+
+    #[test]
+    fn a_thirty_hertz_panel_is_not_asked_for_sixty() {
+        let mut spec = touch(1080, 2400);
+        spec.refresh_hz = 30.0;
+        let (_, _, fps, _) = encode_plan(&spec);
+        assert_eq!(fps, 30);
+    }
+
+    #[test]
+    fn a_folder_with_one_exe_resolves_to_it() {
+        let dir = std::env::temp_dir().join(format!("mesh-stream-test-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("MyGame.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let (name, target, kind) = resolve_game(&dir).unwrap();
+        assert_eq!(kind, "folder");
+        assert_eq!(name, dir.file_name().unwrap().to_string_lossy());
+        assert_eq!(target, exe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_without_exe_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mesh-stream-empty-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(resolve_game(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

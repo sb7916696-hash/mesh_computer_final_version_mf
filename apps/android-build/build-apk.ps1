@@ -1,6 +1,8 @@
 # PowerShell script to build, package, align and sign MeshCompute.apk
 # Uses local Android SDK Build Tools (35.0.0) and Android 36 SDK Platform
-# Target: Android 10 (API 29) up to Android 16 (API 36)
+# Target: Android 7 (API 24) up to Android 16 (API 36). API 24 keeps 32-bit
+# armeabi-v7a phones in range; the app ships no native libraries, so it runs on
+# both 32- and 64-bit devices.
 
 $ErrorActionPreference = "Stop"
 
@@ -48,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "=== 5. Dexing class files with d8 ===" -ForegroundColor Cyan
 $Classes = Get-ChildItem -Path "$ProjectDir\build\classes" -Filter "*.class" -Recurse | ForEach-Object { $_.FullName }
-& $D8 --min-api 29 --lib $AndroidJar --output "$ProjectDir\build\dex" $Classes
+& $D8 --min-api 24 --lib $AndroidJar --output "$ProjectDir\build\dex" $Classes
 if ($LASTEXITCODE -ne 0) { throw "d8 dex failed" }
 
 Write-Host "=== 6. Adding classes.dex and assets with forward slashes ===" -ForegroundColor Cyan

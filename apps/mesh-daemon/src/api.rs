@@ -78,6 +78,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/network/join", post(cluster_join))
         .route("/api/v1/network/reset", post(cluster_reset))
         .route("/api/v1/network/room", delete(cluster_reset))
+        .route("/api/v1/stream/probe", get(stream_probe_handler))
+        .route("/api/v1/stream/library", get(stream_library))
+        .route("/api/v1/stream/library/add", post(stream_library_add))
+        .route("/api/v1/stream/library/remove", post(stream_library_remove))
+        .route("/api/v1/stream/session", get(stream_session))
+        .route("/api/v1/stream/start", post(stream_start))
+        .route("/api/v1/stream/stop", post(stream_stop))
+        .route("/api/v1/stream/controller", post(stream_controller))
+        .route("/api/v1/stream/browse", get(stream_browse))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/nodes/:id", get(node).delete(node_delete))
         .route("/api/v1/tasks", get(tasks).post(submit))
@@ -163,6 +172,95 @@ async fn network_endpoints() -> Json<Value> {
     }))
 }
 
+// -- stream with mesh ------------------------------------------------------
+
+async fn stream_probe_handler() -> ApiResult<Value> {
+    Ok(Json(
+        serde_json::to_value(crate::stream::probe()).map_err(|e| anyhow::anyhow!(e))?,
+    ))
+}
+
+async fn stream_library(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!({ "games": s.stream.library() })))
+}
+
+async fn stream_library_add(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    let path = req
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match s.stream.add_game(&path) {
+        Ok(game) => Ok(Json(json!({ "game": game, "games": s.stream.library() }))),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn stream_library_remove(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    let id = req.get("id").and_then(Value::as_str).unwrap_or_default();
+    if !s.stream.remove_game(id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "game not found".into()));
+    }
+    Ok(Json(json!({ "games": s.stream.library() })))
+}
+
+async fn stream_session(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!({ "session": s.stream.session() })))
+}
+
+async fn stream_start(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    let game_id = req
+        .get("game_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let spec = crate::stream::parse_client(
+        req.get("client").cloned().unwrap_or(Value::Null),
+    );
+    match s.stream.start(&game_id, &spec) {
+        Ok(session) => Ok(Json(json!({ "session": session }))),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn stream_stop(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    match s.stream.stop() {
+        Ok(session) => Ok(Json(json!({ "session": session }))),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn stream_browse(
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    let path = params.get("path").map(String::as_str).unwrap_or("");
+    match crate::stream::browse(path) {
+        Ok(result) => Ok(Json(
+            serde_json::to_value(result).map_err(|e| anyhow::anyhow!(e))?,
+        )),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn stream_controller(Json(req): Json<Value>) -> ApiResult<Value> {    // Accept either `{ "client": {...} }` or the spec on its own.
+    let spec = crate::stream::parse_client(
+        req.get("client").cloned().unwrap_or_else(|| req.clone()),
+    );
+    Ok(Json(
+        serde_json::to_value(crate::stream::controller_layout(&spec))
+            .map_err(|e| anyhow::anyhow!(e))?,
+    ))
+}
+
 async fn cluster_create(
     State(s): State<Arc<AppState>>,
     Json(req): Json<CreateNetworkRequest>,
@@ -228,8 +326,22 @@ async fn node_delete(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> 
     Ok(Json(json!({ "ok": ok })))
 }
 
-async fn tasks(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(serde_json::to_value(s.list_tasks()).map_err(|e| anyhow::anyhow!(e))?))
+#[derive(Debug, Deserialize, Default)]
+struct TasksQuery {
+    /// The device asking. Omit for the host itself. A device sees only tasks
+    /// created at or after it joined the room.
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+async fn tasks(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<TasksQuery>,
+) -> ApiResult<Value> {
+    Ok(Json(
+        serde_json::to_value(s.list_tasks_scoped(q.node_id.as_deref()))
+            .map_err(|e| anyhow::anyhow!(e))?,
+    ))
 }
 
 async fn task(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Value> {
@@ -973,7 +1085,12 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["task_id"], json!(held.task_id));
         // A worker is registered in this state, so placement succeeds now.
-        assert_eq!(value["state"], json!("ASSIGNED"));
+        assert_eq!(
+            value["state"],
+            json!("ASSIGNED"),
+            "coordinator said: {:?}",
+            value["plan_reason"]
+        );
 
         let resp = app
             .oneshot(

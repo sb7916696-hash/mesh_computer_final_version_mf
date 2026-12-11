@@ -369,6 +369,36 @@ public class MainActivity extends Activity {
             return json.substring(quote + 1, end);
         }
 
+        /**
+         * The panel's real numbers, for the streaming control layout.
+         *
+         * The WebView reports CSS pixels, which are rounded by the density, and
+         * exposes no refresh rate at all. The phone knows both, so the layout
+         * for this device is computed from these values instead of a guess.
+         */
+        @JavascriptInterface
+        public String getDisplayInfo() {
+            try {
+                android.util.DisplayMetrics dm = context.getResources().getDisplayMetrics();
+                float refresh = 60f;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.view.Display display = getDisplay();
+                    if (display != null) refresh = display.getRefreshRate();
+                } else {
+                    android.view.Display display = getWindowManager().getDefaultDisplay();
+                    if (display != null) refresh = display.getRefreshRate();
+                }
+                if (!(refresh > 1f) || refresh > 240f) refresh = 60f;
+                return "{\"width\":" + dm.widthPixels
+                        + ",\"height\":" + dm.heightPixels
+                        + ",\"density\":" + dm.density
+                        + ",\"densityDpi\":" + dm.densityDpi
+                        + ",\"refreshHz\":" + refresh + "}";
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
         @JavascriptInterface
         public String getGatewayIp() {
             try {
