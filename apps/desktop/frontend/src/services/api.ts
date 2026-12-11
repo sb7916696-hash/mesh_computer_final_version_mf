@@ -333,6 +333,8 @@ export interface FirewallAccessResult {
   declined: boolean
   inbound_rules: number
   reachable: boolean
+  /** Ports still without a rule after the prompt, if any. */
+  missing?: string[]
   detail?: string
 }
 
@@ -957,7 +959,7 @@ export const api = {
       ? invoke<FirewallStatus>('firewall_status')
       : Promise.resolve({ inbound_rules: 0, reachable: true, platform: 'web' }),
 
-  requestFirewallAccess: () =>
+  requestFirewallAccess: (): Promise<FirewallAccessResult> =>
     isTauri
       ? invoke<FirewallAccessResult>('request_firewall_access')
       : Promise.resolve({ declined: true, inbound_rules: 0, reachable: false }),

@@ -145,8 +145,9 @@ export default function NetworkGatewayView({
     try {
       const result = await api.requestFirewallAccess()
       setFirewallBlocked(!result.reachable)
-      const refreshed = await api.firewallStatus().catch(() => null)
-      if (refreshed) setFirewallMissing(refreshed.missing ?? [])
+      // The call re-probes per port, so its own answer is the post-prompt state;
+      // no second round trip that could disagree with what was just reported.
+      setFirewallMissing(result.missing ?? [])
       setFirewallNote(
         result.declined
           ? 'The permission prompt was dismissed. Mesh-Compute cannot accept connections until Windows Firewall allows it.'

@@ -2370,22 +2370,34 @@ async fn request_firewall_access() -> Result<Value, String> {
             inner.replace('\'', "''")
         );
 
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &outer])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("could not start the permission prompt: {e}"))?;
+        // The UAC dialog can stay open for as long as the person takes to read
+        // it. This is an `async fn`, so waiting here on the runtime's own thread
+        // would stall it; the blocking wait belongs on the blocking pool.
+        let (text, code) = tokio::task::spawn_blocking(move || {
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &outer])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("could not start the permission prompt: {e}"))?;
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok::<(String, Option<i32>), String>((text, output.status.code()))
+        })
+        .await
+        .map_err(|e| format!("the permission prompt could not be waited on: {e}"))??;
 
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let declined = text.to_lowercase().contains("cancelled")
             || text.contains("The operation was canceled")
-            || output.status.code() == Some(1223);
+            || code == Some(1223);
 
+        // Re-probe by port rather than by rule count: a rule set that omits the
+        // RPC range covers four of the five ports and is still not reachable.
+        let missing = mesh_missing_firewall_ports().await;
         let inbound = mesh_inbound_rule_count().await;
         return Ok(json!({
             "declined": declined,
             "inbound_rules": inbound,
-            "reachable": inbound >= 4,
+            "reachable": missing.is_empty(),
+            "missing": missing,
             "detail": text,
         }));
     }

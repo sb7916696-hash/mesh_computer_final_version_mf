@@ -107,7 +107,11 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mesh-de
 Filename: "{app}\redist\WebView2Setup.exe"; Parameters: "/silent /install"; \
     StatusMsg: "Installing the Microsoft Edge WebView2 Runtime..."; \
     Flags: runhidden waituntilterminated; Check: not WebView2RuntimeInstalled
-; Configure all Windows Firewall rules (Coordinator, gRPC, Discovery, LLM, and Desktop/Agent binaries) once under Admin setup
+; Configure every Windows Firewall rule once, as Administrator, during setup:
+; coordinator, gRPC, discovery, the local LLM API, the llama.cpp RPC range that
+; a layer split needs (TCP 50052-50064), and the app/llama.cpp binaries. Doing it
+; here means the first launch from the Start menu is already reachable; the app
+; re-checks at start-up and re-asks if anything is missing.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated
 ; Launch Mesh-Compute GUI cleanly at the end of setup
 Filename: "{app}\mesh-desktop.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
