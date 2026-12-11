@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   api,
   getMobileAgentStatus,
@@ -82,6 +82,10 @@ export default function NetworkGatewayView({
   // is not running: discovery broadcasts leave, and nothing ever answers. Ask
   // Windows directly so the screen can say which one it is.
   const [firewallBlocked, setFirewallBlocked] = useState(false)
+  // Which ports are uncovered. A bare boolean said "blocked" without saying
+  // what to allow, which is not actionable on a machine where only the RPC
+  // range is missing.
+  const [firewallMissing, setFirewallMissing] = useState<string[]>([])
   const [firewallBusy, setFirewallBusy] = useState(false)
   const [firewallNote, setFirewallNote] = useState<string | null>(null)
 
@@ -115,31 +119,25 @@ export default function NetworkGatewayView({
     try {
       const status = await api.firewallStatus()
       setFirewallBlocked(!status.reachable)
+      setFirewallMissing(status.missing ?? [])
     } catch {
       // an unreadable firewall is not evidence of a blocked one
     }
   }, [])
 
+  // Check at start-up, not only when the join/create tab is opened: a machine
+  // with incomplete rules is unreachable before the person gets that far.
+  useEffect(() => {
+    void refreshFirewall()
+  }, [refreshFirewall])
+
   useEffect(() => {
     if (activeTab === 'join' || activeTab === 'create') void refreshFirewall()
   }, [activeTab, refreshFirewall])
 
-  // First run: if Windows has no inbound rules for us, ask once, unprompted.
-  // Declining leaves the banner in place rather than failing silently.
-  const autoAsked = useRef(false)
-  useEffect(() => {
-    if (!api.isDesktop || !firewallBlocked || autoAsked.current) return
-    let asked = false
-    try {
-      asked = localStorage.getItem('mesh_firewall_asked') === 'true'
-    } catch {}
-    if (asked) return
-    autoAsked.current = true
-    try {
-      localStorage.setItem('mesh_firewall_asked', 'true')
-    } catch {}
-    void allowFirewall()
-  }, [firewallBlocked])
+  // The unprompted ask lives in App, which is always mounted: this screen is
+  // only shown before a room is joined, so putting it here meant a device that
+  // was already joined never re-checked. The banner and this button remain.
 
   async function allowFirewall() {
     setFirewallBusy(true)
@@ -147,6 +145,8 @@ export default function NetworkGatewayView({
     try {
       const result = await api.requestFirewallAccess()
       setFirewallBlocked(!result.reachable)
+      const refreshed = await api.firewallStatus().catch(() => null)
+      if (refreshed) setFirewallMissing(refreshed.missing ?? [])
       setFirewallNote(
         result.declined
           ? 'The permission prompt was dismissed. Mesh-Compute cannot accept connections until Windows Firewall allows it.'
@@ -641,6 +641,11 @@ export default function NetworkGatewayView({
                     Joining a room still works. Hosting one does not: no other device can
                     reach this machine until Mesh-Compute is allowed. Windows asks once.
                   </p>
+                  {firewallMissing.length > 0 && (
+                    <p className="mono mt-1 truncate" title={firewallMissing.join(', ')}>
+                      Not allowed yet: {firewallMissing.join(', ')}
+                    </p>
+                  )}
                   <button
                     type="button"
                     onClick={() => void allowFirewall()}

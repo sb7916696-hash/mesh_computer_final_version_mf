@@ -165,6 +165,26 @@ export default function App() {
     cluster.refetch()
   }
 
+  // Every launch: make sure Windows actually lets other devices reach this one.
+  // This used to sit in the join screen, so a device that was already joined
+  // never checked again and a rule that had been removed went unnoticed until a
+  // peer failed to connect. Asking is once per launch, and declining only lasts
+  // until the next launch.
+  const firewallChecked = useRef(false)
+  useEffect(() => {
+    if (!api.isDesktop || firewallChecked.current) return
+    firewallChecked.current = true
+    void (async () => {
+      try {
+        const status = await api.firewallStatus()
+        if (!status.reachable) await api.requestFirewallAccess()
+      } catch {
+        // An unreadable firewall is not evidence of a blocked one, and a
+        // failure here must never keep the app from starting.
+      }
+    })()
+  }, [])
+
   const triggerRoomClosed = useCallback(() => {
     setDisconnectToast('The host closed this room. You have been disconnected.')
     void handleLeaveRoom()

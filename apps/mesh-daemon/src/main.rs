@@ -126,7 +126,16 @@ async fn main() -> Result<()> {
         let _ = mesh_daemon::rpc_device::start();
         let handle = start_agent(agent, rx).await?;
         info!("worker registered as {} against {}", handle.node_id, url);
-        tokio::signal::ctrl_c().await?;
+        let mut left = handle.left.clone();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            // The host deleted the room. Leaving is not a crash: say so, then
+            // stop, so a person is not left with a worker that is not in any
+            // room but still running.
+            _ = left.changed() => {
+                info!("the host closed this room; worker disconnected");
+            }
+        }
         let _ = tx.send(true);
         info!("worker stopped");
         return Ok(());

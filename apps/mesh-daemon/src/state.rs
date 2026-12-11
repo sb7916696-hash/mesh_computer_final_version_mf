@@ -435,6 +435,10 @@ pub struct HeartbeatResponse {
     pub ok: bool,
     pub server_time_ms: i64,
     pub lease_duration_ms: i64,
+    /// The room's state as the coordinator sees it. `closed` means the host
+    /// dissolved the network: the worker must leave rather than treat the lost
+    /// registration as something to repair by re-registering.
+    pub cluster_status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -769,6 +773,18 @@ impl AppState {
         view
     }
 
+    /// Whether the host has dissolved this room recently enough that a joined
+    /// device must still be told it is closed.
+    ///
+    /// Every path that could revive the room - register, heartbeat, claim - asks
+    /// this first. Without it a worker's own retry loop undid the dissolve.
+    fn room_is_dissolved(&self) -> bool {
+        let dissolved = self
+            .dissolved_at_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        dissolved > 0 && now_ms().saturating_sub(dissolved) < DISSOLVE_VISIBLE_MS
+    }
+
     fn refresh_cluster_counts(&self) {
         let nodes = self.nodes.read().unwrap();
         let tasks = self.tasks.read().unwrap();
@@ -785,6 +801,12 @@ impl AppState {
     }
 
     pub fn register_node(&self, req: RegisterNodeRequest) -> Result<RegisterNodeResponse> {
+        // A worker whose room the host just deleted re-registers as soon as its
+        // heartbeat fails. Without this check that retry rebuilt the room the
+        // host had walked away from, and it looked alive to everyone again.
+        if self.room_is_dissolved() {
+            anyhow::bail!("the host closed this room");
+        }
         let now = now_ms();
         let cluster_id = self.cluster.read().unwrap().cluster_id.clone();
         let node_id = req
@@ -831,6 +853,16 @@ impl AppState {
 
     pub fn heartbeat(&self, req: HeartbeatRequest) -> HeartbeatResponse {
         let now = now_ms();
+        // Answer a dissolved room explicitly. `ok: false` alone was read as a
+        // dropped registration, which the worker answered by re-registering.
+        if self.room_is_dissolved() {
+            return HeartbeatResponse {
+                ok: false,
+                server_time_ms: now,
+                lease_duration_ms: 0,
+                cluster_status: "closed".into(),
+            };
+        }
         let mut refreshed_status = false;
         let resp = {
             let mut nodes = self.nodes.write().unwrap();
@@ -858,12 +890,14 @@ impl AppState {
                     ok: true,
                     server_time_ms: now,
                     lease_duration_ms: 30_000,
+                    cluster_status: "online".into(),
                 }
             } else {
                 HeartbeatResponse {
                     ok: false,
                     server_time_ms: now,
                     lease_duration_ms: 0,
+                    cluster_status: "unknown".into(),
                 }
             }
         };
@@ -1570,6 +1604,12 @@ impl AppState {
     /// claim fences out every earlier attempt: the task gets a fresh attempt id,
     /// lease id and a fencing token that only ever grows.
     pub fn claim_next(&self, node_id: &str) -> Option<TaskAssignment> {
+        // A dissolved room has no work: whatever is left in the task map belongs
+        // to a room the host deleted, and handing it to a device that is on its
+        // way out would start work nobody will collect.
+        if self.room_is_dissolved() {
+            return None;
+        }
         // Asking for work *is* the liveness signal the scheduler uses, so it is
         // recorded before anything else — a poll that finds no task still proves
         // this device is ready to run one.
@@ -2929,6 +2969,54 @@ mod tests {
             output_paths: None,
             schedule: None,
         }
+    }
+
+    /// A host that dissolves its room must not have it recreated by the worker
+    /// that was just dropped. The worker's only response to a failed heartbeat
+    /// used to be re-registering, which put it straight back into the deleted
+    /// room and made the room look alive again.
+    #[test]
+    fn dissolved_room_refuses_registration_and_reports_closed() {
+        let s = state();
+        let joined = s
+            .register_node(RegisterNodeRequest {
+                node_id: Some("node-worker".into()),
+                display_name: "worker".into(),
+                role: Some("WORKER".into()),
+                capabilities: None,
+                public_key: None,
+            })
+            .expect("worker joins a live room");
+        assert!(joined.accepted);
+
+        s.reset_network().expect("host resets the room");
+
+        // The room reads closed to everyone still asking.
+        assert_eq!(s.cluster_view().status, "closed");
+
+        // The dropped worker's retry cannot rebuild it.
+        let retry = s.register_node(RegisterNodeRequest {
+            node_id: Some("node-worker".into()),
+            display_name: "worker".into(),
+            role: Some("WORKER".into()),
+            capabilities: None,
+            public_key: None,
+        });
+        assert!(retry.is_err(), "registration into a dissolved room must fail");
+
+        // And the heartbeat says why, rather than a bare `ok: false` that reads
+        // as something to repair.
+        let beat = s.heartbeat(HeartbeatRequest {
+            node_id: "node-worker".into(),
+            rtt_ms: 0.0,
+            capabilities: None,
+        });
+        assert!(!beat.ok);
+        assert_eq!(beat.cluster_status, "closed");
+        assert_eq!(beat.lease_duration_ms, 0);
+
+        // The room is still closed afterwards: the retry did not revive it.
+        assert_eq!(s.cluster_view().status, "closed");
     }
 
     /// The lease row recorded for a claim: its state and release time.

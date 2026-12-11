@@ -123,6 +123,10 @@ impl AgentConfig {
 #[derive(Debug, Clone)]
 pub struct AgentHandle {
     pub node_id: String,
+    /// Flips to `true` when the host dissolves the room and the agent leaves.
+    /// A `--worker` process waits on this as well as Ctrl-C, so "disconnected"
+    /// means the process ends rather than idling.
+    pub left: watch::Receiver<bool>,
 }
 
 fn client() -> reqwest::Client {
@@ -198,19 +202,29 @@ pub async fn start_agent(cfg: AgentConfig, shutdown: watch::Receiver<bool>) -> R
 
     let cfg2 = cfg.clone();
     let node2 = node_id.clone();
+    let (left_tx, left_rx) = watch::channel(false);
     tokio::spawn(async move {
-        run_loop(cfg2, node2, shutdown, collector).await;
+        if run_loop(cfg2, node2, shutdown, collector).await {
+            // Report the reason to whoever awaited the handle, and to the
+            // shutdown watcher main() is listening on.
+            let _ = left_tx.send(true);
+        }
     });
 
-    Ok(AgentHandle { node_id })
+    Ok(AgentHandle {
+        node_id,
+        left: left_rx,
+    })
 }
 
+/// Run the heartbeat/poll loop until shutdown. Returns `true` when the room was
+/// dissolved by the host, which is the case the caller must react to.
 async fn run_loop(
     cfg: AgentConfig,
     node_id: String,
     mut shutdown: watch::Receiver<bool>,
     collector: SharedTelemetry,
-) {
+) -> bool {
     let http = client();
     let mut hb = tokio::time::interval(Duration::from_millis(cfg.heartbeat_ms));
     let mut poll = tokio::time::interval(Duration::from_millis(cfg.poll_ms));
@@ -229,7 +243,15 @@ async fn run_loop(
     // `Some`, the poll branch is skipped so a second task is never claimed.
     let mut inflight: Option<tokio::task::JoinHandle<()>> = None;
 
+    // Set when the coordinator says the host dissolved the room. Checked at the
+    // top of the loop so the `continue`s in the poll branch cannot skip it.
+    let mut room_closed = false;
+
     loop {
+        if room_closed {
+            tracing::info!(node = %node_id, "the host closed this room; worker leaving");
+            return true;
+        }
         // Reap a finished task before anything else, so its slot frees up
         // promptly and a panic is reported rather than silently swallowed.
         // This runs on every iteration, including the `continue` taken when a
@@ -246,7 +268,7 @@ async fn run_loop(
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     tracing::info!(node = %node_id, "agent shutting down");
-                    break;
+                    return false;
                 }
             }
             _ = hb.tick() => {
@@ -266,6 +288,13 @@ async fn run_loop(
                 {
                     Ok(r) => {
                         if let Ok(v) = r.json::<Value>().await {
+                            // `closed` is deliberate: the host ended the network.
+                            // Re-registering here would recreate the room it just
+                            // deleted, so the only correct answer is to leave.
+                            if v.get("cluster_status").and_then(Value::as_str) == Some("closed") {
+                                room_closed = true;
+                                continue;
+                            }
                             if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
                                 tracing::warn!(node = %node_id, "coordinator lost our registration; re-registering");
                                 let _ = re_register(&http, &cfg, &node_id, &collector).await;

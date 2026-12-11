@@ -16,6 +16,7 @@ $KnownRuleNames = @(
     "Mesh-Compute gRPC TCP 50051",
     "Mesh-Compute Control TCP 9797",
     "Mesh-Compute LLM API TCP 11434",
+    "Mesh-Compute RPC TCP 50052-50064",
     "Mesh-Compute Discovery UDP 50000",
     "Mesh-Compute Desktop App",
     "Mesh-Compute Daemon App",
@@ -60,14 +61,20 @@ if ($Uninstall) {
 #   50000 discovery beacon (UDP)            config/default.toml network.discovery_udp_port
 #   9797  agent control (loopback only)     config::DEFAULT_CONTROL_PORT
 #   11434 local LLM endpoint (llama-server / Ollama)
-# network.data_udp_port (50052) is declared in the config struct but never bound
-# by any socket, so it is deliberately not opened.
+#   50052-50064 llama.cpp RPC device (ggml-rpc-server), which is what receives
+#               model layers during a layer split. The range matches
+#               RPC_PORT_ATTEMPTS in rpc_device.rs: a daemon takes the first free
+#               port from 50052, and two daemons on one machine need both.
 $ports = @(
     @{ Name = "Mesh-Compute Coordinator TCP 8080"; Protocol = "TCP"; Port = "8080" },
     @{ Name = "Mesh-Compute gRPC TCP 50051";       Protocol = "TCP"; Port = "50051" },
     @{ Name = "Mesh-Compute Control TCP 9797";     Protocol = "TCP"; Port = "9797" },
     @{ Name = "Mesh-Compute LLM API TCP 11434";    Protocol = "TCP"; Port = "11434" },
-    @{ Name = "Mesh-Compute Discovery UDP 50000";  Protocol = "UDP"; Port = "50000" }
+    @{ Name = "Mesh-Compute Discovery UDP 50000";  Protocol = "UDP"; Port = "50000" },
+    # Without this a peer can discover the room and still never place a layer on
+    # it: the rpc device listens, the inbound connection is dropped, and the
+    # split fails after loading the whole model.
+    @{ Name = "Mesh-Compute RPC TCP 50052-50064";   Protocol = "TCP"; Port = "50052-50064" }
 )
 
 foreach ($p in $ports) {
@@ -112,11 +119,25 @@ foreach ($e in $exes) {
     }
 }
 
-# Allow distributed llama.cpp / ggml-rpc binaries from a WinGet install, since a
-# worker may spawn them to serve a .gguf model over the LAN.
-Get-ChildItem (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\ggml.llamacpp*\*\*.exe") -ErrorAction SilentlyContinue |
+# Allow distributed llama.cpp / ggml-rpc binaries, since a worker may spawn them
+# to serve a .gguf model over the LAN or to export a device for a layer split.
+# Search the WinGet package, the install directory and the usual hand-unpacked
+# folder: a llama.cpp copied to C:\llama.cpp is just as real as a packaged one,
+# and a missing program rule for it is a silent split failure.
+$llamaCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\ggml.llamacpp*\*\*.exe"),
+    (Join-Path $InstallDir "llama.cpp\*.exe"),
+    (Join-Path $InstallDir "llama\*.exe"),
+    "C:\llama.cpp\*.exe"
+)
+$llamaExes = @()
+foreach ($pattern in $llamaCandidates) {
+    $llamaExes += @(Get-ChildItem $pattern -ErrorAction SilentlyContinue)
+}
+$llamaExes |
     Where-Object { $_.Name -in @("llama-server.exe", "llama-cli.exe", "llama-completion.exe", "ggml-rpc-server.exe") } |
-    Select-Object -First 8 |
+    Sort-Object FullName -Unique |
+    Select-Object -First 12 |
     ForEach-Object {
         $rule = "Mesh-Compute " + $_.BaseName
         & netsh.exe advfirewall firewall delete rule ("name=" + $rule) | Out-Null

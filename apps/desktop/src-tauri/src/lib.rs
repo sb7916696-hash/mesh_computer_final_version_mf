@@ -1451,7 +1451,21 @@ async fn coordinator_network_join(
     display_name: String,
     coordinator_url: Option<String>,
 ) -> Result<Reply, String> {
-    let clean_code = code.trim().to_string();
+    // The box accepts either the 6-digit code or a pasted invite. An invite is
+    // `code@host[:port]`, split here so the code is verified and the host is
+    // used directly - pasting the invite the app's own error message suggests
+    // used to fail because the whole string was treated as a code.
+    let (clean_code, invite_url) = match code.trim().split_once('@') {
+        Some((code_part, host_part))
+            if !code_part.trim().is_empty() && !host_part.trim().is_empty() =>
+        {
+            (
+                code_part.trim().to_string(),
+                Some(normalize_join_host(host_part.trim())),
+            )
+        }
+        _ => (code.trim().to_string(), None),
+    };
     let resolve_by_code = || async {
         // Discovery must never be able to stall a join. A /20 sweep plus ARP
         // and UDP probing is bounded here, and a timeout is reported as "not
@@ -1540,11 +1554,15 @@ async fn coordinator_network_join(
         }))
     };
 
-    let explicit_url = coordinator_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(normalize_join_host);
+    // An invite in the code box wins over a stale address remembered from a
+    // previous join: it is the more specific, more recent statement of intent.
+    let explicit_url = invite_url.or_else(|| {
+        coordinator_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_join_host)
+    });
 
     let mut target_url = if let Some(url) = explicit_url.clone() {
         // Fast 1s reachability + pairing code check on explicit/prefilled IP;
@@ -2174,8 +2192,23 @@ fn ensure_background_services(app_dir: &Path) {
 // ---------------------------------------------------------------------------
 
 /// The rules every working install needs, as (protocol, port) or program.
+/// Every port the mesh binds, with the label the rule is named after.
+///
+/// `50052-50064` is the llama.cpp RPC device range (`RPC_PORT_ATTEMPTS` in
+/// `rpc_device.rs`). Without it a peer can discover a room and still never
+/// receive a model layer, which looks like a failed split rather than a closed
+/// port.
 fn mesh_firewall_ports() -> Vec<(&'static str, &'static str)> {
-    vec![("TCP", "8080"), ("TCP", "50051"), ("UDP", "50000"), ("TCP", "11434")]
+    vec![
+        ("TCP", "8080"),
+        ("TCP", "50051"),
+        // 9797 is agent control on loopback only. The installer still creates a
+        // rule for it, but it is not needed for another device to reach us, so
+        // it is not part of the reachability test.
+        ("TCP", "11434"),
+        ("UDP", "50000"),
+        ("TCP", "50052-50064"),
+    ]
 }
 
 /// Count of enabled inbound allow rules this app owns.
@@ -2203,6 +2236,61 @@ async fn mesh_inbound_rule_count() -> usize {
     0
 }
 
+/// Ports this app expects to have an inbound allow rule but does not.
+///
+/// Named individually so the UI can say *what* is missing. An empty vector means
+/// the device is reachable; it does not mean the network is up.
+async fn mesh_missing_firewall_ports() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Match the rule name suffix the script writes, so a rule for another
+        // port cannot satisfy this one.
+        let script = "(Get-NetFirewallRule -DisplayName 'Mesh-Compute*' -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | ForEach-Object { ($_ | Get-NetFirewallPortFilter).LocalPort }) -join ','";
+        if let Ok(output) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let present = String::from_utf8_lossy(&output.stdout);
+                let present: Vec<&str> = present
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut missing = Vec::new();
+                for (proto, port) in mesh_firewall_ports() {
+                    // A range rule and its individual ports both count.
+                    let covered = present.iter().any(|p| {
+                        *p == port
+                            || (*p).contains('-') && {
+                                let mut halves = (*p).split('-');
+                                let low = halves.next().and_then(|v| v.parse::<u32>().ok());
+                                let high = halves.next().and_then(|v| v.parse::<u32>().ok());
+                                match (low, high, port.parse::<u32>().ok()) {
+                                    (Some(low), Some(high), Some(want)) => {
+                                        want >= low && want <= high
+                                    }
+                                    _ => false,
+                                }
+                            }
+                    });
+                    if !covered {
+                        missing.push(format!("{proto} {port}"));
+                    }
+                }
+                return missing;
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// Whether this device can currently be reached by other devices on the LAN.
 ///
 /// Deliberately reported as `reachable: false` only when the inbound rules are
@@ -2210,10 +2298,18 @@ async fn mesh_inbound_rule_count() -> usize {
 #[tauri::command]
 async fn firewall_status() -> Result<Value, String> {
     let inbound = mesh_inbound_rule_count().await;
+    let missing = mesh_missing_firewall_ports().await;
     Ok(json!({
         "inbound_rules": inbound,
-        // Four ports, each needing an inbound allow rule.
-        "reachable": inbound >= 4,
+        // Complete only when every port is covered. A count of rules was not
+        // enough: a build that added four rules but omitted the RPC range read
+        // as ready while layer splits were impossible.
+        "reachable": missing.is_empty(),
+        "missing": missing,
+        "expected": mesh_firewall_ports()
+            .iter()
+            .map(|(proto, port)| format!("{proto} {port}"))
+            .collect::<Vec<_>>(),
         "platform": std::env::consts::OS,
     }))
 }

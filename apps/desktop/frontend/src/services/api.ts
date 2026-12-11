@@ -323,6 +323,10 @@ export interface FirewallStatus {
   inbound_rules: number
   reachable: boolean
   platform: string
+  /** Ports with no inbound allow rule, e.g. ["TCP 50052-50064"]. */
+  missing?: string[]
+  /** Every port this build needs, for showing the gap in full. */
+  expected?: string[]
 }
 
 export interface FirewallAccessResult {
@@ -946,7 +950,9 @@ export const api = {
         }),
     ),
 
-  firewallStatus: () =>
+  // Annotated so the browser fallback cannot widen the return type and hide the
+  // `missing` field the firewall banner reads.
+  firewallStatus: (): Promise<FirewallStatus> =>
     isTauri
       ? invoke<FirewallStatus>('firewall_status')
       : Promise.resolve({ inbound_rules: 0, reachable: true, platform: 'web' }),
