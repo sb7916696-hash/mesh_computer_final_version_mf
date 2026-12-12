@@ -198,8 +198,24 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
                   : `Games stream from ${probe.data?.host_name ?? 'the host'}. You can play from this device.`
               }
               action={
-                <Badge tone={probe.data?.ready ? 'ok' : unreachable ? 'bad' : 'warn'}>
-                  {probe.data?.ready ? 'host ready' : 'encoder missing'}
+                <Badge
+                  tone={
+                    probe.data?.ready
+                      ? 'ok'
+                      : unreachable
+                        ? 'bad'
+                        : probe.data
+                          ? 'warn'
+                          : 'neutral'
+                  }
+                >
+                  {probe.data?.ready
+                    ? 'host ready'
+                    : unreachable
+                      ? 'unreachable'
+                      : probe.data
+                        ? 'encoder missing'
+                        : 'checking…'}
                 </Badge>
               }
             />
@@ -263,7 +279,7 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
             )}
           </Panel>
 
-          {live && <LiveSessionCard session={live} onStop={stopStream} busy={busy === 'stop'} />}
+          {live && <LiveSessionCard session={live} onStop={stopStream} busy={busy === 'stop'} isAdmin={isAdmin} />}
         </div>
 
         {/* --- Player side --------------------------------------------- */}
@@ -370,6 +386,33 @@ function HostCapability({ probe, loading }: { probe: StreamProbe | null; loading
         )}
       </div>
 
+      <div className="rounded-md border px-3 py-2" style={{ borderColor: 'var(--line)' }}>
+        <p className="text-[10px] uppercase tracking-[0.12em]" style={{ color: 'var(--ink-4)' }}>
+          Stream direction
+        </p>
+        <ul className="mt-1.5 space-y-1 text-[11px] leading-snug">
+          <li className="flex items-start justify-between gap-2">
+            <span style={{ color: 'var(--ink-2)' }}>Desktop → desktop, phone, tablet, TV</span>
+            <span className="shrink-0 font-medium" style={{ color: 'var(--ok)' }}>
+              plays
+            </span>
+          </li>
+          <li className="flex items-start justify-between gap-2">
+            <span style={{ color: 'var(--ink-2)' }}>Phone → anywhere</span>
+            <span className="shrink-0 font-medium" style={{ color: 'var(--ink-4)' }}>
+              player only
+            </span>
+          </li>
+        </ul>
+        <p className="mt-1.5 text-[10.5px] leading-snug" style={{ color: 'var(--ink-3)' }}>
+          A stream starts on the machine that runs the game. A phone joins one but never starts
+          one: it has no game window to capture and no encoder to run.
+        </p>
+        <p className="mt-1.5 text-[10.5px] leading-snug" style={{ color: 'var(--ink-4)' }}>
+          Players: {probe.player_platforms.join(' · ')}
+        </p>
+      </div>
+
       {probe.blockers.map((line) => (
         <div
           key={line}
@@ -467,7 +510,13 @@ function GameRow({
       </div>
       <div className="flex shrink-0 items-center gap-1">
         {isLive ? (
-          <button type="button" onClick={onStop} disabled={busy === 'stop'} className="btn-secondary btn-sm">
+          <button
+            type="button"
+            onClick={onStop}
+            disabled={!isAdmin || busy === 'stop'}
+            className="btn-secondary btn-sm"
+            title={isAdmin ? undefined : 'Only the host can end the stream'}
+          >
             {busy === 'stop' ? 'Stopping…' : 'Stop'}
           </button>
         ) : (
@@ -499,10 +548,12 @@ function LiveSessionCard({
   session,
   onStop,
   busy,
+  isAdmin,
 }: {
   session: StreamSession
   onStop: () => void
   busy: boolean
+  isAdmin: boolean
 }) {
   const live = session.state === 'active' || session.state === 'game_only'
   return (
@@ -531,7 +582,13 @@ function LiveSessionCard({
           </p>
         )}
         {live && (
-          <button type="button" onClick={onStop} disabled={busy} className="btn-secondary btn-sm">
+          <button
+            type="button"
+            onClick={onStop}
+            disabled={!isAdmin || busy}
+            className="btn-secondary btn-sm"
+            title={isAdmin ? undefined : 'Only the host can end the stream'}
+          >
             {busy ? 'Stopping…' : 'Stop the stream'}
           </button>
         )}

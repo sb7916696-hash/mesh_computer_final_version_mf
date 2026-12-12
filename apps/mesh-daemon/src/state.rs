@@ -707,9 +707,15 @@ impl AppState {
             .unwrap_or(0);
         // The ledger epoch survives restarts: resuming the same room keeps its
         // history, while creating a new room resets it to that moment.
+        //
+        // When no room has ever been created the key is absent. Defaulting to
+        // `now` there was wrong: the default "Mesh Room" keeps its history, but
+        // a restart moved the epoch forward and every earlier task vanished from
+        // the list while remaining in the database. Unknown means "before
+        // anything", so nothing is hidden until a room is deliberately created.
         let ledger_epoch_ms = read_meta_opt(&store, "ledger_epoch_ms")
             .and_then(|v| v.trim().parse::<i64>().ok())
-            .unwrap_or(now);
+            .unwrap_or(0);
         let joined_at = nodes
             .iter()
             .map(|(id, n)| (id.clone(), n.registered_at_ms))
@@ -1574,8 +1580,14 @@ impl AppState {
                 .map(|(id, n)| (id.clone(), Self::node_is_live(n, now)))
                 .collect();
             let mut tasks = self.tasks.write().unwrap();
+            let ledger_epoch = self.ledger_epoch_at();
             for t in tasks.values_mut() {
                 if t.state != "ASSIGNED" {
+                    continue;
+                }
+                // A previous room's work is not requeued: it would come back
+                // as a PENDING task and be claimed, invisible to every view.
+                if t.created_at_ms < ledger_epoch {
                     continue;
                 }
                 let stale_by = t
@@ -1610,12 +1622,16 @@ impl AppState {
 
     /// Try to place every pending task. Called periodically.
     pub fn schedule_pending(&self) -> usize {
+        // Only the current room's ledger is placed. Tasks from a previous room
+        // are kept for the foreign keys, but nobody can see or cancel them, so
+        // scheduling them would start invisible work.
+        let epoch = self.ledger_epoch_at();
         let pending: Vec<String> = self
             .tasks
             .read()
             .unwrap()
             .values()
-            .filter(|t| t.state == "PENDING")
+            .filter(|t| t.state == "PENDING" && t.created_at_ms >= epoch)
             .map(|t| t.task_id.clone())
             .collect();
         pending.iter().filter(|id| self.try_schedule(id)).count()
@@ -1749,11 +1765,19 @@ impl AppState {
             }
         };
         let single_mode = self.network_mode.read().unwrap().as_str() == "SINGLE";
+        let ledger_epoch = self.ledger_epoch_at();
 
         let mut tasks = self.tasks.write().unwrap();
         let mut candidate = tasks
             .values()
             .filter(|t| {
+                // Work from a previous room is hidden from every view, so it
+                // must not run either. A task left pending when the room was
+                // replaced belongs to a ledger the origin can no longer see or
+                // cancel; running it would be invisible work.
+                if t.created_at_ms < ledger_epoch {
+                    return false;
+                }
                 // Work this device already owns is re-delivered before the
                 // liveness check below is consulted, so a placement made while
                 // the device was polling is still honoured afterwards.
@@ -4210,5 +4234,53 @@ mod tests {
         .unwrap();
 
         assert_eq!(s.joined_at_for(&first), Some(at));
+    }
+
+    /// Work from a replaced room is hidden from every view, so it must not be
+    /// placed or handed out either: the origin that submitted it can no longer
+    /// see or cancel it, so running it would be invisible work on someone's
+    /// device.
+    #[test]
+    fn a_previous_rooms_task_is_hidden_and_never_placed() {
+        let s = state();
+        let create = |name: &str| CreateNetworkRequest {
+            room_name: name.into(),
+            admin_name: None,
+            admin_node_id: None,
+            network_mode: Some("MULTIPLE".into()),
+        };
+
+        s.create_network(create("First")).unwrap();
+        let old = s.submit_task(submit("work left behind")).unwrap();
+
+        s.create_network(create("Second")).unwrap();
+        assert_eq!(s.list_tasks().len(), 0, "the new room starts at zero");
+
+        // The row survives for its foreign keys. Put it back in the state a task
+        // is in when a room is replaced while it is still waiting, and when it
+        // would otherwise be re-delivered to the device that already held it.
+        {
+            let mut tasks = s.tasks.write().unwrap();
+            let t = tasks.get_mut(&old.task_id).unwrap();
+            t.state = "PENDING".into();
+            t.assigned_node_id = None;
+            t.input_transfer_state = "none".into();
+        }
+
+        assert_eq!(s.schedule_pending(), 0, "hidden work must not be placed");
+        assert!(
+            s.claim_next(&s.local_node_id).is_none(),
+            "hidden work must not be handed out"
+        );
+        assert_eq!(
+            s.get_task(&old.task_id).unwrap().state,
+            "PENDING",
+            "the hidden row must be left untouched"
+        );
+
+        // The filter must not simply refuse everything: the current room's work
+        // is still placed.
+        let fresh = s.submit_task(submit("current work")).unwrap();
+        assert_eq!(s.get_task(&fresh.task_id).unwrap().state, "ASSIGNED");
     }
 }

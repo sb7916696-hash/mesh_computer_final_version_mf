@@ -809,6 +809,10 @@ export interface StreamProbe {
   encoders: string[]
   codec: string
   ready: boolean
+  /** True when this machine may start a stream. A phone never may. */
+  can_host: boolean
+  /** Platforms that can join this stream as a player. */
+  player_platforms: string[]
   blockers: string[]
   notes: string[]
 }

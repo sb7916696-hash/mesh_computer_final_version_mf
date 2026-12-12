@@ -1772,23 +1772,48 @@ async fn coordinator_stream(
     // One command for the whole "Stream with mesh" surface: the daemon owns
     // the library, the launch and the controller maths, so there is nothing to
     // duplicate here.
+    //
+    // The routes that launch a program or read the disk are host-only. The
+    // daemon accepts a registered admin as well as loopback, so identify the
+    // host here — a shell that reaches its own daemon over a LAN address would
+    // otherwise be refused by its own daemon.
+    let settings = state.settings();
+    let safe_id: String = read_identity(&resolve_data_dir(&settings))
+        .node_id
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let query = if safe_id.is_empty() {
+        String::new()
+    } else {
+        format!("?node_id={safe_id}")
+    };
+    let query_tail = if safe_id.is_empty() {
+        String::new()
+    } else {
+        format!("&node_id={safe_id}")
+    };
     let (path, body) = match action.as_str() {
         "probe" => ("/api/v1/stream/probe".to_string(), None),
         "library" => ("/api/v1/stream/library".to_string(), None),
         "session" => ("/api/v1/stream/session".to_string(), None),
         "add" => (
-            "/api/v1/stream/library/add".to_string(),
+            format!("/api/v1/stream/library/add{query}"),
             Some(payload.unwrap_or_else(|| json!({}))),
         ),
         "remove" => (
-            "/api/v1/stream/library/remove".to_string(),
+            format!("/api/v1/stream/library/remove{query}"),
             Some(payload.unwrap_or_else(|| json!({}))),
         ),
         "start" => (
-            "/api/v1/stream/start".to_string(),
+            format!("/api/v1/stream/start{query}"),
             Some(payload.unwrap_or_else(|| json!({}))),
         ),
-        "stop" => ("/api/v1/stream/stop".to_string(), Some(json!({}))),
+        "stop" => (
+            format!("/api/v1/stream/stop{query}"),
+            Some(json!({})),
+        ),
         "controller" => (
             "/api/v1/stream/controller".to_string(),
             Some(payload.unwrap_or_else(|| json!({}))),
@@ -1801,7 +1826,10 @@ async fn coordinator_stream(
                 .unwrap_or("")
                 .to_string();
             let encoded = encode_query_value(&path);
-            (format!("/api/v1/stream/browse?path={encoded}"), None)
+            (
+                format!("/api/v1/stream/browse?path={encoded}{query_tail}"),
+                None,
+            )
         }
         other => return Err(format!("unknown stream action: {other}")),
     };

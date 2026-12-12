@@ -57,6 +57,15 @@ pub struct StreamProbe {
     pub codec: String,
     /// True when the host can actually accept a stream right now.
     pub ready: bool,
+    /// True when this machine is allowed to *start* a stream at all.
+    ///
+    /// Hosting means running a game window and the encoder that captures it,
+    /// which is a desktop job. A phone is a player, never a host: it has no
+    /// capture path and no daemon to run one. Reporting this separately from
+    /// `ready` keeps the UI honest even before Sunshine is installed.
+    pub can_host: bool,
+    /// The platforms that can join this stream as a player.
+    pub player_platforms: Vec<String>,
     pub blockers: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -164,6 +173,9 @@ pub struct StreamManager {
     library_path: PathBuf,
     games: Mutex<Vec<GameEntry>>,
     live: Mutex<Option<LiveSession>>,
+    /// Serialises `start` so two clients pressing Stream at once cannot both
+    /// pass the "already streaming" check and leak a game and an encoder.
+    start_lock: Mutex<()>,
 }
 
 impl StreamManager {
@@ -177,14 +189,26 @@ impl StreamManager {
             library_path,
             games: Mutex::new(games),
             live: Mutex::new(None),
+            start_lock: Mutex::new(()),
         }
     }
 
     fn persist(&self, games: &[GameEntry]) {
-        if let Ok(raw) = serde_json::to_string_pretty(games) {
-            if let Err(e) = std::fs::write(&self.library_path, raw) {
-                tracing::warn!(error = %e, "could not save the stream library");
-            }
+        let Ok(raw) = serde_json::to_string_pretty(games) else {
+            return;
+        };
+        // Write beside the real file and rename over it. A crash mid-write then
+        // leaves the previous library intact instead of a truncated file that
+        // the next start would read as "no games" and the next save would make
+        // permanent.
+        let tmp = self.library_path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, &raw) {
+            tracing::warn!(error = %e, "could not save the stream library");
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.library_path) {
+            tracing::warn!(error = %e, "could not replace the stream library");
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -193,6 +217,12 @@ impl StreamManager {
     }
 
     pub fn add_game(&self, raw_path: &str) -> Result<GameEntry> {
+        if !can_host_here() {
+            anyhow::bail!(
+                "This device can join a stream but not host one. Add the game on the desktop \
+                 that will run it."
+            );
+        }
         let trimmed = raw_path.trim().trim_matches('"');
         if trimmed.is_empty() {
             anyhow::bail!("choose a game executable or a game folder");
@@ -248,6 +278,16 @@ impl StreamManager {
     }
 
     pub fn start(&self, game_id: &str, spec: &StreamClientSpec) -> Result<StreamSessionView> {
+        if !can_host_here() {
+            anyhow::bail!(
+                "A stream has to start on a desktop. This device can join one as a player, but \
+                 it cannot capture a game window."
+            );
+        }
+        // One start at a time. Without this, two requests both see an idle
+        // manager, both spawn a game and an encoder, and the second assignment
+        // drops the first session without killing its children.
+        let _starting = self.start_lock.lock().unwrap();
         {
             let live = self.live.lock().unwrap();
             if let Some(s) = live.as_ref() {
@@ -346,30 +386,51 @@ impl StreamManager {
         let Some(mut session) = live.take() else {
             return Ok(None);
         };
-        let mut handed_off = false;
+        let mut unconfirmed = false;
         if let Some(child) = session.game.as_mut() {
             // A launcher (Steam, an app-exec alias, a Store app) can spawn the
             // real program and exit at once. When that happened there is no
-            // process here to kill, and pretending otherwise would leave the
-            // game running behind a "stopped" label.
-            handed_off = matches!(child.try_wait(), Ok(Some(_)));
-            kill_tree(child);
+            // process of ours left to end, and pretending otherwise would leave
+            // the game running behind a "stopped" label. `kill_tree` reports
+            // whether Windows actually found a live process, which is the only
+            // honest signal available here.
+            unconfirmed = !kill_tree(child);
         }
         if let Some(child) = session.sunshine.as_mut() {
-            kill_tree(child);
+            let _ = kill_tree(child);
         }
+        // Do not let `Drop` run the kills a second time.
+        session.game = None;
+        session.sunshine = None;
         session.view.state = "stopped".into();
-        if handed_off {
-            let note = "The program handed off to Windows (a launcher or Store app) and is \
-                        running in a process Mesh-Compute did not create, so Stop could not end \
-                        it. Close it from its own window.";
+        if unconfirmed {
+            let note = "The program had already exited, or it handed off to a process Mesh-Compute \
+                        did not start (a launcher or Store app). If it is still on screen, close it \
+                        from its own window.";
             session.view.warning = Some(match session.view.warning.take() {
                 Some(existing) => format!("{existing} {note}"),
                 None => note.to_string(),
             });
         }
-        tracing::info!(game = %session.view.game_name, handed_off, "streaming session stopped");
-        Ok(Some(session.view))
+        tracing::info!(game = %session.view.game_name, unconfirmed, "streaming session stopped");
+        // `LiveSession` now implements `Drop`, so its fields cannot be moved out.
+        // `game`/`sunshine` are already `None`, so the drop is a no-op here and
+        // returning a copy of the view preserves the original behaviour.
+        Ok(Some(session.view.clone()))
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        // A session dropped without an explicit stop — app quit, Ctrl+C, a
+        // crash — must not leave the game and the encoder running. The game is
+        // killed by its whole tree so a launcher's real program goes too.
+        if let Some(child) = self.game.as_mut() {
+            let _ = kill_tree(child);
+        }
+        if let Some(child) = self.sunshine.as_mut() {
+            let _ = kill_tree(child);
+        }
     }
 }
 
@@ -643,11 +704,19 @@ pub fn probe() -> StreamProbe {
     let host_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "this-host".into());
+    let can_host = can_host_here();
 
     let mut blockers = Vec::new();
     if !sunshine_installed {
         blockers.push(
             "Sunshine is not installed on this machine, so there is no encoder to capture the game."
+                .into(),
+        );
+    }
+    if !can_host {
+        blockers.push(
+            "This device can join a stream but not start one. A phone has no way to capture a \
+             game window, so streams always start on a desktop."
                 .into(),
         );
     }
@@ -679,10 +748,39 @@ pub fn probe() -> StreamProbe {
         gpu_model,
         encoders,
         codec: "h264".into(),
-        ready: sunshine_installed,
+        // "Ready" means an encoder exists, so a stream can be started; whether
+        // it is listening *now* is `sunshine_running`, and it is started with
+        // the game. Saying `ready` only when already running made the badge
+        // claim a running encoder before the user had even picked a game.
+        ready: sunshine_installed && can_host,
+        can_host,
+        player_platforms: player_platforms(),
         blockers,
         notes,
     }
+}
+
+/// Where a stream may start.
+///
+/// Hosting means running a game window and the encoder that captures it. That
+/// is a desktop job: a phone has no capture path and no daemon to run one. This
+/// is a product rule, so it is stated rather than discovered by a failed start.
+pub fn can_host_here() -> bool {
+    !cfg!(any(target_os = "android", target_os = "ios"))
+}
+
+/// The platforms Moonlight ships a player for — i.e. everything that can *watch*
+/// a stream. A phone is in this list; it is only ever in this list.
+pub fn player_platforms() -> Vec<String> {
+    vec![
+        "Windows".into(),
+        "macOS".into(),
+        "Linux".into(),
+        "Android (including 32-bit armeabi-v7a)".into(),
+        "iOS".into(),
+        "Apple TV / tvOS".into(),
+        "Raspberry Pi".into(),
+    ]
 }
 
 /// End a process and everything it started.
@@ -692,19 +790,32 @@ pub fn probe() -> StreamProbe {
 /// parent alone leaves those running while the UI says the stream stopped.
 /// Windows can end the whole tree itself, so use that when it is available and
 /// fall back to the single process if it is not.
-fn kill_tree(child: &mut Child) {
+fn kill_tree(child: &mut Child) -> bool {
+    // Returns whether a live process was actually found and asked to end. That
+    // is what lets `stop` tell "we ended it" from "there was nothing of ours
+    // left", instead of reporting a clean stop for a process that may still be
+    // running under a launcher.
+    let mut ended = false;
     #[cfg(windows)]
     {
         let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
+        if let Ok(status) = Command::new("taskkill")
             .args(["/PID", &pid, "/T", "/F"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+        {
+            ended = status.success();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ended = matches!(child.try_wait(), Ok(None));
     }
     let _ = child.kill();
     let _ = child.wait();
+    ended
 }
 
 fn find_sunshine() -> Option<PathBuf> {
@@ -972,6 +1083,36 @@ mod tests {
         spec.refresh_hz = 30.0;
         let (_, _, fps, _) = encode_plan(&spec);
         assert_eq!(fps, 30);
+    }
+
+    /// A phone is a player, never a host. This is the product rule for the
+    /// stream direction, so it is asserted rather than left to the UI.
+    #[test]
+    fn a_phone_can_play_but_never_host() {
+        let players = player_platforms();
+        assert!(
+            players.iter().any(|p| p.contains("Android")),
+            "a phone must be able to join a stream"
+        );
+        assert!(
+            !players.iter().any(|p| p.contains("Host")),
+            "the player list must not imply a hosting device"
+        );
+        // On the platform this test runs on, hosting is a desktop capability.
+        assert_eq!(can_host_here(), !cfg!(any(target_os = "android", target_os = "ios")));
+    }
+
+    /// The probe must not claim a device can host when it cannot, and must not
+    /// report "ready" for a host that is not allowed to start a stream.
+    #[test]
+    fn the_probe_does_not_overstate_hosting() {
+        let p = probe();
+        assert_eq!(p.can_host, can_host_here());
+        assert!(!p.player_platforms.is_empty());
+        if !p.can_host {
+            assert!(!p.ready, "a player-only device is never ready to host");
+            assert!(p.blockers.iter().any(|b| b.contains("not start one")));
+        }
     }
 
     #[test]

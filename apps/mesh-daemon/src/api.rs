@@ -184,10 +184,39 @@ async fn stream_library(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     Ok(Json(json!({ "games": s.stream.library() })))
 }
 
+/// Gate the stream actions that run a program or read the disk.
+///
+/// These routes launch an executable as the logged-in user and enumerate the
+/// filesystem, so they must never answer a joined device. The desktop shell
+/// hides them from a worker, but the shell is not the trust boundary: a device
+/// could call them directly. Only the host itself (loopback) or a node the
+/// coordinator registered as admin may call them.
+fn host_only(
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    caller: Option<&str>,
+    s: &Arc<AppState>,
+) -> Result<(), ApiError> {
+    let from_loopback = connect
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback())
+        .unwrap_or(false);
+    let caller_is_admin = caller.map(|id| s.is_admin_node(id)).unwrap_or(false);
+    if from_loopback || caller_is_admin {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "only the host that runs the game can do this".into(),
+        ))
+    }
+}
+
 async fn stream_library_add(
     State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     let path = req
         .get("path")
         .and_then(Value::as_str)
@@ -201,8 +230,11 @@ async fn stream_library_add(
 
 async fn stream_library_remove(
     State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     let id = req.get("id").and_then(Value::as_str).unwrap_or_default();
     if !s.stream.remove_game(id) {
         return Err(ApiError(StatusCode::NOT_FOUND, "game not found".into()));
@@ -216,8 +248,11 @@ async fn stream_session(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
 
 async fn stream_start(
     State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     let game_id = req
         .get("game_id")
         .and_then(Value::as_str)
@@ -232,7 +267,14 @@ async fn stream_start(
     }
 }
 
-async fn stream_stop(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+async fn stream_stop(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    // Stopping kills the host's game. A joined device may watch the stream,
+    // but ending it is the host's decision.
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     match s.stream.stop() {
         Ok(session) => Ok(Json(json!({ "session": session }))),
         Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
@@ -240,8 +282,12 @@ async fn stream_stop(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
 }
 
 async fn stream_browse(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Value> {
+    // The picker walks the host's disk; a joined device has no business there.
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     let path = params.get("path").map(String::as_str).unwrap_or("");
     match crate::stream::browse(path) {
         Ok(result) => Ok(Json(
@@ -263,8 +309,24 @@ async fn stream_controller(Json(req): Json<Value>) -> ApiResult<Value> {    // A
 
 async fn cluster_create(
     State(s): State<Arc<AppState>>,
-    Json(req): Json<CreateNetworkRequest>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(mut req): Json<CreateNetworkRequest>,
 ) -> ApiResult<Value> {
+    // Creating a room renames it, starts a fresh ledger and confers admin on
+    // the creator. A joined device must not be able to do that to the host's
+    // room, so this is restricted the same way as a reset.
+    let caller = params.get("node_id").map(String::as_str);
+    let from_loopback = connect
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback())
+        .unwrap_or(false);
+    host_only(connect, caller, &s)?;
+    if !from_loopback {
+        // A remote administrator may only make itself administrator. Accepting
+        // an arbitrary `admin_node_id` would let one admin hand the room to a
+        // third party that never asked for it.
+        req.admin_node_id = caller.map(str::to_string);
+    }
     let session = s.create_network(req)?;
     Ok(Json(
         serde_json::to_value(session).map_err(|e| anyhow::anyhow!(e))?,
@@ -1315,6 +1377,9 @@ mod tests {
                         .method("POST")
                         .uri("/api/v1/network/create")
                         .header("content-type", "application/json")
+                        .extension(axum::extract::ConnectInfo(
+                            std::net::SocketAddr::from(([127, 0, 0, 1], 50_000)),
+                        ))
                         .body(Body::from(
                             json!({
                                 "room_name": "Phase0 Single Room",
@@ -1604,5 +1669,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(admin.status(), StatusCode::OK);
+    }
+
+    /// The stream routes that launch a program or read the host's disk are not
+    /// something a joined device may ask for. Without this gate any device on
+    /// the Wi-Fi could start an arbitrary executable on the host and enumerate
+    /// its filesystem.
+    #[tokio::test]
+    async fn stream_routes_that_launch_or_read_disk_are_host_only() {
+        use tower::ServiceExt;
+
+        async fn status_of(
+            s: Arc<AppState>,
+            method: &str,
+            uri: &str,
+            body: &str,
+        ) -> StatusCode {
+            let mut builder = axum::http::Request::builder().method(method).uri(uri);
+            if !body.is_empty() {
+                builder = builder.header("content-type", "application/json");
+            }
+            router(s)
+                .oneshot(
+                    builder
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+
+        let s = test_state();
+        let local = s.local_node_id.clone();
+        let worker = "some-joined-worker";
+
+        // No identity at all: refused.
+        assert_eq!(
+            status_of(s.clone(), "POST", "/api/v1/stream/stop", "{}").await,
+            StatusCode::FORBIDDEN
+        );
+        // Claiming to be a joined device: still refused.
+        assert_eq!(
+            status_of(
+                s.clone(),
+                "POST",
+                &format!("/api/v1/stream/stop?node_id={worker}"),
+                "{}"
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        // The host naming itself is accepted (the shell may reach its own
+        // daemon over a LAN address).
+        assert_eq!(
+            status_of(
+                s.clone(),
+                "POST",
+                &format!("/api/v1/stream/stop?node_id={local}"),
+                "{}"
+            )
+            .await,
+            StatusCode::OK
+        );
+
+        // The picker walks the host's disk, so it is gated the same way.
+        assert_eq!(
+            status_of(s.clone(), "GET", "/api/v1/stream/browse", "").await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Creating a room renames it, wipes the ledger and makes the caller the
+        // administrator, so a joined device must not reach it either. The body
+        // is valid on purpose: a malformed one is rejected by the JSON
+        // extractor before the gate is reached, which would test the wrong thing.
+        let room = r#"{"room_name":"Hijacked"}"#;
+        assert_eq!(
+            status_of(s.clone(), "POST", "/api/v1/network/create", room).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status_of(
+                s,
+                "POST",
+                &format!("/api/v1/network/create?node_id={worker}"),
+                room
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
     }
 }
