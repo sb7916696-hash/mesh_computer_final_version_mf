@@ -4,7 +4,6 @@ import {
   formatBytes,
   formatDuration,
   formatRelative,
-  isUnauthorized,
   isUnreachable,
   shortId,
   taskLatency,
@@ -95,7 +94,6 @@ export default function TasksView({
     }
   }
 
-  const unauthorized = isUnauthorized(tasks.error)
   const unreachable = isUnreachable(tasks.error)
 
   return (
@@ -110,12 +108,8 @@ export default function TasksView({
           }
           action={
             <div className="flex items-center gap-2">
-              <Badge tone={unreachable ? 'bad' : unauthorized ? 'warn' : 'neutral'}>
-                {unreachable
-                  ? 'unreachable'
-                  : unauthorized
-                    ? 'session rejected'
-                    : `${counts.total} total`}
+              <Badge tone={unreachable ? 'bad' : 'neutral'}>
+                {unreachable ? 'unreachable' : `${counts.total} total`}
               </Badge>
               <button type="button" onClick={() => tasks.refetch()} className="btn-secondary btn-sm">
                 Refresh
@@ -160,13 +154,7 @@ export default function TasksView({
 
         {tasks.error && (
           <div className="px-4 pt-3">
-            <ErrorNote
-              message={
-                unauthorized
-                  ? `${tasks.error.message}. The coordinator needs a session token; the shell reads it from MESH_DASHBOARD_SESSION or session.token in its own data directory.`
-                  : tasks.error.message
-              }
-            />
+            <ErrorNote message={tasks.error.message} />
           </div>
         )}
         {actionError && (

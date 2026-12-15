@@ -148,8 +148,13 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn cluster(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    let c = s.cluster_view();
+async fn cluster(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<TasksQuery>,
+) -> ApiResult<Value> {
+    // Counted for the caller: a device that just joined must not be shown a
+    // task total its own list does not contain.
+    let c = s.cluster_view_scoped(q.node_id.as_deref());
     Ok(Json(serde_json::to_value(c).map_err(|e| anyhow::anyhow!(e))?))
 }
 
@@ -406,7 +411,14 @@ async fn tasks(
     ))
 }
 
-async fn task(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn task(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<TasksQuery>,
+) -> ApiResult<Value> {
+    if !s.task_visible_to(&id, q.node_id.as_deref()) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "task not found".into()));
+    }
     match s.get_task(&id) {
         Some(t) => {
             let mut value = serde_json::to_value(t).map_err(|e| anyhow::anyhow!(e))?;
@@ -422,8 +434,14 @@ async fn task(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResu
     }
 }
 
-async fn metrics(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(serde_json::to_value(s.metrics()).map_err(|e| anyhow::anyhow!(e))?))
+async fn metrics(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<TasksQuery>,
+) -> ApiResult<Value> {
+    Ok(Json(
+        serde_json::to_value(s.metrics_scoped(q.node_id.as_deref()))
+            .map_err(|e| anyhow::anyhow!(e))?,
+    ))
 }
 
 async fn system(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
@@ -527,13 +545,35 @@ async fn llm_chat(Json(body): Json<Value>) -> ApiResult<Value> {
 struct EventQuery {
     #[serde(default)]
     since: u64,
+    /// The device asking. Task events it may not see are withheld, the same
+    /// way the task list withholds the tasks themselves.
+    #[serde(default)]
+    node_id: Option<String>,
 }
 
-async fn events_feed(Query(q): Query<EventQuery>) -> ApiResult<Value> {
+async fn events_feed(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<EventQuery>,
+) -> ApiResult<Value> {
     let bus = crate::events::bus();
+    let caller = q.node_id.as_deref();
+    // An event feed is a second way to read the ledger. Anything that names a
+    // task the caller cannot see is dropped, and so is anything older than the
+    // caller's watermark — otherwise a device that just joined receives the
+    // names, states and results of work that happened before it arrived.
+    let since = s.visible_since(caller);
+    let events: Vec<_> = bus
+        .since(q.since)
+        .into_iter()
+        .filter(|e| e.ts_ms >= since)
+        .filter(|e| match e.task_id.as_deref() {
+            Some(id) => s.task_visible_to(id, caller),
+            None => true,
+        })
+        .collect();
     Ok(Json(json!({
         "latest": bus.latest(),
-        "events": bus.since(q.since),
+        "events": events,
     })))
 }
 
@@ -659,10 +699,15 @@ async fn task_restored(
 async fn task_manifest(
     State(s): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<TasksQuery>,
 ) -> ApiResult<Value> {
     let Some(task) = s.get_task(&id) else {
         return Err(ApiError(StatusCode::NOT_FOUND, "task not found".into()));
     };
+    // A manifest names artifacts, so it is gated like the task itself.
+    if !s.task_visible_to(&id, q.node_id.as_deref()) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "task not found".into()));
+    }
     let mut outputs = Vec::new();
     for artifact in s.task_artifacts(&id) {
         if artifact.role != "out" {
@@ -718,8 +763,9 @@ async fn worker_reject(
 async fn task_artifact_list(
     State(s): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<TasksQuery>,
 ) -> ApiResult<Value> {
-    if s.get_task(&id).is_none() {
+    if !s.task_visible_to(&id, q.node_id.as_deref()) {
         return Err(ApiError(StatusCode::NOT_FOUND, "task not found".into()));
     }
     Ok(Json(json!({
@@ -731,10 +777,16 @@ async fn task_artifact_list(
 async fn task_artifact_get(
     State(s): State<Arc<AppState>>,
     Path((id, role, name)): Path<(String, String, String)>,
+    Query(q): Query<TasksQuery>,
 ) -> Response {
     if role != "in" && role != "out" {
         return ApiError(StatusCode::BAD_REQUEST, "role must be `in` or `out`".into())
             .into_response();
+    }
+    // Artifacts carry the task's payload and results, so they are hidden with
+    // it rather than served to anyone holding an id.
+    if !s.task_visible_to(&id, q.node_id.as_deref()) {
+        return ApiError(StatusCode::NOT_FOUND, "task not found".into()).into_response();
     }
     match s.artifacts.read(&id, &role, &name) {
         Ok(bytes) => (
@@ -1307,9 +1359,13 @@ mod tests {
             .put(&resp.task_id, "in", "scene.blend", b"input")
             .unwrap();
 
-        let Json(manifest) = task_manifest(State(s.clone()), Path(resp.task_id.clone()))
-            .await
-            .unwrap();
+        let Json(manifest) = task_manifest(
+            State(s.clone()),
+            Path(resp.task_id.clone()),
+            Query(TasksQuery::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(manifest["task_id"], resp.task_id);
         assert_eq!(manifest["origin_node_id"], s.local_node_id);
 

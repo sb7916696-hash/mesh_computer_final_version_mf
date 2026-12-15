@@ -964,8 +964,10 @@ export default function NetworkGatewayView({
                   1. What is observed
                 </p>
                 <p className="mt-0.5">
-                  <span className="mono">mesh-agent</span> reads CPU, memory, GPU/VRAM, battery and
-                  thermal state on this device to decide whether it has room to take work.
+                  On a desktop, <span className="mono">mesh-agent</span> reads CPU, memory,
+                  GPU/VRAM, disk, battery and thermal state to decide whether this device has room
+                  to take work. A phone browser can only report its model, Android version, RAM and
+                  battery level, so everything else is sent as unknown rather than guessed.
                 </p>
               </div>
               <div>

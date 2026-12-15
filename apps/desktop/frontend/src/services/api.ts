@@ -542,17 +542,24 @@ declare global {
   }
 }
 
+/**
+ * What this phone actually measured about itself.
+ *
+ * Everything here either comes from the Android bridge or is left at zero. The
+ * coordinator schedules on these numbers, so inventing a GPU, eight cores or a
+ * 34 °C thermal reading makes a weak phone look capable and lets it be given
+ * work it cannot hold. A field the bridge cannot report is reported as unknown
+ * (zero / empty), and the UI says which ones those are.
+ */
 export function getMobileAgentStatus(): AgentStatus {
   const bridge = typeof window !== 'undefined' ? window.MeshAndroid : undefined
   const realModel = bridge?.getDeviceModel?.()
   const realAndroidVer = bridge?.getAndroidVersion?.()
-  const realTotalRam = (bridge?.getTotalRamBytes?.() && bridge.getTotalRamBytes() > 0)
-    ? bridge.getTotalRamBytes()
-    : 8 * 1024 * 1024 * 1024
-  const realAvailRam = (bridge?.getAvailableRamBytes?.() && bridge.getAvailableRamBytes() > 0)
-    ? bridge.getAvailableRamBytes()
-    : 4 * 1024 * 1024 * 1024
-  const realBattery = bridge?.getBatteryPercent ? bridge.getBatteryPercent() : 85
+  const totalRam = bridge?.getTotalRamBytes?.() ?? 0
+  const availRam = bridge?.getAvailableRamBytes?.() ?? 0
+  const battery = bridge?.getBatteryPercent?.() ?? -1
+  const hasMemory = totalRam > 0
+  const hasBattery = battery >= 0
 
   const dName =
     typeof window !== 'undefined'
@@ -576,62 +583,60 @@ export function getMobileAgentStatus(): AgentStatus {
     control_port: 9797,
     capabilities: {
       cpu: {
-        model: realModel ? `${realModel} SoC` : 'ARM64 Mobile Processor',
-        vendor: 'ARM',
+        // The bridge does not report a core count, so none is claimed. The
+        // coordinator treats a missing count as one core rather than trusting a
+        // number this device could not measure.
+        model: realModel || 'Unreported mobile SoC',
+        vendor: '',
         architecture: 'aarch64',
-        physical_cores: 8,
-        logical_cores: 8,
-        available_millis: 1000,
-        utilization_percent: 22,
+        physical_cores: 0,
+        logical_cores: 0,
+        available_millis: 0,
+        utilization_percent: 0,
       },
       memory: {
-        total_bytes: realTotalRam,
-        available_bytes: realAvailRam,
-        used_bytes: Math.max(0, realTotalRam - realAvailRam),
-        reserved_bytes: 1024 * 1024 * 1024,
-        pressure_percent: Math.round(((realTotalRam - realAvailRam) / (realTotalRam || 1)) * 100),
+        total_bytes: totalRam,
+        available_bytes: availRam,
+        used_bytes: hasMemory ? Math.max(0, totalRam - availRam) : 0,
+        reserved_bytes: 0,
+        pressure_percent: hasMemory
+          ? Math.round(((totalRam - availRam) / (totalRam || 1)) * 100)
+          : 0,
       },
-      gpus: [
-        {
-          vendor: 'Qualcomm / ARM / Imagination',
-          model: 'Mobile 3D GPU',
-          device_id: 'gpu-mobile-1',
-          backend: 'Vulkan',
-          total_vram_bytes: 2 * 1024 * 1024 * 1024,
-          available_vram_bytes: 1.5 * 1024 * 1024 * 1024,
-          utilization_percent: 15,
-        },
-      ],
+      // No VRAM is claimed: the WebView cannot read it, and a made-up 2 GiB
+      // would make this device look able to hold GPU work.
+      gpus: [],
       storage: {
-        available_bytes: 64 * 1024 * 1024 * 1024,
-        read_mbps: 500,
-        write_mbps: 300,
+        available_bytes: 0,
+        read_mbps: 0,
+        write_mbps: 0,
       },
       network: {
-        interface_type: 'Wi-Fi / 5G',
-        link_speed_mbps: 866,
-        rtt_ms: 3,
+        interface_type: 'unknown',
+        link_speed_mbps: 0,
+        rtt_ms: 0,
         packet_loss_percent: 0,
-        estimated_throughput_mbps: 400,
+        estimated_throughput_mbps: 0,
       },
       platform: {
         os_name: 'Android',
-        os_version: realAndroidVer || '10+',
+        os_version: realAndroidVer || '',
         architecture: 'aarch64',
         hostname: dName,
       },
-      runtimes: ['v8', 'webview', 'native', 'vulkan'],
+      runtimes: ['v8', 'webview'],
       power: {
-        on_battery: realBattery >= 0,
+        on_battery: hasBattery,
         charging: false,
-        battery_percent: realBattery >= 0 ? realBattery : 88,
-        seconds_remaining: 18000,
-        source: 'battery',
+        battery_percent: battery,
+        seconds_remaining: 0,
+        source: hasBattery ? 'battery' : 'unreported',
       },
       thermal: {
-        max_temp_c: 34,
+        // Android exposes no readable die temperature to an app.
+        max_temp_c: 0,
         throttled: false,
-        source: 'battery_sensor',
+        source: 'unreported',
       },
     },
     policy: {
@@ -1110,10 +1115,15 @@ export const api = {
         browserJson<BrowseResult>(`/api/v1/stream/browse?path=${encodeURIComponent(path)}`),
     ),
 
-  coordinatorCluster: () =>
-    coordinatorCommand<ClusterView>('coordinator_cluster', {}, () =>
-      browserJson<ClusterView>('/api/v1/cluster'),
-    ),
+  coordinatorCluster: (nodeId?: string | null) => {
+    // The device's own id scopes the task count, so a late joiner's sidebar
+    // matches the list it can actually see.
+    const id = nodeId?.trim() || null
+    const query = id ? `?node_id=${encodeURIComponent(id)}` : ''
+    return coordinatorCommand<ClusterView>('coordinator_cluster', { nodeId: id }, () =>
+      browserJson<ClusterView>(`/api/v1/cluster${query}`),
+    )
+  },
 
   pairing: () =>
     coordinatorCommand<PairingCode>('coordinator_pairing', {}, () =>

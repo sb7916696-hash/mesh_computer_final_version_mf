@@ -795,8 +795,25 @@ impl AppState {
     }
 
     pub fn cluster_view(&self) -> ClusterView {
+        self.cluster_view_scoped(None)
+    }
+
+    /// The room summary as one device may see it. `task_count` follows the same
+    /// watermark as the task list, so a device that joined late is not told the
+    /// room holds more work than its own list shows.
+    pub fn cluster_view_scoped(&self, node_id: Option<&str>) -> ClusterView {
         self.refresh_cluster_counts();
         let mut view = self.cluster.read().unwrap().clone();
+        if node_id.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            let since = self.visible_since(node_id);
+            view.task_count = self
+                .tasks
+                .read()
+                .unwrap()
+                .values()
+                .filter(|t| t.created_at_ms >= since)
+                .count();
+        }
         // A dissolved room must look closed to every joined device for long
         // enough that one polling interval cannot miss it. After the window it
         // settles back to standalone, which is what the old host now is.
@@ -815,6 +832,22 @@ impl AppState {
     pub fn ledger_epoch_at(&self) -> i64 {
         self.ledger_epoch_ms
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The oldest task a caller may see: the later of the room's epoch and the
+    /// moment this device joined.
+    ///
+    /// One place computes it so the list, the counters and the single-task
+    /// reads cannot disagree. An unknown or absent device is the host, which
+    /// sees the whole room from its epoch.
+    pub fn visible_since(&self, node_id: Option<&str>) -> i64 {
+        let epoch = self.ledger_epoch_at();
+        node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| self.joined_at_for(id))
+            .map(|at| at.max(epoch))
+            .unwrap_or(epoch)
     }
 
     /// Reset the ledger to zero. Called when a room is created, so a new room
@@ -2174,13 +2207,7 @@ impl AppState {
     /// only sees tasks created at or after the moment it joined the room, and
     /// nobody sees anything from before the room's ledger epoch.
     pub fn list_tasks_scoped(&self, node_id: Option<&str>) -> Vec<TaskView> {
-        let epoch = self.ledger_epoch_at();
-        let since = node_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|id| self.joined_at_for(id))
-            .map(|at| at.max(epoch))
-            .unwrap_or(epoch);
+        let since = self.visible_since(node_id);
         let mut v: Vec<TaskView> = self
             .tasks
             .read()
@@ -2197,15 +2224,34 @@ impl AppState {
         self.tasks.read().unwrap().get(task_id).map(|t| t.view())
     }
 
+    /// Whether this caller may read this task at all.
+    ///
+    /// The list hides tasks from before a device joined and from before the
+    /// room existed, but an id is easy to keep. Without this check a device
+    /// that saw an id in an earlier session could still read the task, its
+    /// payload, its result and its artifacts by asking for it directly.
+    pub fn task_visible_to(&self, task_id: &str, node_id: Option<&str>) -> bool {
+        let tasks = self.tasks.read().unwrap();
+        match tasks.get(task_id) {
+            Some(t) => t.created_at_ms >= self.visible_since(node_id),
+            None => false,
+        }
+    }
+
     pub fn metrics(&self) -> MetricsView {
+        self.metrics_scoped(None)
+    }
+
+    /// Counters as one device may see them. The task counters follow the same
+    /// watermark as the list: a late joiner's sidebar must not claim work the
+    /// device itself cannot see.
+    pub fn metrics_scoped(&self, node_id: Option<&str>) -> MetricsView {
         let nodes = self.nodes.read().unwrap();
-        let epoch = self.ledger_epoch_at();
+        let since = self.visible_since(node_id);
         let all_tasks = self.tasks.read().unwrap();
-        // Counters describe the current room, so they follow the same ledger
-        // epoch as the task list.
         let tasks: Vec<&TaskEntry> = all_tasks
             .values()
-            .filter(|t| t.created_at_ms >= epoch)
+            .filter(|t| t.created_at_ms >= since)
             .collect();
         let online: Vec<&NodeEntry> = nodes.values().filter(|n| n.status == "online").collect();
         let avg_cpu = if online.is_empty() {

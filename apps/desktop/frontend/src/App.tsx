@@ -47,7 +47,13 @@ export default function App() {
 
   const identityFetcher = useCallback(() => api.agentIdentity(), [])
   const statusFetcher = useCallback(() => api.agentStatus(), [])
-  const clusterFetcher = useCallback(() => api.coordinatorCluster(), [])
+  const clusterFetcher = useCallback(
+    () =>
+      api.coordinatorCluster(
+        typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null,
+      ),
+    [],
+  )
   const settingsFetcher = useCallback(() => api.settings(), [])
   const sessionFetcher = useCallback(() => api.networkSession(), [])
 

@@ -270,11 +270,29 @@ impl StreamManager {
     }
 
     pub fn session(&self) -> Option<StreamSessionView> {
-        self.live
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.view.clone())
+        let mut live = self.live.lock().unwrap();
+        let session = live.as_mut()?;
+        // The encoder can die while the game keeps running, and the session
+        // view was computed once at start. Re-check it here so the card cannot
+        // say "live" for a stream nobody can connect to.
+        if session.view.state == "active" {
+            let ours_alive = session
+                .sunshine
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if !ours_alive && !sunshine_listening() {
+                session.view.state = "game_only".into();
+                let note = "The encoder stopped, so players can no longer connect. The game is \
+                            still running; stop the session or install Sunshine.";
+                session.view.warning = Some(match session.view.warning.take() {
+                    Some(existing) if existing.contains("encoder stopped") => existing,
+                    Some(existing) => format!("{existing} {note}"),
+                    None => note.to_string(),
+                });
+            }
+        }
+        Some(session.view.clone())
     }
 
     pub fn start(&self, game_id: &str, spec: &StreamClientSpec) -> Result<StreamSessionView> {
@@ -616,19 +634,22 @@ pub fn controller_layout(spec: &StreamClientSpec) -> ControllerLayout {
         controls.push(ctl("btn_b", "B", "button", "b", 0.795, 0.585, 0.075, 0.13));
         controls.push(ctl("btn_x", "X", "button", "x", 0.795, 0.735, 0.075, 0.13));
         controls.push(ctl("btn_y", "Y", "button", "y", 0.725, 0.66, 0.075, 0.13));
-        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.015, 0.02, 0.20, 0.10));
-        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.785, 0.02, 0.20, 0.10));
-        controls.push(ctl("l2", "L2", "trigger", "l2", 0.015, 0.12, 0.14, 0.08));
-        controls.push(ctl("r2", "R2", "trigger", "r2", 0.845, 0.12, 0.14, 0.08));
-        controls.push(ctl("select", "View", "system", "select", 0.415, 0.90, 0.055, 0.07));
-        controls.push(ctl("start", "Menu", "system", "start", 0.53, 0.90, 0.055, 0.07));
-        controls.push(ctl("guide", "Guide", "system", "guide", 0.475, 0.925, 0.05, 0.065));
+        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.015, 0.02, 0.20, 0.12));
+        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.785, 0.02, 0.20, 0.12));
+        controls.push(ctl("l2", "L2", "trigger", "l2", 0.015, 0.155, 0.14, 0.11));
+        controls.push(ctl("r2", "R2", "trigger", "r2", 0.845, 0.155, 0.14, 0.11));
+        controls.push(ctl("select", "View", "system", "select", 0.415, 0.88, 0.055, 0.09));
+        controls.push(ctl("start", "Menu", "system", "start", 0.53, 0.88, 0.055, 0.09));
+        controls.push(ctl("guide", "Guide", "system", "guide", 0.475, 0.915, 0.05, 0.08));
     } else {
-        // Portrait: the video keeps the top half at its natural ratio, and the
-        // controls live in a band underneath so nothing sits on the picture.
-        let video_h = (w as f32 / 16.0 * 9.0 / h as f32).clamp(0.30, 0.56);
+        // Portrait: the video keeps the top of the screen at its natural
+        // ratio, and the controls live in a band underneath so nothing sits on
+        // the picture. The floor is below the shoulder row; a higher one drew
+        // the shoulders over the video on tall viewports.
+        let video_h = (w as f32 / 16.0 * 9.0 / h as f32).clamp(0.30, 0.52);
         notes.push(format!(
-            "Portrait layout: video keeps 16:9 in the top {:.0}% of the screen.",
+            "Portrait layout: the video sits in the top {:.0}% of the screen and the controls fill \
+             the rest.",
             video_h * 100.0
         ));
         controls.push(ctl("move", "Move", "stick", "move", 0.04, 0.70, 0.26, 0.20));
@@ -638,11 +659,13 @@ pub fn controller_layout(spec: &StreamClientSpec) -> ControllerLayout {
         controls.push(ctl("btn_b", "B", "button", "b", 0.755, 0.60, 0.09, 0.075));
         controls.push(ctl("btn_x", "X", "button", "x", 0.755, 0.665, 0.09, 0.075));
         controls.push(ctl("btn_y", "Y", "button", "y", 0.665, 0.635, 0.09, 0.075));
-        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.02, 0.52, 0.24, 0.06));
-        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.74, 0.52, 0.24, 0.06));
+        controls.push(ctl("l1", "L1", "shoulder", "l1", 0.02, 0.545, 0.24, 0.06));
+        controls.push(ctl("r1", "R1", "shoulder", "r1", 0.74, 0.545, 0.24, 0.06));
         controls.push(ctl("start", "Menu", "system", "start", 0.44, 0.92, 0.12, 0.06));
 
-        let video_rect = [0.0, 0.0, 1.0, video_h];
+        let mut video_rect = [0.0, 0.0, 1.0, video_h];
+        grow_to_touch_floor(&mut controls, w, h);
+        video_rect[3] = video_h.min(controls.iter().map(|c| c.y).fold(1.0_f32, f32::min));
         return ControllerLayout {
             profile: "portrait_touch".into(),
             width: w,
@@ -650,12 +673,14 @@ pub fn controller_layout(spec: &StreamClientSpec) -> ControllerLayout {
             dpr,
             aspect_ratio: aspect,
             video_rect,
-            touch_target_px: target,
+            touch_target_px: TARGET_FLOOR_PX,
             controls,
             recommend_landscape: true,
             notes,
         };
     }
+
+    grow_to_touch_floor(&mut controls, w, h);
 
     ControllerLayout {
         profile: "landscape_touch".into(),
@@ -664,10 +689,40 @@ pub fn controller_layout(spec: &StreamClientSpec) -> ControllerLayout {
         dpr,
         aspect_ratio: aspect,
         video_rect: [0.0, 0.0, 1.0, 1.0],
-        touch_target_px: target,
+        touch_target_px: TARGET_FLOOR_PX,
         controls,
         recommend_landscape: false,
         notes,
+    }
+}
+
+/// The smallest box a finger can hit reliably, in CSS pixels.
+const TARGET_FLOOR_PX: f32 = 44.0;
+
+/// Grow each control until both of its sides are at least a finger wide.
+///
+/// The layout constants were written for one aspect ratio, so a box that is
+/// roomy on a 2400x1080 phone can be 44x25 on an 800x360 one. Reporting a
+/// "target" scalar while drawing smaller boxes is the failure this prevents:
+/// every rectangle is measured, and only the ones that are genuinely too small
+/// grow. Growth is symmetric and clamped inside the screen so no control can be
+/// pushed off the edge.
+fn grow_to_touch_floor(controls: &mut [ControlBinding], width: u32, height: u32) {
+    let w_px = width.max(1) as f32;
+    let h_px = height.max(1) as f32;
+    for c in controls.iter_mut() {
+        let need_w = TARGET_FLOOR_PX / w_px;
+        let need_h = TARGET_FLOOR_PX / h_px;
+        if c.w < need_w {
+            let centre = c.x + c.w / 2.0;
+            c.w = need_w.min(1.0);
+            c.x = (centre - c.w / 2.0).clamp(0.0, 1.0 - c.w);
+        }
+        if c.h < need_h {
+            let centre = c.y + c.h / 2.0;
+            c.h = need_h.min(1.0);
+            c.y = (centre - c.h / 2.0).clamp(0.0, 1.0 - c.h);
+        }
     }
 }
 
@@ -1052,9 +1107,53 @@ mod tests {
 
     #[test]
     fn touch_targets_stay_above_the_finger_floor() {
-        for (w, h) in [(360, 640), (1080, 2400), (1440, 3200)] {
+        // The scalar used to be asserted on its own while the rectangles were
+        // smaller than it claimed. Measure the boxes that are actually drawn.
+        for (w, h) in [
+            (800, 360),
+            (360, 640),
+            (1080, 2400),
+            (2400, 1080),
+            (1000, 1050),
+            (1440, 3200),
+        ] {
             let layout = controller_layout(&touch(w, h));
-            assert!(layout.touch_target_px >= 44.0);
+            assert!(
+                layout.touch_target_px >= 44.0,
+                "{w}x{h}: reported target is below the floor"
+            );
+            for c in &layout.controls {
+                let px_w = c.w * w as f32;
+                let px_h = c.h * h as f32;
+                assert!(
+                    px_w >= 43.5 && px_h >= 43.5,
+                    "{w}x{h}: {} is {:.1}x{:.1}px, under 44",
+                    c.id,
+                    px_w,
+                    px_h
+                );
+            }
+        }
+    }
+
+    /// A control that grows to reach the finger floor must not be pushed off
+    /// the screen, and the portrait band must stay clear of the video.
+    #[test]
+    fn grown_controls_stay_inside_the_portrait_band() {
+        let layout = controller_layout(&touch(1000, 1050));
+        assert_eq!(layout.profile, "portrait_touch");
+        let band_top = layout.video_rect[3];
+        for c in &layout.controls {
+            assert!(c.x >= 0.0 && c.y >= 0.0, "{} off the top-left", c.id);
+            assert!(c.x + c.w <= 1.001, "{} off the right", c.id);
+            assert!(c.y + c.h <= 1.001, "{} off the bottom", c.id);
+            assert!(
+                c.y >= band_top - 0.001,
+                "{} sits on the video ({} < {})",
+                c.id,
+                c.y,
+                band_top
+            );
         }
     }
 

@@ -949,8 +949,23 @@ async fn coordinator_health(state: State<'_, DesktopState>) -> Result<Reply, Str
 }
 
 #[tauri::command]
-async fn coordinator_cluster(state: State<'_, DesktopState>) -> Result<Reply, String> {
-    Ok(coordinator_call(&state, "/api/v1/cluster", None, true).await)
+async fn coordinator_cluster(
+    state: State<'_, DesktopState>,
+    node_id: Option<String>,
+) -> Result<Reply, String> {
+    // A joined device asks for its own view so the task count matches the list
+    // it is allowed to see.
+    let path = match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let safe: String = id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            format!("/api/v1/cluster?node_id={safe}")
+        }
+        None => "/api/v1/cluster".to_string(),
+    };
+    Ok(coordinator_call(&state, &path, None, true).await)
 }
 
 #[tauri::command]

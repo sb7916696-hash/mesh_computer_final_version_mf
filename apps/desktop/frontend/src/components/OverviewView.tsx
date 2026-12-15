@@ -49,7 +49,7 @@ export default function OverviewView({
 }) {
   const statusFetcher = useCallback(() => api.agentStatus(), [])
   const tasksFetcher = useCallback(() => api.agentTasks(), [])
-  const coordinatorFetcher = useCallback(() => api.coordinatorTasks(), [])
+  const coordinatorFetcher = useCallback(() => api.coordinatorTasks(nodeId), [nodeId])
   const sessionFetcher = useCallback(() => api.networkSession(), [])
   const hostIpFetcher = useCallback(() => api.hostIp(), [])
   const hostIpsFetcher = useCallback(() => api.hostIps(), [])
