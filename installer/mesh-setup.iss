@@ -3,7 +3,7 @@
 ; Supported OS: Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 (x64)
 
 #define MyAppName "Mesh-Compute"
-#define MyAppVersion "2.0.6"
+#define MyAppVersion "2.0.7"
 #define MyAppPublisher "Mesh-Compute Project"
 #define MyAppURL "https://github.com/mesh-compute/mesh-compute"
 #define MyAppExeName "mesh-desktop.exe"
@@ -22,7 +22,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir={#SourceDir}\installer\dist
-OutputBaseFilename=MeshComputeSetup-v2.0.6
+OutputBaseFilename=MeshComputeSetup-v2.0.7
 SetupIconFile={#SourceDir}\apps\desktop\src-tauri\icons\icon.ico
 Compression=lzma2/fast
 SolidCompression=yes
@@ -41,6 +41,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add Mesh-Compute CLI to System PATH (recommended)"; GroupDescription: "System Integration:"; Flags: checkedonce
+Name: "installmoonlight"; Description: "Install the Moonlight player on this PC (lets this desktop play games from other Mesh-Compute hosts)"; GroupDescription: "Players:"; Flags: checkedonce
 
 [Dirs]
 ; Application data directories
@@ -50,6 +51,10 @@ Name: "{commonappdata}\MeshCompute\logs"; Permissions: users-full
 Name: "{commonappdata}\MeshCompute\workspaces"; Permissions: users-full
 Name: "{app}\config"; Permissions: users-full
 Name: "{app}\workloads"; Permissions: users-full
+; Sunshine writes its own config (credentials, apps.json, sunshine.conf) into
+; `config` beside its executable. It runs as the logged-in user, not as admin,
+; so that folder must stay writable after setup elevates.
+Name: "{app}\sunshine\config"; Permissions: users-full
 
 [Files]
 ; Core binaries. Tauri links WebView2Loader statically on x64, so no loader
@@ -74,6 +79,24 @@ Source: "{#SourceDir}\config\agent.toml"; DestDir: "{app}\config"; Flags: ignore
 Source: "{#SourceDir}\config\default.toml"; DestDir: "{app}\config"; Flags: ignoreversion
 Source: "{#SourceDir}\installer\register-permissions.ps1"; DestDir: "{app}\config"; Flags: ignoreversion
 
+; Stream host: the official Sunshine x64 portable build, placed beside the
+; daemon as `{app}\sunshine`. Mesh-Compute starts and stops it on demand (it
+; is not installed as a service); the daemon looks for this copy first.
+Source: "{#SourceDir}\installer\redist\sunshine\*"; DestDir: "{app}\sunshine"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; llama.cpp runtime (llama-server + ggml-rpc-server) used by the LLM harness
+; and the layer-split path; the daemon finds it in `{app}\llama.cpp`.
+Source: "{#SourceDir}\installer\redist\llama.cpp\*"; DestDir: "{app}\llama.cpp"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; Players for phones and tablets: the Mesh-Compute mobile app and Moonlight.
+; Copy either APK to the device and open it to install. Moonlight carries
+; 32-bit (armeabi-v7a) native code, so older phones work as players.
+Source: "{#SourceDir}\installer\redist\android\*"; DestDir: "{app}\mobile"; Flags: ignoreversion
+
+; Moonlight player installer for Windows; run from [Run] unless deselected in
+; the Players task above.
+Source: "{#SourceDir}\installer\redist\windows\MoonlightSetup-6.2.0.exe"; DestDir: "{app}\redist"; DestName: "MoonlightSetup.exe"; Flags: ignoreversion
+
 ; Workloads and Test Suite
 Source: "{#SourceDir}\workloads\*"; DestDir: "{app}\workloads"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -81,6 +104,7 @@ Source: "{#SourceDir}\workloads\*"; DestDir: "{app}\workloads"; Flags: ignorever
 ; Start Menu Shortcuts
 Name: "{group}\{#MyAppName}"; Filename: "{app}\mesh-desktop.exe"; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Distributed Cluster Control Plane"
 Name: "{group}\Mesh-Compute CLI"; Filename: "cmd.exe"; Parameters: "/K ""{app}\mesh.exe --help"""; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Command Line Interface"
+Name: "{group}\Phone && tablet player apps"; Filename: "{app}\mobile"; Comment: "Folder with the Mesh-Compute and Moonlight APKs for phones and tablets"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 ; Desktop Shortcut (Direct native GUI launch - No console windows, no tabs)
@@ -109,10 +133,16 @@ Filename: "{app}\redist\WebView2Setup.exe"; Parameters: "/silent /install"; \
     Flags: runhidden waituntilterminated; Check: not WebView2RuntimeInstalled
 ; Configure every Windows Firewall rule once, as Administrator, during setup:
 ; coordinator, gRPC, discovery, the local LLM API, the llama.cpp RPC range that
-; a layer split needs (TCP 50052-50064), and the app/llama.cpp binaries. Doing it
-; here means the first launch from the Start menu is already reachable; the app
-; re-checks at start-up and re-asks if anything is missing.
+; a layer split needs (TCP 50052-50064), Sunshine's stream ports 47984/47989/
+; 47990/48010 + UDP 47998-48000/48002/48010 (plus a program rule for the bundled
+; sunshine.exe), and the app/llama.cpp binaries. Doing it here means the first
+; launch from the Start menu is already reachable; the app re-checks at start-up
+; and re-asks if anything is missing.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated
+; Install the Moonlight player for Windows when the Players task is kept.
+; The bundle is WiX Burn, which accepts /quiet, and brings its own VC++
+; runtime payload if the machine lacks one.
+Filename: "{app}\redist\MoonlightSetup.exe"; Parameters: "/quiet"; StatusMsg: "Installing the Moonlight player for Windows..."; Flags: runhidden waituntilterminated; Tasks: installmoonlight
 ; Launch Mesh-Compute GUI cleanly at the end of setup
 Filename: "{app}\mesh-desktop.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
@@ -204,6 +234,9 @@ begin
     Exec('taskkill.exe', '/F /IM mesh-agent.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/F /IM mesh-launch.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/F /IM mesh-desktop.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // Stop only the Sunshine copy this installer placed. A Sunshine the user
+    // installed elsewhere (or is running by hand) is not ours to kill.
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Get-Process sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + ExpandConstant('{app}') + '\sunshine\sunshine.exe'' } | Stop-Process -Force"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{app}\config\register-permissions.ps1') + '" -Uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RemoveManagedIfeoKeys;
   end;

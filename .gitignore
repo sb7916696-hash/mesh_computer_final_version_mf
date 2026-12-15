@@ -27,6 +27,8 @@ coverage/
 
 # Windows installers & compiled binaries
 /installer/dist/
+# Third-party packages staged for the installer (see installer/prepare-redist.ps1)
+/installer/redist/
 *.exe
 *.dll
 *.pdb

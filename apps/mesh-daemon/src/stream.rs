@@ -931,17 +931,35 @@ fn sunshine_command(path: &Path) -> Command {
 }
 
 fn find_sunshine() -> Option<PathBuf> {
-    let mut known = vec![
-        PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Sunshine\sunshine.exe"),
-    ];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        known.push(PathBuf::from(local).join("Sunshine").join("sunshine.exe"));
-    }
-    if let Some(found) = known.into_iter().find(|p| p.is_file()) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(found) = sunshine_candidates(exe_dir.as_deref(), local.as_deref())
+        .into_iter()
+        .find(|p| p.is_file())
+    {
         return Some(found);
     }
     which("sunshine")
+}
+
+/// Every place a Sunshine install can live, in the order Mesh-Compute trusts
+/// them. The Windows installer puts its bundled copy beside the daemon
+/// (`{app}\sunshine`), so an install made by MeshComputeSetup never depends on
+/// a separately downloaded Sunshine. A system-wide or per-user Sunshine is the
+/// fallback for machines set up by hand.
+fn sunshine_candidates(exe_dir: Option<&Path>, local_appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut known = Vec::new();
+    if let Some(dir) = exe_dir {
+        known.push(dir.join("sunshine").join("sunshine.exe"));
+    }
+    known.push(PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"));
+    known.push(PathBuf::from(r"C:\Program Files (x86)\Sunshine\sunshine.exe"));
+    if let Some(local) = local_appdata {
+        known.push(local.join("Sunshine").join("sunshine.exe"));
+    }
+    known
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -1325,6 +1343,23 @@ mod tests {
             cmd.get_current_dir(),
             Some(Path::new(r"C:\Program Files\Sunshine"))
         );
+    }
+
+    /// The installer's bundled copy (`{app}\sunshine`) must be the first place
+    /// the daemon looks, ahead of any hand-installed Sunshine. Otherwise an
+    /// older per-user copy could shadow the version MeshComputeSetup shipped.
+    #[test]
+    fn bundled_sunshine_beside_the_daemon_is_preferred() {
+        let app = Path::new(r"C:\Program Files\Mesh-Compute");
+        let local = Path::new(r"C:\Users\someone\AppData\Local");
+        let candidates = sunshine_candidates(Some(app), Some(local));
+        assert_eq!(
+            candidates.first().unwrap(),
+            &app.join("sunshine").join("sunshine.exe")
+        );
+        assert!(candidates.contains(&local.join("Sunshine").join("sunshine.exe")));
+        assert!(candidates
+            .contains(&PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe")));
     }
 
     #[test]

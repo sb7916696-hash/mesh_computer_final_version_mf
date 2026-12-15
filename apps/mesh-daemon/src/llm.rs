@@ -577,6 +577,24 @@ pub async fn sync_harness(cfg: &LlmConfig) -> (bool, String) {
 /// Locate a `llama.cpp` executable (`llama-server.exe` or `llama-completion.exe`)
 /// from PATH or common WinGet / install locations.
 pub fn find_llama_binary(exe_name: &str) -> Option<PathBuf> {
+    // Beside the mesh binaries first: the Windows installer ships the
+    // llama.cpp runtime in `{app}\llama.cpp`, so a machine that installed
+    // Mesh-Compute has a server even without a separate llama.cpp install.
+    // `rpc_device` resolves `ggml-rpc-server` the same way.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for dir in [
+                parent.to_path_buf(),
+                parent.join("llama.cpp"),
+                parent.join("llama"),
+            ] {
+                let cand = dir.join(exe_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let cand = dir.join(exe_name);

@@ -103,6 +103,7 @@ $ports = @(
 # Sunshine itself, wherever it is installed (per-machine or per-user). A program
 # rule keeps working if the user moves Sunshine's ports in its Web UI.
 $sunshineCandidates = @(
+    (Join-Path $InstallDir "sunshine\sunshine.exe"),
     "C:\Program Files\Sunshine\sunshine.exe",
     "C:\Program Files (x86)\Sunshine\sunshine.exe",
     (Join-Path $env:LOCALAPPDATA "Sunshine\sunshine.exe")
