@@ -28,6 +28,11 @@ use std::time::Duration;
 /// 47989 is the one a player types in.
 pub const STREAM_PORT: u16 = 47989;
 
+/// Shown while Sunshine is running but has not opened its ports yet. On a cold
+/// start it probes every encoder and can take about half a minute.
+const SUNSHINE_STARTING_NOTE: &str = "Sunshine is starting up. It usually begins listening \
+     within a minute; players can connect once the stream port answers.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameEntry {
     pub id: String,
@@ -281,7 +286,8 @@ impl StreamManager {
                 .as_mut()
                 .map(|c| matches!(c.try_wait(), Ok(None)))
                 .unwrap_or(false);
-            if !ours_alive && !sunshine_listening() {
+            let listening = sunshine_listening();
+            if !ours_alive && !listening {
                 session.view.state = "game_only".into();
                 let note = "The encoder stopped, so players can no longer connect. The game is \
                             still running; stop the session or install Sunshine.";
@@ -289,6 +295,27 @@ impl StreamManager {
                     Some(existing) if existing.contains("encoder stopped") => existing,
                     Some(existing) => format!("{existing} {note}"),
                     None => note.to_string(),
+                });
+            } else if listening {
+                // The port answers now, so the "starting up" note is no longer
+                // true. Clear only that note; anything else stays.
+                if session.view.warning.as_deref() == Some(SUNSHINE_STARTING_NOTE) {
+                    session.view.warning = None;
+                }
+            } else if ours_alive
+                && !session
+                    .view
+                    .warning
+                    .as_deref()
+                    .map(|w| w.contains("Sunshine is starting up"))
+                    .unwrap_or(false)
+            {
+                // Sunshine is running but its ports are not open yet. Saying
+                // "active" with no explanation makes a refused Moonlight
+                // connection look like a broken room.
+                session.view.warning = Some(match session.view.warning.take() {
+                    Some(existing) => format!("{existing} {SUNSHINE_STARTING_NOTE}"),
+                    None => SUNSHINE_STARTING_NOTE.to_string(),
                 });
             }
         }
@@ -343,30 +370,37 @@ impl StreamManager {
             .with_context(|| format!("could not start {}", exe.display()))?;
 
         let sunshine_path = find_sunshine();
-        let sunshine_child = sunshine_path.as_ref().and_then(|p| {
-            match Command::new(p)
-                .arg("--quiet")
-                .spawn()
-            {
+        // A Sunshine the user already runs is left alone: starting a second
+        // copy only fights over the ports, and stopping this session must not
+        // kill an instance Mesh-Compute did not start.
+        let sunshine_child = if sunshine_listening() {
+            None
+        } else {
+            sunshine_path.as_ref().and_then(|p| match sunshine_command(p).spawn() {
                 Ok(child) => Some(child),
                 Err(e) => {
                     tracing::warn!(error = %e, "could not start sunshine");
                     None
                 }
-            }
-        });
+            })
+        };
 
-        let sunshine_active = sunshine_child.is_some() || sunshine_listening();
+        let already_listening = sunshine_listening();
+        let sunshine_active = sunshine_child.is_some() || already_listening;
         let state = if sunshine_active { "active" } else { "game_only" };
-        let warning = if sunshine_active {
-            None
-        } else {
+        let warning = if !sunshine_active {
             Some(
                 "The game is running, but no encoder is listening. Install Sunshine on this \
                  machine to capture and stream it; Moonlight on the player's device then \
                  connects to the address below."
                     .to_string(),
             )
+        } else if sunshine_child.is_some() && !already_listening {
+            // The process is up but its ports are not open yet; Sunshine on a
+            // cold start spends a while probing encoders before it listens.
+            Some(SUNSHINE_STARTING_NOTE.to_string())
+        } else {
+            None
         };
 
         let (width, height, fps, bitrate) = encode_plan(spec);
@@ -785,7 +819,11 @@ pub fn probe() -> StreamProbe {
         "720p30 needs about 10 Mbps on the LAN; 1080p60 needs about 25 Mbps.".into(),
     );
     if sunshine_installed && !sunshine_running {
-        notes.push("Sunshine is installed but not listening yet. Starting a game starts it.".into());
+        notes.push(
+            "Sunshine is installed but not listening yet. Starting a game starts it; it can \
+             take about half a minute before players can connect."
+                .into(),
+        );
     }
     if let Some(enc) = encoders.first() {
         notes.push(format!("Preferred encoder: {enc}."));
@@ -873,6 +911,25 @@ fn kill_tree(child: &mut Child) -> bool {
     ended
 }
 
+/// Build the command that starts Sunshine.
+///
+/// Two things are load-bearing and easy to get wrong:
+///
+///   * Sunshine resolves `assets/` relative to its working directory. The
+///     daemon's working directory is wherever the app happened to be started,
+///     so without `current_dir` Sunshine exits with "cannot copy file:
+///     assets/apps.json" and no encoder ever listens.
+///   * Sunshine has no `--quiet` option; its command parser treats an unknown
+///     flag as a command and exits with "Unknown command: quiet". It is a tray
+///     app, so no console window appears anyway.
+fn sunshine_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    if let Some(dir) = path.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 fn find_sunshine() -> Option<PathBuf> {
     let mut known = vec![
         PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"),
@@ -908,8 +965,8 @@ fn sunshine_listening() -> bool {
 }
 
 fn detect_gpu() -> (String, Vec<String>) {
-    let mut model = String::new();
-    let mut encoders = Vec::new();
+    let mut adapters: Vec<String> = Vec::new();
+    let mut encoders: Vec<String> = Vec::new();
     if let Ok(output) = Command::new("nvidia-smi")
         .args(["--query-gpu=name", "--format=csv,noheader"])
         .output()
@@ -917,12 +974,18 @@ fn detect_gpu() -> (String, Vec<String>) {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
             if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-                model = first.to_string();
+                adapters.push(first.to_string());
                 encoders.push("nvenc".to_string());
             }
         }
     }
-    let lower = model.to_lowercase();
+    // `nvidia-smi` only answers on NVIDIA machines. Without a second source an
+    // Intel-only laptop reported no GPU at all and claimed "software" while
+    // Quick Sync was available and Sunshine was already using it.
+    if adapters.is_empty() {
+        adapters = display_adapters();
+    }
+    let lower = adapters.join(" ").to_lowercase();
     if lower.contains("intel") && !encoders.iter().any(|e| e.as_str() == "qsv") {
         encoders.push("qsv".to_string());
     }
@@ -935,7 +998,42 @@ fn detect_gpu() -> (String, Vec<String>) {
     if encoders.is_empty() {
         encoders.push("software".to_string());
     }
+    let model = adapters.into_iter().next().unwrap_or_default();
     (model, encoders)
+}
+
+/// Display adapter names from the Windows device-class registry key.
+///
+/// `reg query` is used rather than WMI because it answers in about 50 ms and
+/// does not start a PowerShell process on every probe.
+fn display_adapters() -> Vec<String> {
+    let mut names = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        const CLASS_KEY: &str =
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        if let Ok(output) = Command::new("reg")
+            .args(["query", CLASS_KEY, "/s", "/v", "DriverDesc"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let Some((_, after_key)) = line.split_once("DriverDesc") else {
+                        continue;
+                    };
+                    let Some((_, value)) = after_key.split_once("REG_SZ") else {
+                        continue;
+                    };
+                    let name = value.trim();
+                    if !name.is_empty() && !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 fn lan_address() -> String {
@@ -1212,6 +1310,21 @@ mod tests {
             assert!(!p.ready, "a player-only device is never ready to host");
             assert!(p.blockers.iter().any(|b| b.contains("not start one")));
         }
+    }
+
+    /// Sunshine is launched from its own folder and with no flags. Both are
+    /// facts about the encoder: it resolves `assets/` relative to the working
+    /// directory, and `--quiet` is a fatal unknown command.
+    #[test]
+    fn sunshine_starts_from_its_own_folder_without_flags() {
+        let exe = PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe");
+        let cmd = sunshine_command(&exe);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        assert_eq!(cmd.get_args().count(), 0, "Sunshine has no --quiet flag");
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(Path::new(r"C:\Program Files\Sunshine"))
+        );
     }
 
     #[test]

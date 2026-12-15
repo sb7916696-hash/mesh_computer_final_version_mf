@@ -2327,6 +2327,18 @@ fn mesh_firewall_ports() -> Vec<(&'static str, &'static str)> {
         ("TCP", "11434"),
         ("UDP", "50000"),
         ("TCP", "50052-50064"),
+        // "Stream with mesh": Moonlight players on other devices reach
+        // Sunshine's ports on the host. Without them a stream is refused before
+        // Sunshine ever sees the request.
+        ("TCP", "47984"),
+        ("TCP", "47989"),
+        ("TCP", "47990"),
+        ("TCP", "48010"),
+        ("UDP", "47998"),
+        ("UDP", "47999"),
+        ("UDP", "48000"),
+        ("UDP", "48002"),
+        ("UDP", "48010"),
     ]
 }
 

@@ -18,6 +18,16 @@ $KnownRuleNames = @(
     "Mesh-Compute LLM API TCP 11434",
     "Mesh-Compute RPC TCP 50052-50064",
     "Mesh-Compute Discovery UDP 50000",
+    "Mesh-Compute Stream TCP 47984",
+    "Mesh-Compute Stream TCP 47989",
+    "Mesh-Compute Stream TCP 47990",
+    "Mesh-Compute Stream TCP 48010",
+    "Mesh-Compute Stream UDP 47998",
+    "Mesh-Compute Stream UDP 47999",
+    "Mesh-Compute Stream UDP 48000",
+    "Mesh-Compute Stream UDP 48002",
+    "Mesh-Compute Stream UDP 48010",
+    "Mesh-Compute Sunshine App",
     "Mesh-Compute Desktop App",
     "Mesh-Compute Daemon App",
     "Mesh-Compute Agent App",
@@ -75,7 +85,43 @@ $ports = @(
     # it: the rpc device listens, the inbound connection is dropped, and the
     # split fails after loading the whole model.
     @{ Name = "Mesh-Compute RPC TCP 50052-50064";   Protocol = "TCP"; Port = "50052-50064" }
+    # "Stream with mesh": Moonlight players on other devices connect to Sunshine
+    # on the host. Without these rules the stream is refused before Sunshine
+    # ever sees the request. Sunshine's documented defaults are TCP 47984,
+    # 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010.
+    @{ Name = "Mesh-Compute Stream TCP 47984";     Protocol = "TCP"; Port = "47984" },
+    @{ Name = "Mesh-Compute Stream TCP 47989";     Protocol = "TCP"; Port = "47989" },
+    @{ Name = "Mesh-Compute Stream TCP 47990";     Protocol = "TCP"; Port = "47990" },
+    @{ Name = "Mesh-Compute Stream TCP 48010";     Protocol = "TCP"; Port = "48010" },
+    @{ Name = "Mesh-Compute Stream UDP 47998";     Protocol = "UDP"; Port = "47998" },
+    @{ Name = "Mesh-Compute Stream UDP 47999";     Protocol = "UDP"; Port = "47999" },
+    @{ Name = "Mesh-Compute Stream UDP 48000";     Protocol = "UDP"; Port = "48000" },
+    @{ Name = "Mesh-Compute Stream UDP 48002";     Protocol = "UDP"; Port = "48002" },
+    @{ Name = "Mesh-Compute Stream UDP 48010";     Protocol = "UDP"; Port = "48010" }
 )
+
+# Sunshine itself, wherever it is installed (per-machine or per-user). A program
+# rule keeps working if the user moves Sunshine's ports in its Web UI.
+$sunshineCandidates = @(
+    "C:\Program Files\Sunshine\sunshine.exe",
+    "C:\Program Files (x86)\Sunshine\sunshine.exe",
+    (Join-Path $env:LOCALAPPDATA "Sunshine\sunshine.exe")
+)
+foreach ($sx in $sunshineCandidates) {
+    if (Test-Path -LiteralPath $sx) {
+        $rule = "Mesh-Compute Sunshine App"
+        & netsh.exe advfirewall firewall delete rule ("name=" + $rule) | Out-Null
+        foreach ($dir in @("in", "out")) {
+            & netsh.exe advfirewall firewall add rule `
+                ("name=" + $rule) `
+                ("dir=" + $dir) `
+                action=allow `
+                ("program=" + $sx) `
+                profile=any `
+                enable=yes | Out-Null
+        }
+    }
+}
 
 foreach ($p in $ports) {
     # Delete once, before adding either direction. Deleting inside the loop
