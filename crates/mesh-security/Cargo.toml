@@ -1,0 +1,15 @@
+[package]
+name = "mesh-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+chrono = { workspace = true }

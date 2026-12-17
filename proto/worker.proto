@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package meshcompute.worker;
+
+import "common.proto";
+
+service WorkerService {
+    rpc Register(RegisterRequest) returns (RegisterResponse);
+    rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+    rpc ReportCapabilities(CapabilitiesRequest) returns (CapabilitiesResponse);
+    rpc AssignTask(AssignTaskRequest) returns (AssignTaskResponse);
+}
+
+message RegisterRequest {
+    meshcompute.common.NodeId node_id = 1;
+    meshcompute.common.ClusterId cluster_id = 2;
+    string display_name = 3;
+    meshcompute.common.NodeRole role = 4;
+    string os_name = 5;
+    string os_version = 6;
+    string architecture = 7;
+    string hostname = 8;
+    string public_key = 9;
+}
+
+message RegisterResponse {
+    bool accepted = 1;
+    string reason = 2;
+    int64 lease_duration_ms = 3;
+}
+
+message HeartbeatRequest {
+    meshcompute.common.NodeId node_id = 1;
+    int64 sent_at_ms = 2;
+    float rtt_ms = 3;
+}
+
+message HeartbeatResponse {
+    bool ok = 1;
+    int64 server_time_ms = 2;
+}
+
+message CapabilitiesRequest {
+    meshcompute.common.NodeId node_id = 1;
+    string capabilities_json = 2;
+}
+
+message CapabilitiesResponse {
+    bool ok = 1;
+}
+
+message AssignTaskRequest {
+    meshcompute.common.TaskId task_id = 1;
+    string workload_type = 2;
+    string execution_mode = 3;
+    string requirements_json = 4;
+    string input_manifest_json = 5;
+}
+
+message AssignTaskResponse {
+    bool accepted = 1;
+    string reason = 2;
+}

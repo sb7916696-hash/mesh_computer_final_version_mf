@@ -1,0 +1,112 @@
+# Mesh-Compute resident agent — EXAMPLE CONFIGURATION
+#
+# ---------------------------------------------------------------------------
+# This file is documentation, not the file the agent reads.
+# ---------------------------------------------------------------------------
+# The agent reads and writes `<data_dir>/agent.json` (JSON) and creates it with
+# defaults on first start. Keep one format for read and write so a hand-edited
+# file cannot drift into a dialect the agent cannot round-trip.
+#
+# To use these values, either:
+#   1. copy the JSON block at the bottom of this file to `<data_dir>/agent.json`,
+#      replacing the existing file, or
+#   2. treat this file as a reference and edit `<data_dir>/agent.json` directly.
+#
+# `mesh-agent --print-config` prints the effective configuration as JSON.
+#
+# Precedence, lowest to highest: `<data_dir>/agent.json`, then the environment
+# (`MESH_AGENT_DATA_DIR`, `MESH_COORDINATOR`), then the CLI flags
+# (`--coordinator`, `--data-dir`, `--name`, `--control-port`, `--no-donation`,
+# `--no-worker-loop`). Flags are NOT persisted: a one-off `--no-donation` does
+# not silently disable donation on the next start.
+# ---------------------------------------------------------------------------
+
+# Room coordinator this agent registers with. Omit (null) for standalone mode:
+# local tasks still run, and `offload` admission decisions are reported as
+# "offload unavailable".
+coordinator_url = "http://192.168.1.10:8080"
+
+# Shown to other devices in the dashboard.
+display_name = "Studio-PC"
+
+# Loopback control port used by `mesh run` and the desktop shell. Never 0: the
+# control API must be findable without a discovery round-trip, and it only ever
+# binds to 127.0.0.1.
+control_port = 9797
+
+# Accept workloads from other devices (subject to [donation]).
+accept_remote_work = true
+
+# Pull remote work even when a coordinator is configured. `--no-worker-loop`
+# turns this off for one run.
+run_worker_loop = true
+
+# ---------------------------------------------------------------------------
+# [policy] — what this origin admits to run on its OWN hardware.
+# Reserves are absolute guarantees for the person using the machine.
+# Mirrors mesh_types::AdmissionPolicy.
+# ---------------------------------------------------------------------------
+[policy]
+reserve_cpu_percent = 25.0          # of all logical cores
+reserve_memory_bytes = 2147483648   # 2 GiB
+reserve_vram_bytes = 536870912      # 512 MiB
+reserve_storage_bytes = 5368709120  # 5 GiB
+max_concurrent_tasks = 1
+min_speedup = 0.15                  # 15% predicted gain before offloading
+min_battery_percent = 30.0
+allow_on_battery = true
+max_thermal_c = 85.0
+allow_when_throttled = false
+
+# ---------------------------------------------------------------------------
+# [donation] — what this device gives to OTHER origins. Stricter than [policy].
+# Mirrors mesh_types::DonationPolicy. Checked before the worker loop starts and
+# on every capability snapshot it uses.
+# ---------------------------------------------------------------------------
+[donation]
+enabled = true
+reserve_cpu_percent = 40.0
+reserve_memory_bytes = 2147483648   # 2 GiB
+max_concurrent_tasks = 1
+min_battery_percent = 60.0
+allow_on_battery = false
+max_thermal_c = 80.0
+allow_when_throttled = false
+
+# ---------------------------------------------------------------------------
+# JSON equivalent — this is the shape of `<data_dir>/agent.json`.
+# ---------------------------------------------------------------------------
+# {
+#   "coordinator_url": "http://192.168.1.10:8080",
+#   "display_name": "Studio-PC",
+#   "control_port": 9797,
+#   "accept_remote_work": true,
+#   "run_worker_loop": true,
+#   "policy": {
+#     "reserve_cpu_percent": 25.0,
+#     "reserve_memory_bytes": 2147483648,
+#     "reserve_vram_bytes": 536870912,
+#     "reserve_storage_bytes": 5368709120,
+#     "max_concurrent_tasks": 1,
+#     "min_speedup": 0.15,
+#     "min_battery_percent": 30.0,
+#     "allow_on_battery": true,
+#     "max_thermal_c": 85.0,
+#     "allow_when_throttled": false
+#   },
+#   "donation": {
+#     "enabled": true,
+#     "reserve_cpu_percent": 40.0,
+#     "reserve_memory_bytes": 2147483648,
+#     "max_concurrent_tasks": 1,
+#     "min_battery_percent": 60.0,
+#     "allow_on_battery": false,
+#     "max_thermal_c": 80.0,
+#     "allow_when_throttled": false
+#   }
+# }
+#
+# `data_dir` is intentionally absent from the persisted file: it is what selects
+# the file, so storing it would let a relocated directory contradict its own
+# contents. Set it with `--data-dir` or `MESH_AGENT_DATA_DIR`; the default is
+# `%USERPROFILE%\.mesh` (Windows) or `$HOME/.mesh` elsewhere.

@@ -1,0 +1,31 @@
+[package]
+name = "mesh-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mesh_desktop_lib"
+crate-type = ["staticlib", "rlib"]
+
+# Production builds embed `frontend/dist` through this feature. Without it the
+# binary points at the Vite dev server and shows ERR_CONNECTION_REFUSED.
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+# The shell is a dashboard only: it talks to the coordinator over HTTP and to
+# the local `mesh-agent` over loopback. It intentionally does not depend on the
+# daemon, discovery, telemetry or config crates, so it can never host a network
+# or act as a worker.
+tauri = { workspace = true, features = ["tray-icon"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+socket2 = "0.5"
+mesh-discovery = { path = "../../../crates/mesh-discovery" }

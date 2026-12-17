@@ -1,0 +1,58 @@
+[package]
+name = "mesh-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mesh_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mesh-agent"
+path = "src/main.rs"
+
+[dependencies]
+mesh-types = { path = "../../crates/mesh-types" }
+mesh-config = { path = "../../crates/mesh-config" }
+mesh-telemetry = { path = "../../crates/mesh-telemetry" }
+mesh-algorithms = { path = "../../crates/mesh-algorithms" }
+mesh-runtime-native = { path = "../../crates/mesh-runtime-native" }
+mesh-transfer = { path = "../../crates/mesh-transfer" }
+mesh-platform = { path = "../../crates/mesh-platform" }
+mesh-notifications = { path = "../../crates/mesh-notifications" }
+mesh-winplat = { path = "../../crates/mesh-winplat" }
+mesh-classifier = { path = "../../crates/mesh-classifier" }
+mesh-profile = { path = "../../crates/mesh-profile" }
+mesh-cas = { path = "../../crates/mesh-cas" }
+mesh-net = { path = "../../crates/mesh-net" }
+mesh-llm = { path = "../../crates/mesh-llm" }
+mesh-stream = { path = "../../crates/mesh-stream" }
+# The daemon library already owns the worker loop, artifact staging and the
+# transfer helpers. The agent composes them instead of forking a second copy.
+mesh-daemon = { path = "../mesh-daemon" }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = "0.10"
+sysinfo = { workspace = true }
+
+[features]
+# Enables `mesh_algorithms::admission::AdmissionEngine`, owned by the
+# mesh-algorithms workstream. Off by default because this crate must build
+# before that module lands; `control::decide` keeps the engine call behind this
+# feature with a policy-identical local check as the fallback. Turning it on
+# swaps the implementation, not the call site.
+admission-engine = []

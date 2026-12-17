@@ -1,0 +1,87 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Node.js / Frontend / JS build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+.vite/
+
+# Android / Gradle / APK build artifacts & signing keys
+.gradle/
+/apps/android/build/
+/apps/android/app/build/
+/apps/android/local.properties
+*.iml
+/.idea/
+/apps/android-build/build/
+/apps/android-build/assets/web/
+*.apk
+*.ap_
+*.idsig
+*.dex
+*.keystore
+*.jks
+
+# Windows installers & compiled binaries
+/installer/dist/
+# Third-party packages staged for the installer (see installer/prepare-redist.ps1)
+/installer/redist/
+*.exe
+*.dll
+*.pdb
+*.msi
+
+# Runtime databases, logs, secrets & local state
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.log
+logs/
+/artifacts/
+.env*
+!.env.example
+!.env.sample
+*.enc
+vault.enc
+.mesh/
+.harness/
+.worktrees/
+checkpoints/
+ecommerce-demo/
+.opencode/
+
+# Test files, benchmarks, fixtures & test harnesses
+/tests/
+/benches/
+**/tests/
+**/benches/
+**/fixtures/
+**/test-support/
+/workloads/test-*.ps1
+*.test.ts
+*.test.tsx
+*.test.js
+*.test.mjs
+*.spec.ts
+*.spec.tsx
+*.spec.js
+vitest.config*.ts
+
+# Python & OS junk
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Personal data imports (student records) - never commit
+students_bulk_upload.csv
+students_*.csv
+
+# Embedded Python runtime cache (installer temp files, 10s of MB)
+Python/_cache/

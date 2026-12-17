@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Core events and window APIs for the dashboard window.","local":true,"windows":["main"],"permissions":["core:default"]}}

@@ -1,0 +1,156 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/mesh-daemon",
+    "apps/mesh-agent",
+    "apps/mesh-cli",
+    "apps/mesh-launch",
+    "apps/desktop/src-tauri",
+    "crates/mesh-types",
+    "crates/mesh-proto",
+    "crates/mesh-core",
+    "crates/mesh-config",
+    "crates/mesh-security",
+    "crates/mesh-discovery",
+    "crates/mesh-network",
+    "crates/mesh-transfer",
+    "crates/mesh-store",
+    "crates/mesh-telemetry",
+    "crates/mesh-scheduler",
+    "crates/mesh-runtime-api",
+    "crates/mesh-runtime-native",
+    "crates/mesh-runtime-python",
+    "crates/mesh-runtime-llm",
+    "crates/mesh-runtime-distributed-llm",
+    "crates/mesh-runtime-render",
+    "crates/mesh-runtime-streaming",
+    "crates/mesh-runtime-wasm",
+    "crates/mesh-notifications",
+    "crates/mesh-ipc",
+    "crates/mesh-platform",
+    "crates/mesh-algorithms",
+    "crates/mesh-winplat",
+    "crates/mesh-classifier",
+    "crates/mesh-profile",
+    "crates/mesh-cas",
+    "crates/mesh-net",
+    "crates/mesh-exec",
+    "crates/mesh-adapters",
+    "crates/mesh-llm",
+    "crates/mesh-stream",
+    "crates/mesh-sim",
+    "crates/mesh-ha",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+authors = ["Mesh-Compute Contributors"]
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1.40", features = ["full"] }
+# gRPC
+tonic = { version = "0.12", features = ["tls"] }
+tonic-build = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+# QUIC
+quinn = "0.11"
+rustls = { version = "0.23", features = ["ring"] }
+# HTTP / IPC
+axum = "0.7"
+tokio-stream = { version = "0.1", features = ["net"] }
+# Raw UDP sockets for LAN discovery (SO_REUSEADDR/SO_BROADCAST).
+socket2 = "0.5"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+hyper = "1"
+# Storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+# Discovery
+mdns-sd = "0.11"
+# Security
+rustls-pemfile = "2"
+x509-parser = "0.16"
+ring = "0.17"
+# Telemetry / system
+sysinfo = "0.32"
+# Errors & logging
+thiserror = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# IDs
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+ulid = "1"
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+# Config
+config = "0.14"
+# CLI
+clap = { version = "4", features = ["derive"] }
+# Tauri
+tauri = { version = "2", features = [] }
+tauri-build = "2"
+# Frontend
+reqwest = { version = "0.12", features = ["json", "stream"] }
+# Testing
+tokio-test = "0.4"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+# v2 additions (all pinned)
+blake3 = "1.8.9"
+fastcdc = "3.2.1"
+rcgen = "0.13.2"
+sha2 = "0.10.9"
+rand = "0.8.8"
+rand_chacha = "0.3.1"
+base64 = "0.22"
+openraft = { version = "0.9.26", features = ["serde"] }
+ferrisetw = "1.2.0"
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Storage_Xps",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+opt-level = 0
+debug = true

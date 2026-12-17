@@ -1,0 +1,60 @@
+[node]
+display_name = "Mesh-Node"
+role = "HYBRID"
+auto_start = true
+
+[network]
+discovery_udp_port = 50000
+control_tcp_port = 50051
+data_udp_port = 50052
+port_fallback_start = 50100
+port_fallback_end = 50200
+
+[database]
+path = "mesh-compute.db"
+journal_mode = "WAL"
+busy_timeout_ms = 5000
+
+[telemetry]
+sampling_interval_ms = 1000
+rolling_window_seconds = 30
+
+[scheduler]
+single_worker_first = true
+minimum_expected_gain_percent = 15
+prediction_confidence_threshold = 0.80
+default_max_retries = 2
+
+[leases]
+heartbeat_interval_ms = 5000
+lease_duration_ms = 30000
+
+[pressure]
+enabled = true
+cpu_threshold_percent = 85
+memory_threshold_percent = 90
+gpu_threshold_percent = 90
+hysteresis_percent = 5
+sustained_window_seconds = 30
+cooldown_seconds = 60
+
+[harness]
+enabled = true
+host = "127.0.0.1"
+port = 8080
+open_default_browser = true
+
+[notifications]
+enabled = true
+offload_once = true
+session_start_once = true
+
+[security]
+require_authenticated_workers = true
+require_user_consent = true
+allow_untrusted_execution = false
+
+[tls]
+enabled = false
+cert_path = ""
+key_path = ""

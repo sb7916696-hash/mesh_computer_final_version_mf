@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package meshcompute.common;
+
+message NodeId { string value = 1; }
+message ClusterId { string value = 1; }
+message TaskId { string value = 1; }
+
+message Timestamp { int64 millis = 1; }
+
+enum GovernanceMode {
+    GOVERNANCE_UNSPECIFIED = 0;
+    MASTER_SLAVE = 1;
+    DEMOCRACY = 2;
+}
+
+enum NodeRole {
+    ROLE_UNSPECIFIED = 0;
+    COORDINATOR = 1;
+    WORKER = 2;
+    HYBRID = 3;
+}
+
+enum NodeStatus {
+    STATUS_UNSPECIFIED = 0;
+    OFFLINE = 1;
+    ONLINE = 2;
+    SUSPECT = 3;
+    UNREACHABLE = 4;
+}

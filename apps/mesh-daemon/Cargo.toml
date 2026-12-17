@@ -1,0 +1,68 @@
+[package]
+name = "mesh-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mesh_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mesh-daemon"
+path = "src/main.rs"
+
+[dependencies]
+mesh-types = { path = "../../crates/mesh-types" }
+mesh-config = { path = "../../crates/mesh-config" }
+mesh-store = { path = "../../crates/mesh-store" }
+mesh-algorithms = { path = "../../crates/mesh-algorithms" }
+mesh-telemetry = { path = "../../crates/mesh-telemetry" }
+mesh-discovery = { path = "../../crates/mesh-discovery" }
+mesh-proto = { path = "../../crates/mesh-proto" }
+mesh-security = { path = "../../crates/mesh-security" }
+mesh-runtime-native = { path = "../../crates/mesh-runtime-native" }
+mesh-runtime-python = { path = "../../crates/mesh-runtime-python" }
+mesh-runtime-llm = { path = "../../crates/mesh-runtime-llm" }
+mesh-runtime-render = { path = "../../crates/mesh-runtime-render" }
+mesh-runtime-api = { path = "../../crates/mesh-runtime-api" }
+mesh-runtime-streaming = { path = "../../crates/mesh-runtime-streaming" }
+mesh-net = { path = "../../crates/mesh-net" }
+mesh-cas = { path = "../../crates/mesh-cas" }
+mesh-exec = { path = "../../crates/mesh-exec" }
+mesh-adapters = { path = "../../crates/mesh-adapters" }
+mesh-ha = { path = "../../crates/mesh-ha" }
+# The OpenAI/Ollama-compatible gateway. Serving it is what lets an existing
+# harness reach the cluster without being reconfigured or triggered.
+mesh-llm = { path = "../../crates/mesh-llm" }
+tonic = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+toml = { workspace = true }
+clap = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+rusqlite = { workspace = true }
+reqwest = { workspace = true }
+ulid = { workspace = true }
+rcgen = "0.13"
+rustls-pemfile = { workspace = true }
+# UDP discovery socket (SO_REUSEADDR / SO_BROADCAST on the discovery port).
+socket2 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[dev-dependencies]
+# `ServiceExt::oneshot` lets the router tests exercise real routes (and prove a
+# removed one is a 404) without binding a port.
+tower = { workspace = true, features = ["util"] }

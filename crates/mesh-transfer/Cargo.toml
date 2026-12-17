@@ -1,0 +1,21 @@
+[package]
+name = "mesh-transfer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+quic = ["dep:quinn", "dep:rustls"]
+
+[dependencies]
+mesh-types = { path = "../mesh-types" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"
+
+quinn = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }

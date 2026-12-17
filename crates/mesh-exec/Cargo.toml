@@ -1,0 +1,20 @@
+﻿[package]
+name = "mesh-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-types = { path = "../mesh-types" }
+mesh-winplat = { path = "../mesh-winplat" }
+mesh-cas = { path = "../mesh-cas" }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops", "Win32_System_SystemServices"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
