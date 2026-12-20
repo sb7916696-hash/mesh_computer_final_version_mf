@@ -88,6 +88,23 @@ export default function NetworkGatewayView({
   const [firewallMissing, setFirewallMissing] = useState<string[]>([])
   const [firewallBusy, setFirewallBusy] = useState(false)
   const [firewallNote, setFirewallNote] = useState<string | null>(null)
+  const [androidPerms, setAndroidPerms] = useState<{
+    notificationsGranted: boolean
+    batteryUnrestricted: boolean
+  }>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.MeshAndroid?.getPermissionStatus?.() : undefined
+      if (raw) return JSON.parse(raw) as { notificationsGranted: boolean; batteryUnrestricted: boolean }
+    } catch {}
+    return { notificationsGranted: true, batteryUnrestricted: true }
+  })
+
+  const refreshAndroidPermissions = useCallback(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.MeshAndroid?.getPermissionStatus?.() : undefined
+      if (raw) setAndroidPerms(JSON.parse(raw) as { notificationsGranted: boolean; batteryUnrestricted: boolean })
+    } catch {}
+  }, [])
 
   const deviceKey =
     displayName.trim() || agent.data?.display_name?.trim() || nodeId || 'local-device'
@@ -165,72 +182,64 @@ export default function NetworkGatewayView({
   const scanRooms = useCallback(async () => {
     setScanning(true)
     setJoinError(null)
+    setScanNotice('Scanning this network for rooms…')
 
-    if (api.isDesktop) {
-      setScanNotice('Scanning this network for rooms…')
-      try {
-        const rooms = await api.discoverRooms()
+    try {
+      const rooms = await api.discoverRooms()
+      if (rooms.length > 0) {
         setDiscoveredRooms(rooms)
         if (rooms.length === 1) {
           setCoordinatorIp(rooms[0].endpoint.replace(/^https?:\/\//, ''))
           setScanNotice(`Found “${rooms[0].room_name}” at ${rooms[0].endpoint.replace(/^https?:\/\//, '')}`)
-        } else if (rooms.length > 1) {
-          setScanNotice(`${rooms.length} rooms answered. Pick one below, or enter a code.`)
         } else {
-          setScanNotice('No room answered. Enter the 6-digit code, or set the host address by hand.')
+          setScanNotice(`${rooms.length} rooms answered. Pick one below, or enter a code.`)
         }
-      } catch {
-        setScanNotice('Scan finished without a result. Enter the 6-digit code instead.')
-      } finally {
-        setScanning(false)
+        return
       }
-      return
-    }
+      if (api.isDesktop) {
+        setDiscoveredRooms([])
+        setScanNotice('No room answered. Enter the 6-digit code, or set the host address by hand.')
+        return
+      }
 
-    // Browser / Android fallback: probe the gateway and the usual hotspot ranges.
-    setScanNotice('Scanning this network for a host…')
-    const candidates: string[] = []
-    if (typeof window !== 'undefined' && window.MeshAndroid?.getGatewayIp) {
-      try {
-        const gateway = window.MeshAndroid.getGatewayIp()
-        if (gateway && gateway.trim()) candidates.push(`${gateway.trim()}:8080`)
-      } catch {}
-    }
-    for (let i = 1; i <= 35; i++) {
-      candidates.push(`192.168.43.${i}:8080`)
-      candidates.push(`192.168.42.${i}:8080`)
-    }
-    for (let i = 1; i <= 35; i++) {
-      candidates.push(`192.168.1.${i}:8080`)
-      candidates.push(`192.168.0.${i}:8080`)
-    }
+      // Browser-only fallback (when running outside native APK / Tauri): probe common gateways.
+      const candidates: string[] = []
+      for (let i = 1; i <= 25; i++) {
+        candidates.push(`192.168.43.${i}:8080`)
+        candidates.push(`192.168.1.${i}:8080`)
+        candidates.push(`192.168.0.${i}:8080`)
+      }
 
-    let foundHost: string | null = null
-    const batchSize = 8
-    for (let i = 0; i < candidates.length && !foundHost; i += batchSize) {
-      const slice = candidates.slice(i, i + batchSize)
-      const results = await Promise.all(
-        slice.map(async (host) => {
-          try {
-            const controller = new AbortController()
-            const timer = setTimeout(() => controller.abort(), 650)
-            const res = await fetch(`http://${host}/health`, { signal: controller.signal })
-            clearTimeout(timer)
-            if (res.ok) return host
-          } catch {}
-          return null
-        }),
-      )
-      foundHost = results.find((r) => r !== null) || null
-    }
+      let foundHost: string | null = null
+      const batchSize = 8
+      for (let i = 0; i < candidates.length && !foundHost; i += batchSize) {
+        const slice = candidates.slice(i, i + batchSize)
+        const results = await Promise.all(
+          slice.map(async (host) => {
+            try {
+              const controller = new AbortController()
+              const timer = setTimeout(() => controller.abort(), 500)
+              const res = await fetch(`http://${host}/health`, { signal: controller.signal })
+              clearTimeout(timer)
+              if (res.ok) return host
+            } catch {}
+            return null
+          }),
+        )
+        foundHost = results.find((r) => r !== null) || null
+      }
 
-    if (foundHost) {
-      setCoordinatorIp(foundHost)
-      setScanNotice(`Found a host at ${foundHost}.`)
-    } else {
-      setScanNotice('No host answered. Enter the address shown on the host’s Overview screen.')
+      if (foundHost) {
+        setCoordinatorIp(foundHost)
+        setScanNotice(`Found a host at ${foundHost}.`)
+      } else {
+        setScanNotice('No room answered on this Wi-Fi. Check the host firewall or tap Manual host.')
+      }
+    } catch {
+      setScanNotice('Scan finished without a result. Enter the 6-digit code instead.')
+    } finally {
+      setScanning(false)
     }
-    setScanning(false)
   }, [])
 
   useEffect(() => {
@@ -430,7 +439,7 @@ export default function NetworkGatewayView({
 
   return (
     <div
-      className="relative flex min-h-full w-full items-center justify-center overflow-y-auto px-3 py-6 sm:px-6 sm:py-10"
+      className="relative flex min-h-full w-full flex-col justify-start px-3 py-4 sm:px-6 sm:py-8 md:items-center md:justify-center"
       style={{ background: 'var(--canvas)' }}
     >
       {/* A static backdrop. Nothing in here reacts to state, so the page never
@@ -449,14 +458,14 @@ export default function NetworkGatewayView({
           Both columns keep a floor height so switching tabs cannot move the
           frame. */}
       <div
-        className="relative w-full max-w-[960px] overflow-hidden rounded-[26px] border"
+        className="relative mx-auto w-full max-w-[960px] rounded-2xl border md:overflow-hidden md:rounded-[26px]"
         style={{
           borderColor: 'var(--line)',
           background: 'var(--surface)',
           boxShadow: '0 1px 2px rgba(16,18,24,0.05), 0 30px 70px -28px rgba(16,18,24,0.35)',
         }}
       >
-        <div className="grid min-h-[560px] grid-rows-[auto_1fr] md:min-h-[580px] md:grid-cols-[minmax(0,0.86fr)_minmax(0,1.14fr)] md:grid-rows-1">
+        <div className="grid min-h-0 grid-rows-[auto_1fr] md:min-h-[580px] md:grid-cols-[minmax(0,0.86fr)_minmax(0,1.14fr)] md:grid-rows-1">
           {/* --- Brand rail ------------------------------------------------ */}
           <aside
             className="relative flex flex-col justify-between gap-4 px-5 py-4 md:gap-8 md:px-7 md:py-8"
@@ -531,12 +540,14 @@ export default function NetworkGatewayView({
                 {agentDown ? 'Agent not running' : agent.data ? 'Agent ready' : 'Agent starting'}
               </span>
               <span className="flex items-center gap-1.5">
-                <StatusDot state={coordinatorDown ? 'bad' : cluster.data ? 'ok' : 'idle'} />
-                {coordinatorDown
-                  ? 'Coordinator not running'
-                  : cluster.data
-                    ? 'Coordinator ready'
-                    : 'Coordinator starting'}
+                <StatusDot state={api.isDesktop ? (coordinatorDown ? 'bad' : cluster.data ? 'ok' : 'idle') : 'ok'} />
+                {api.isDesktop
+                  ? coordinatorDown
+                    ? 'Coordinator not running'
+                    : cluster.data
+                      ? 'Coordinator ready'
+                      : 'Coordinator starting'
+                  : 'Mobile node ready'}
               </span>
             </div>
           </aside>
@@ -561,7 +572,7 @@ export default function NetworkGatewayView({
         {/* The decision card. Not a `Panel`: it lives inside the tablet frame
             and a second raised card inside it looked doubled. */}
         <div
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border"
+          className="flex min-h-0 flex-1 flex-col rounded-lg border"
           style={{ borderColor: 'var(--line)' }}
         >
           <div
@@ -799,6 +810,29 @@ export default function NetworkGatewayView({
                       )
                     })}
                   </div>
+                </div>
+              )}
+
+              {!api.isDesktop && window.MeshAndroid && (!androidPerms.notificationsGranted || !androidPerms.batteryUnrestricted) && (
+                <div
+                  className="rounded-md border px-3 py-2.5 text-[11px] leading-relaxed"
+                  style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--warn)' }}
+                >
+                  <p className="font-semibold">Allow background & notification permissions</p>
+                  <p className="mt-1">
+                    {!androidPerms.batteryUnrestricted && 'Allow unrestricted background battery so Android keeps tasks alive with screen off. '}
+                    {!androidPerms.notificationsGranted && 'Allow notifications so live game streams alert you right away.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.MeshAndroid?.requestAllPermissions?.()
+                      setTimeout(refreshAndroidPermissions, 1200)
+                    }}
+                    className="btn-secondary btn-sm mt-2"
+                  >
+                    Allow all permissions
+                  </button>
                 </div>
               )}
 

@@ -132,13 +132,18 @@ export default function OverviewView({
   const agentDown = isUnreachable(status.error)
   const unreported = 'mesh-agent has not answered yet'
   const roomSession = session.data
-  const hostAddress = hostIp.data ? `${hostIp.data}:8080` : null
+  const phoneHostIp =
+    !api.isDesktop && window.MeshAndroid?.isPhoneCoordinatorRunning?.()
+      ? window.MeshAndroid?.getLocalLanIp?.()
+      : null
+  const resolvedIp = phoneHostIp || hostIp.data
+  const hostAddress = resolvedIp ? `${resolvedIp}:8080` : null
   const otherIps = (hostIps.data ?? []).filter((ip) => ip !== '127.0.0.1' && ip !== hostIp.data)
 
   const cpuLoad = cpu?.utilization_percent ?? null
-  // The agent's own admission threshold: how much CPU it may use for remote work.
+  // The agent's own admission threshold: how much CPU it may use before offloading.
   const cpuCeiling = policy ? Math.max(0, 100 - policy.reserve_cpu_percent) : null
-  const cpuConstrained = cpuLoad !== null && cpuCeiling !== null && cpuLoad > cpuCeiling
+  const cpuConstrained = cpuLoad !== null && cpuCeiling !== null && cpuLoad >= cpuCeiling
   const memUsedPct =
     memory && memory.total_bytes > 0
       ? Math.round((memory.used_bytes / memory.total_bytes) * 100)

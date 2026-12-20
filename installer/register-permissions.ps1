@@ -13,11 +13,13 @@ $RulePrefix = "Mesh-Compute"
 
 $KnownRuleNames = @(
     "Mesh-Compute Coordinator TCP 8080",
+    "Mesh-Compute Coordinator TCP 8080-8099",
     "Mesh-Compute gRPC TCP 50051",
     "Mesh-Compute Control TCP 9797",
     "Mesh-Compute LLM API TCP 11434",
     "Mesh-Compute RPC TCP 50052-50064",
     "Mesh-Compute Discovery UDP 50000",
+    "Mesh-Compute mDNS UDP 5353",
     "Mesh-Compute Stream TCP 47984",
     "Mesh-Compute Stream TCP 47989",
     "Mesh-Compute Stream TCP 47990",
@@ -36,7 +38,8 @@ $KnownRuleNames = @(
     "Mesh-Compute llama-server",
     "Mesh-Compute llama-cli",
     "Mesh-Compute llama-completion",
-    "Mesh-Compute ggml-rpc-server"
+    "Mesh-Compute ggml-rpc-server",
+    "Mesh-Compute Hosted Sites"
 )
 
 function Remove-MeshRules {
@@ -76,28 +79,26 @@ if ($Uninstall) {
 #               RPC_PORT_ATTEMPTS in rpc_device.rs: a daemon takes the first free
 #               port from 50052, and two daemons on one machine need both.
 $ports = @(
-    @{ Name = "Mesh-Compute Coordinator TCP 8080"; Protocol = "TCP"; Port = "8080" },
-    @{ Name = "Mesh-Compute gRPC TCP 50051";       Protocol = "TCP"; Port = "50051" },
-    @{ Name = "Mesh-Compute Control TCP 9797";     Protocol = "TCP"; Port = "9797" },
-    @{ Name = "Mesh-Compute LLM API TCP 11434";    Protocol = "TCP"; Port = "11434" },
-    @{ Name = "Mesh-Compute Discovery UDP 50000";  Protocol = "UDP"; Port = "50000" },
+    @{ Name = "Mesh-Compute Coordinator TCP 8080-8099"; Protocol = "TCP"; Port = "8080-8099"; Edge = "yes" },
+    @{ Name = "Mesh-Compute gRPC TCP 50051";             Protocol = "TCP"; Port = "50051";     Edge = "no" },
+    @{ Name = "Mesh-Compute Control TCP 9797";           Protocol = "TCP"; Port = "9797";      Edge = "no" },
+    @{ Name = "Mesh-Compute LLM API TCP 11434";          Protocol = "TCP"; Port = "11434";     Edge = "no" },
+    @{ Name = "Mesh-Compute Discovery UDP 50000";        Protocol = "UDP"; Port = "50000";     Edge = "yes" },
+    @{ Name = "Mesh-Compute mDNS UDP 5353";              Protocol = "UDP"; Port = "5353";      Edge = "yes" },
     # Without this a peer can discover the room and still never place a layer on
     # it: the rpc device listens, the inbound connection is dropped, and the
     # split fails after loading the whole model.
-    @{ Name = "Mesh-Compute RPC TCP 50052-50064";   Protocol = "TCP"; Port = "50052-50064" }
-    # "Stream with mesh": Moonlight players on other devices connect to Sunshine
-    # on the host. Without these rules the stream is refused before Sunshine
-    # ever sees the request. Sunshine's documented defaults are TCP 47984,
-    # 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010.
-    @{ Name = "Mesh-Compute Stream TCP 47984";     Protocol = "TCP"; Port = "47984" },
-    @{ Name = "Mesh-Compute Stream TCP 47989";     Protocol = "TCP"; Port = "47989" },
-    @{ Name = "Mesh-Compute Stream TCP 47990";     Protocol = "TCP"; Port = "47990" },
-    @{ Name = "Mesh-Compute Stream TCP 48010";     Protocol = "TCP"; Port = "48010" },
-    @{ Name = "Mesh-Compute Stream UDP 47998";     Protocol = "UDP"; Port = "47998" },
-    @{ Name = "Mesh-Compute Stream UDP 47999";     Protocol = "UDP"; Port = "47999" },
-    @{ Name = "Mesh-Compute Stream UDP 48000";     Protocol = "UDP"; Port = "48000" },
-    @{ Name = "Mesh-Compute Stream UDP 48002";     Protocol = "UDP"; Port = "48002" },
-    @{ Name = "Mesh-Compute Stream UDP 48010";     Protocol = "UDP"; Port = "48010" }
+    @{ Name = "Mesh-Compute RPC TCP 50052-50064";        Protocol = "TCP"; Port = "50052-50064"; Edge = "no" }
+    # "Stream with mesh": players on other devices reach Sunshine and the built-in relay.
+    @{ Name = "Mesh-Compute Stream TCP 47984";     Protocol = "TCP"; Port = "47984"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream TCP 47989";     Protocol = "TCP"; Port = "47989"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream TCP 47990";     Protocol = "TCP"; Port = "47990"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream TCP 48010";     Protocol = "TCP"; Port = "48010"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream UDP 47998";     Protocol = "UDP"; Port = "47998"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream UDP 47999";     Protocol = "UDP"; Port = "47999"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream UDP 48000";     Protocol = "UDP"; Port = "48000"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream UDP 48002";     Protocol = "UDP"; Port = "48002"; Edge = "yes" },
+    @{ Name = "Mesh-Compute Stream UDP 48010";     Protocol = "UDP"; Port = "48010"; Edge = "yes" }
 )
 
 # Sunshine itself, wherever it is installed (per-machine or per-user). A program
@@ -125,21 +126,27 @@ foreach ($sx in $sunshineCandidates) {
 }
 
 foreach ($p in $ports) {
-    # Delete once, before adding either direction. Deleting inside the loop
-    # removed the inbound rule on the outbound pass, leaving every port
-    # outbound-only - workers could announce themselves but never be reached.
     & netsh.exe advfirewall firewall delete rule ("name=" + $p.Name) | Out-Null
     foreach ($dir in @("in", "out")) {
-        & netsh.exe advfirewall firewall add rule `
-            ("name=" + $p.Name) `
-            ("dir=" + $dir) `
-            action=allow `
-            ("protocol=" + $p.Protocol) `
-            ("localport=" + $p.Port) `
-            profile=any `
-            enable=yes | Out-Null
+        $argsList = @(
+            "advfirewall", "firewall", "add", "rule",
+            ("name=" + $p.Name),
+            ("dir=" + $dir),
+            "action=allow",
+            ("protocol=" + $p.Protocol),
+            ("localport=" + $p.Port),
+            "profile=any",
+            "enable=yes"
+        )
+        if ($dir -eq "in" -and $p.Edge -eq "yes") {
+            $argsList += "edge=yes"
+        }
+        & netsh.exe @argsList | Out-Null
     }
 }
+
+# Websites and APIs run for another laptop. Private networks only.
+& netsh.exe advfirewall firewall add rule "name=Mesh-Compute Hosted Sites" dir=in action=allow protocol=TCP localport=8000-8999 profile=private,domain enable=yes | Out-Null
 
 # Allow the Mesh-Compute executables themselves (in + out) so they do not need a
 # rule per ephemeral port they open.

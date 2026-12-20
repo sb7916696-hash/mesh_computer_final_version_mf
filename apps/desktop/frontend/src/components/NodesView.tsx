@@ -105,106 +105,178 @@ export default function NodesView({ nodeId }: { nodeId: string | null }) {
             hint="Start mesh-agent on a device pointed at this room; it appears here on its next heartbeat."
           />
         ) : (
-          <div className="overflow-auto">
-            <table className="dt">
-              <thead>
-                <tr>
-                  <th>Device</th>
-                  <th>Platform</th>
-                  <th>CPU</th>
-                  <th className="text-right">Memory</th>
-                  <th>GPU</th>
-                  <th className="text-right">Queue</th>
-                  <th className="text-right">RTT</th>
-                  <th className="text-right">Seen</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((node) => {
-                  const isMine = node.node_id === nodeId
-                  const memPct =
-                    node.memory_total_bytes > 0
-                      ? Math.max(0, Math.round(100 - (node.memory_available_bytes / node.memory_total_bytes) * 100))
-                      : null
-                  return (
-                    <tr key={node.node_id}>
-                      <td className="max-w-[190px]">
-                        <div className="flex items-center gap-1.5">
-                          <p className="truncate font-medium" style={{ color: 'var(--ink)' }} title={node.display_name}>
+          <>
+            <div className="space-y-2.5 p-3 md:hidden">
+              {rows.map((node) => {
+                const isMine = node.node_id === nodeId
+                const memPct =
+                  node.memory_total_bytes > 0
+                    ? Math.max(0, Math.round(100 - (node.memory_available_bytes / node.memory_total_bytes) * 100))
+                    : null
+                return (
+                  <div
+                    key={node.node_id}
+                    className="rounded-lg border p-3 space-y-2"
+                    style={{ borderColor: 'var(--line)', background: 'var(--bg)' }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="truncate font-medium text-[13px]" style={{ color: 'var(--ink)' }}>
                             {node.display_name || shortId(node.node_id, 12)}
                           </p>
                           {isMine && <Badge tone="accent">you</Badge>}
                         </div>
-                        <p className="mono text-[10px]" style={{ color: 'var(--ink-4)' }}>
-                          {shortId(node.node_id, 14)} · {node.role.toLowerCase()}
-                          {node.trust_state && node.trust_state.toLowerCase() !== 'trusted'
-                            ? ` · ${node.trust_state.toLowerCase()}`
-                            : ''}
+                        <p className="mono truncate text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                          {osLabel(node)} {node.architecture ? `· ${node.architecture}` : ''} · {node.role.toLowerCase()}
                         </p>
-                      </td>
-                      <td className="max-w-[140px]">
-                        <p className="truncate text-[11.5px]" title={osLabel(node)}>
-                          {osLabel(node)}
+                      </div>
+                      <Badge tone={nodeTone(node.status)} dot>
+                        {node.status.toLowerCase()}
+                      </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <div>
+                        <p style={{ color: 'var(--ink-4)' }}>CPU</p>
+                        <p className="truncate font-medium" style={{ color: 'var(--ink-2)' }}>
+                          {node.cpu_model || '—'}
                         </p>
-                        <div className="mt-0.5 flex items-center gap-1">
-                          <Badge tone={nodeTone(node.status)} dot>
-                            {node.status.toLowerCase()}
-                          </Badge>
-                        </div>
-                      </td>
-                      <td className="max-w-[190px]">
-                        <p className="truncate text-[11.5px]" title={node.cpu_model}>
-                          {node.cpu_model || <Unavailable reason="the node reported no CPU model" />}
+                        <p className="mono text-[10px]" style={{ color: 'var(--ink-3)' }}>
+                          {node.cpu_cores > 0 ? `${node.cpu_cores} cores · ` : ''}
+                          {formatPercent(node.cpu_utilization)} used
                         </p>
-                        <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
-                          {node.cpu_cores > 0 ? `${node.cpu_cores} threads · ` : ''}
-                          {formatPercent(node.cpu_utilization)} busy
+                      </div>
+                      <div>
+                        <p style={{ color: 'var(--ink-4)' }}>Memory & Storage</p>
+                        <p className="mono font-medium" style={{ color: 'var(--ink-2)' }}>
+                          {node.memory_total_bytes > 0
+                            ? `${formatBytes(node.memory_available_bytes)} / ${formatBytes(node.memory_total_bytes)}`
+                            : '—'}
                         </p>
-                      </td>
-                      <td className="text-right whitespace-nowrap">
-                        {node.memory_total_bytes > 0 ? (
-                          <>
-                            <p className="mono text-[11.5px]">{formatBytes(node.memory_available_bytes)} free</p>
-                            <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
-                              of {formatBytes(node.memory_total_bytes)}
-                              {memPct !== null ? ` · ${memPct}% used` : ''}
+                        <p className="mono text-[10px]" style={{ color: 'var(--ink-3)' }}>
+                          {memPct !== null ? `${memPct}% RAM · ` : ''}
+                          {node.storage_available_bytes > 0 ? `${formatBytes(node.storage_available_bytes)} free` : 'disk —'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[10.5px]" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-3)' }}>
+                      <span className="truncate">
+                        GPU: {node.gpu_model || 'none'}
+                        {node.vram_total_bytes > 0 ? ` (${formatBytes(node.vram_total_bytes)})` : ''}
+                      </span>
+                      <span className="mono shrink-0">
+                        q={node.queue_depth} · {Number.isFinite(node.rtt_ms) ? `${Math.round(node.rtt_ms)} ms` : '—'} · {formatRelative(node.last_seen_ms)}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+
+            <div className="hidden overflow-auto md:block">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>Device</th>
+                    <th>Platform</th>
+                    <th>CPU</th>
+                    <th className="text-right">Memory / Disk</th>
+                    <th>GPU</th>
+                    <th className="text-right">Queue</th>
+                    <th className="text-right">RTT</th>
+                    <th className="text-right">Seen</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((node) => {
+                    const isMine = node.node_id === nodeId
+                    const memPct =
+                      node.memory_total_bytes > 0
+                        ? Math.max(0, Math.round(100 - (node.memory_available_bytes / node.memory_total_bytes) * 100))
+                        : null
+                    return (
+                      <tr key={node.node_id}>
+                        <td className="max-w-[190px]">
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate font-medium" style={{ color: 'var(--ink)' }} title={node.display_name}>
+                              {node.display_name || shortId(node.node_id, 12)}
                             </p>
-                          </>
-                        ) : (
-                          <Unavailable reason="the node reported no memory totals" />
-                        )}
-                      </td>
-                      <td className="max-w-[140px]">
-                        {node.gpu_model ? (
-                          <>
-                            <p className="truncate text-[11.5px]" title={node.gpu_model}>
-                              {node.gpu_model}
-                            </p>
-                            {node.vram_total_bytes > 0 && (
+                            {isMine && <Badge tone="accent">you</Badge>}
+                          </div>
+                          <p className="mono text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                            {shortId(node.node_id, 14)} · {node.role.toLowerCase()}
+                            {node.trust_state && node.trust_state.toLowerCase() !== 'trusted'
+                              ? ` · ${node.trust_state.toLowerCase()}`
+                              : ''}
+                          </p>
+                        </td>
+                        <td className="max-w-[150px]">
+                          <p className="truncate text-[11.5px]" title={osLabel(node)}>
+                            {osLabel(node)}{node.architecture ? ` (${node.architecture})` : ''}
+                          </p>
+                          <div className="mt-0.5 flex items-center gap-1">
+                            <Badge tone={nodeTone(node.status)} dot>
+                              {node.status.toLowerCase()}
+                            </Badge>
+                          </div>
+                        </td>
+                        <td className="max-w-[200px]">
+                          <p className="truncate text-[11.5px]" title={node.cpu_model}>
+                            {node.cpu_model || <Unavailable reason="the node reported no CPU model" />}
+                          </p>
+                          <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                            {node.cpu_cores > 0 ? `${node.cpu_cores} threads · ` : ''}
+                            {formatPercent(node.cpu_utilization)} busy
+                          </p>
+                        </td>
+                        <td className="text-right whitespace-nowrap">
+                          {node.memory_total_bytes > 0 ? (
+                            <>
+                              <p className="mono text-[11.5px]">{formatBytes(node.memory_available_bytes)} free</p>
                               <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
-                                {formatBytes(node.vram_total_bytes)} VRAM
+                                of {formatBytes(node.memory_total_bytes)}
+                                {memPct !== null ? ` · ${memPct}% used` : ''}
+                                {node.storage_available_bytes > 0 ? ` · ${formatBytes(node.storage_available_bytes)} disk` : ''}
                               </p>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-[11.5px]" style={{ color: 'var(--ink-4)' }}>
-                            none
-                          </span>
-                        )}
-                      </td>
-                      <td className="mono text-right">{node.queue_depth}</td>
-                      <td className="mono text-right whitespace-nowrap">
-                        {Number.isFinite(node.rtt_ms) ? `${Math.round(node.rtt_ms)} ms` : '—'}
-                      </td>
-                      <td className="text-right whitespace-nowrap text-[11px]" style={{ color: 'var(--ink-3)' }}>
-                        {formatRelative(node.last_seen_ms)}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
+                            </>
+                          ) : (
+                            <Unavailable reason="the node reported no memory totals" />
+                          )}
+                        </td>
+                        <td className="max-w-[140px]">
+                          {node.gpu_model ? (
+                            <>
+                              <p className="truncate text-[11.5px]" title={node.gpu_model}>
+                                {node.gpu_model}
+                              </p>
+                              {node.vram_total_bytes > 0 && (
+                                <p className="text-[10px]" style={{ color: 'var(--ink-4)' }}>
+                                  {formatBytes(node.vram_total_bytes)} VRAM
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-[11.5px]" style={{ color: 'var(--ink-4)' }}>
+                              none
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono text-right">{node.queue_depth}</td>
+                        <td className="mono text-right whitespace-nowrap">
+                          {Number.isFinite(node.rtt_ms) ? `${Math.round(node.rtt_ms)} ms` : '—'}
+                        </td>
+                        <td className="text-right whitespace-nowrap text-[11px]" style={{ color: 'var(--ink-3)' }}>
+                          {formatRelative(node.last_seen_ms)}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </Panel>
 

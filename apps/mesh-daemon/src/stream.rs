@@ -16,22 +16,22 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Sunshine's control port. Moonlight pairs on 47984 and streams on 47989;
 /// 47989 is the one a player types in.
 pub const STREAM_PORT: u16 = 47989;
 
-/// Shown while Sunshine is running but has not opened its ports yet. On a cold
-/// start it probes every encoder and can take about half a minute.
-const SUNSHINE_STARTING_NOTE: &str = "Sunshine is starting up. It usually begins listening \
-     within a minute; players can connect once the stream port answers.";
+fn default_game_source() -> String {
+    "manual".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameEntry {
@@ -43,6 +43,13 @@ pub struct GameEntry {
     pub exe: String,
     /// "exe" or "folder".
     pub kind: String,
+    /// "manual" or "detected".
+    #[serde(default = "default_game_source")]
+    pub source: String,
+    /// A desktop application rather than a game: it stays on screen and gets
+    /// real mouse and keyboard input, which editors such as Blender need.
+    #[serde(default)]
+    pub desktop_app: bool,
     pub added_at_ms: i64,
 }
 
@@ -166,35 +173,113 @@ pub struct StreamSessionView {
     pub bitrate_kbps: u32,
     pub codec: String,
     pub warning: Option<String>,
+    /// Who this seat belongs to: a room node id, or `host` for the machine
+    /// running the game.
+    #[serde(default)]
+    pub player: String,
+    /// `own` when this player has a game instance of their own, `shared` when
+    /// they are looking at (and controlling) someone else's instance.
+    #[serde(default)]
+    pub mode: String,
 }
 
-struct LiveSession {
+/// One player's seat. Every player gets a game instance, a capture loop and an
+/// input channel of their own, so two phones never fight over one window.
+struct Seat {
     view: StreamSessionView,
+    relay: Arc<crate::stream_relay::StreamRelay>,
     game: Option<Child>,
+    /// Root pid of the process this seat launched (None while sharing).
+    root_pid: Option<u32>,
+}
+
+struct LiveSessions {
+    seats: Vec<Seat>,
     sunshine: Option<Child>,
 }
 
+/// How many players may hold a seat at once.
+const MAX_SEATS: usize = 4;
+/// A joined player's seat is reclaimed after this long with nobody watching.
+const SEAT_IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;
+/// The host seat id.
+pub const HOST_PLAYER: &str = "host";
+
 pub struct StreamManager {
     library_path: PathBuf,
+    dismissed_path: PathBuf,
     games: Mutex<Vec<GameEntry>>,
-    live: Mutex<Option<LiveSession>>,
+    dismissed: Mutex<HashSet<String>>,
+    live: Mutex<LiveSessions>,
     /// Serialises `start` so two clients pressing Stream at once cannot both
     /// pass the "already streaming" check and leak a game and an encoder.
     start_lock: Mutex<()>,
+    library_revision: AtomicU64,
+    console: Mutex<Option<Child>>,
+    pub controls: crate::stream_controls::ControlMapper,
 }
 
 impl StreamManager {
     pub fn new(data_dir: &Path) -> Self {
         let library_path = data_dir.join("stream-library.json");
+        let dismissed_path = data_dir.join("stream-dismissed.json");
         let games = std::fs::read_to_string(&library_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<GameEntry>>(&raw).ok())
             .unwrap_or_default();
+        let dismissed = std::fs::read_to_string(&dismissed_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashSet<String>>(&raw).ok())
+            .unwrap_or_default();
         Self {
             library_path,
+            dismissed_path,
             games: Mutex::new(games),
-            live: Mutex::new(None),
+            dismissed: Mutex::new(dismissed),
+            live: Mutex::new(LiveSessions {
+                seats: Vec::new(),
+                sunshine: None,
+            }),
             start_lock: Mutex::new(()),
+            library_revision: AtomicU64::new(1),
+            console: Mutex::new(None),
+            controls: crate::stream_controls::ControlMapper::new(data_dir),
+        }
+    }
+
+    pub fn new_with_autoscan(data_dir: &Path) -> Self {
+        let mgr = Self::new(data_dir);
+        if can_host_here() {
+            let _ = mgr.scan_games();
+        }
+        mgr
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.library_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn bindings_for_game(
+        &self,
+        game_id: &str,
+        profile: Option<&str>,
+    ) -> crate::stream_controls::GameControlMap {
+        let game = self
+            .games
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned();
+        match game {
+            Some(g) => self.controls.resolve(&g.id, &g.name, &g.exe, profile),
+            None => self.controls.resolve(game_id, game_id, "", profile),
+        }
+    }
+
+    fn persist_dismissed(&self, dismissed: &HashSet<String>) {
+        if let Ok(raw) = serde_json::to_string_pretty(dismissed) {
+            let _ = std::fs::write(&self.dismissed_path, raw);
         }
     }
 
@@ -219,6 +304,16 @@ impl StreamManager {
 
     pub fn library(&self) -> Vec<GameEntry> {
         self.games.lock().unwrap().clone()
+    }
+
+    /// Mark a library entry as a desktop application.
+    pub fn set_desktop_app(&self, id: &str, on: bool) -> Option<GameEntry> {
+        let mut games = self.games.lock().unwrap();
+        let entry = games.iter_mut().find(|g| g.id == id)?;
+        entry.desktop_app = on;
+        let entry = entry.clone();
+        self.persist(&games);
+        Some(entry)
     }
 
     pub fn add_game(&self, raw_path: &str) -> Result<GameEntry> {
@@ -249,9 +344,17 @@ impl StreamManager {
             path: picked.to_string_lossy().to_string(),
             exe: exe.to_string_lossy().to_string(),
             kind,
+            source: "manual".into(),
+            desktop_app: false,
             added_at_ms: now_ms(),
         };
 
+        {
+            let mut dismissed = self.dismissed.lock().unwrap();
+            if dismissed.remove(&id) {
+                self.persist_dismissed(&dismissed);
+            }
+        }
         {
             let mut games = self.games.lock().unwrap();
             if let Some(existing) = games.iter().find(|g| g.id == id) {
@@ -259,6 +362,7 @@ impl StreamManager {
             }
             games.push(entry.clone());
             self.persist(&games);
+            self.library_revision.fetch_add(1, Ordering::Relaxed);
         }
         Ok(entry)
     }
@@ -266,82 +370,215 @@ impl StreamManager {
     pub fn remove_game(&self, id: &str) -> bool {
         let mut games = self.games.lock().unwrap();
         let before = games.len();
+        let was_detected = games
+            .iter()
+            .any(|g| g.id == id && g.source == "detected");
         games.retain(|g| g.id != id);
         let removed = games.len() != before;
         if removed {
             self.persist(&games);
+            self.library_revision.fetch_add(1, Ordering::Relaxed);
+            if was_detected {
+                let mut dismissed = self.dismissed.lock().unwrap();
+                dismissed.insert(id.to_string());
+                self.persist_dismissed(&dismissed);
+            }
         }
         removed
     }
 
-    pub fn session(&self) -> Option<StreamSessionView> {
-        let mut live = self.live.lock().unwrap();
-        let session = live.as_mut()?;
-        // The encoder can die while the game keeps running, and the session
-        // view was computed once at start. Re-check it here so the card cannot
-        // say "live" for a stream nobody can connect to.
-        if session.view.state == "active" {
-            let ours_alive = session
-                .sunshine
-                .as_mut()
-                .map(|c| matches!(c.try_wait(), Ok(None)))
-                .unwrap_or(false);
-            let listening = sunshine_listening();
-            if !ours_alive && !listening {
-                session.view.state = "game_only".into();
-                let note = "The encoder stopped, so players can no longer connect. The game is \
-                            still running; stop the session or install Sunshine.";
-                session.view.warning = Some(match session.view.warning.take() {
-                    Some(existing) if existing.contains("encoder stopped") => existing,
-                    Some(existing) => format!("{existing} {note}"),
-                    None => note.to_string(),
-                });
-            } else if listening {
-                // The port answers now, so the "starting up" note is no longer
-                // true. Clear only that note; anything else stays.
-                if session.view.warning.as_deref() == Some(SUNSHINE_STARTING_NOTE) {
-                    session.view.warning = None;
-                }
-            } else if ours_alive
-                && !session
-                    .view
-                    .warning
-                    .as_deref()
-                    .map(|w| w.contains("Sunshine is starting up"))
-                    .unwrap_or(false)
-            {
-                // Sunshine is running but its ports are not open yet. Saying
-                // "active" with no explanation makes a refused Moonlight
-                // connection look like a broken room.
-                session.view.warning = Some(match session.view.warning.take() {
-                    Some(existing) => format!("{existing} {SUNSHINE_STARTING_NOTE}"),
-                    None => SUNSHINE_STARTING_NOTE.to_string(),
-                });
-            }
+    /// Scan common game install locations on the host (Steam, Epic, Games folders,
+    /// and Android game emulators) and merge newly discovered titles into the library.
+    pub fn scan_games(&self) -> Vec<GameEntry> {
+        if !can_host_here() {
+            return self.library();
         }
-        Some(session.view.clone())
+        let discovered = detect_installed_games();
+        if discovered.is_empty() {
+            return self.library();
+        }
+        let dismissed = self.dismissed.lock().unwrap().clone();
+        let mut games = self.games.lock().unwrap();
+        let mut changed = false;
+        for (name, exe, kind) in discovered {
+            let mut hasher = DefaultHasher::new();
+            exe.hash(&mut hasher);
+            let id = format!("game_{:x}", hasher.finish());
+            if dismissed.contains(&id) || games.iter().any(|g| g.id == id || g.exe.eq_ignore_ascii_case(&exe.to_string_lossy())) {
+                continue;
+            }
+            games.push(GameEntry {
+                desktop_app: false,
+                id,
+                name,
+                path: exe.to_string_lossy().to_string(),
+                exe: exe.to_string_lossy().to_string(),
+                kind,
+                source: "detected".into(),
+                added_at_ms: now_ms(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.persist(&games);
+            self.library_revision.fetch_add(1, Ordering::Relaxed);
+        }
+        games.clone()
     }
 
-    pub fn start(&self, game_id: &str, spec: &StreamClientSpec) -> Result<StreamSessionView> {
+    fn log_path(&self) -> PathBuf {
+        self.library_path.with_file_name("stream-server.log")
+    }
+
+    /// One line in the stream server's log, which the host's console follows.
+    pub fn log_line(&self, line: &str) {
+        use std::io::Write;
+        tracing::info!(target: "stream_server", "{line}");
+        let now = chrono::Local::now().format("%H:%M:%S%.3f");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path())
+        {
+            let _ = writeln!(file, "{now}  {line}");
+        }
+    }
+
+    /// Record what each player sends. Pointer movement arrives dozens of times
+    /// a second and would bury everything else, so it is left out.
+    pub fn log_input(&self, player: &str, events: &[crate::stream_relay::InputEvent]) {
+        use crate::stream_relay::InputEvent;
+        for event in events {
+            let what = match event {
+                InputEvent::Key { code, down } => {
+                    format!("key {code} {}", if *down { "down" } else { "up" })
+                }
+                InputEvent::MouseButton { button, down } => {
+                    format!("mouse {button} {}", if *down { "down" } else { "up" })
+                }
+                InputEvent::MouseWheel { delta } => format!("wheel {delta}"),
+                InputEvent::Text { text } => format!("typed {} characters", text.chars().count()),
+                _ => continue,
+            };
+            self.log_line(&format!("IN   {player}: {what}"));
+        }
+    }
+
+    /// Open a console on the host that follows the stream log.
+    fn open_console(&self) {
+        #[cfg(all(windows, not(test)))]
+        {
+            use std::os::windows::process::CommandExt;
+            if std::env::var_os("MESH_NO_STREAM_CONSOLE").is_some() {
+                return;
+            }
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let path = self.log_path().display().to_string().replace('\'', "''");
+            let script = format!(
+                "$host.UI.RawUI.WindowTitle='Mesh stream server'; \
+                 Write-Host 'Mesh stream server. The game is hidden; this shows every player.'; \
+                 Get-Content -LiteralPath '{path}' -Tail 5 -Wait"
+            );
+            if let Err(e) = Command::new("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-Command", &script])
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map(|child| *self.console.lock().unwrap() = Some(child))
+            {
+                tracing::warn!(error = %e, "could not open the stream server console");
+            }
+        }
+    }
+
+    fn close_console(&self) {
+        if let Some(mut child) = self.console.lock().unwrap().take() {
+            let _ = child.kill();
+        }
+    }
+
+    /// The seat to show when nobody asks for a particular one: the host's, or
+    /// else the oldest.
+    pub fn session(&self) -> Option<StreamSessionView> {
+        self.reap();
+        let live = self.live.lock().unwrap();
+        live.seats
+            .iter()
+            .find(|s| s.view.player == HOST_PLAYER)
+            .or_else(|| live.seats.first())
+            .map(|s| s.view.clone())
+    }
+
+    /// Every seat that is currently held.
+    pub fn sessions(&self) -> Vec<StreamSessionView> {
+        self.reap();
+        let live = self.live.lock().unwrap();
+        live.seats.iter().map(|s| s.view.clone()).collect()
+    }
+
+    /// The seat belonging to `player`, if any.
+    pub fn session_for(&self, player: &str) -> Option<StreamSessionView> {
+        let live = self.live.lock().unwrap();
+        live.seats
+            .iter()
+            .find(|s| s.view.player == player)
+            .map(|s| s.view.clone())
+    }
+
+    /// The capture/input relay a player's requests belong to.
+    ///
+    /// A player with a seat gets their own. A device that has not taken a seat
+    /// falls back to the oldest one, which lets it watch. With no stream at all
+    /// there is nothing to hand out, and that is deliberate: the relay would
+    /// otherwise capture the host's whole desktop.
+    pub fn relay_for(&self, player: &str) -> Option<Arc<crate::stream_relay::StreamRelay>> {
+        let live = self.live.lock().unwrap();
+        live.seats
+            .iter()
+            .find(|s| s.view.player == player)
+            .or_else(|| live.seats.first())
+            .map(|s| Arc::clone(&s.relay))
+    }
+
+    /// Take a seat for `player` and start their game.
+    ///
+    /// Joining a stream already running for someone else does not drop the
+    /// newcomer into the first player's window. They get their own instance of
+    /// the game, as on a cloud-gaming server. A game that refuses to run
+    /// twice (it exits at once, or never opens a window) falls back to sharing
+    /// the first instance, and says so.
+    pub fn play(
+        &self,
+        game_id: &str,
+        spec: &StreamClientSpec,
+        player: &str,
+    ) -> Result<StreamSessionView> {
         if !can_host_here() {
             anyhow::bail!(
                 "A stream has to start on a desktop. This device can join one as a player, but \
                  it cannot capture a game window."
             );
         }
-        // One start at a time. Without this, two requests both see an idle
-        // manager, both spawn a game and an encoder, and the second assignment
-        // drops the first session without killing its children.
+        // One start at a time. Without this, two requests both see a free seat,
+        // both spawn a game, and the second assignment drops the first.
         let _starting = self.start_lock.lock().unwrap();
+        self.reap();
+
         {
             let live = self.live.lock().unwrap();
-            if let Some(s) = live.as_ref() {
-                if s.view.state == "active" || s.view.state == "game_only" {
-                    anyhow::bail!(
-                        "\"{}\" is already streaming. Stop it before starting another.",
-                        s.view.game_name
-                    );
+            if let Some(seat) = live.seats.iter().find(|s| s.view.player == player) {
+                if seat.view.game_id == game_id {
+                    return Ok(seat.view.clone());
                 }
+                anyhow::bail!(
+                    "\"{}\" is already streaming to you. Leave it before starting another game.",
+                    seat.view.game_name
+                );
+            }
+            if live.seats.len() >= MAX_SEATS {
+                anyhow::bail!(
+                    "{} players are already streaming from this host. Wait for one to leave.",
+                    MAX_SEATS
+                );
             }
         }
 
@@ -359,127 +596,293 @@ impl StreamManager {
             anyhow::bail!("{} is missing. Remove it and add it again.", game.exe);
         }
 
-        // Launch the game from its own folder: most titles resolve assets and
-        // saves relative to the working directory.
-        let mut command = Command::new(&exe);
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
-        }
-        let game_child = command
-            .spawn()
-            .with_context(|| format!("could not start {}", exe.display()))?;
+        // Remember the user's current window so the launched game stays tucked in
+        // the background and never hijacks focus on the host laptop.
+        let prev_fg = crate::stream_relay::StreamRelay::current_foreground_hwnd();
+        let exe_stem = exe.file_stem().map(|s| s.to_string_lossy().to_string());
 
-        let sunshine_path = find_sunshine();
-        // A Sunshine the user already runs is left alone: starting a second
-        // copy only fights over the ports, and stopping this session must not
-        // kill an instance Mesh-Compute did not start.
-        let sunshine_child = if sunshine_listening() {
+        // Another seat already running this same game: this player gets a
+        // second instance, which has to be told apart from the first.
+        let first_instance = {
+            let live = self.live.lock().unwrap();
+            live.seats
+                .iter()
+                .find(|s| s.view.game_id == game_id && s.game.is_some())
+                .map(|s| (Arc::clone(&s.relay), s.view.clone()))
+        };
+
+        let mut note: Option<String> = None;
+        // A desktop app takes real mouse and keyboard, so two copies would
+        // fight over them: later players join the one already open.
+        let join_app = game.desktop_app && first_instance.is_some();
+        let mut game_child = if join_app {
             None
         } else {
-            sunshine_path.as_ref().and_then(|p| match sunshine_command(p).spawn() {
-                Ok(child) => Some(child),
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not start sunshine");
-                    None
+            Some(launch_game(&exe)?)
+        };
+        let mut root_pid = game_child.as_ref().map(|c| c.id());
+        let mut mode = if join_app { "shared" } else { "own" };
+
+        if let Some((first_relay, first_view)) = first_instance.as_ref().filter(|_| !join_app) {
+            // Give a second copy a moment to prove it can live next to the
+            // first. Single-instance titles hand off to the running copy and
+            // exit within moments.
+            let deadline = Instant::now() + std::time::Duration::from_millis(2500);
+            let mut died = false;
+            while Instant::now() < deadline {
+                if let Some(child) = game_child.as_mut() {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        died = true;
+                        break;
+                    }
                 }
-            })
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if died {
+                game_child = None;
+                root_pid = None;
+                mode = "shared";
+                note = Some(format!(
+                    "{} cannot run twice on one machine, so you are sharing {}'s copy. \
+                     Inputs from both of you reach the same game.",
+                    game.name,
+                    if first_view.player == HOST_PLAYER { "the host" } else { "another player" },
+                ));
+                // Share the first copy's relay below.
+                let _ = first_relay;
+            }
+        }
+
+        let relay = if mode == "shared" {
+            let (r, _) = first_instance.as_ref().unwrap();
+            Arc::clone(r)
+        } else {
+            let r = Arc::new(crate::stream_relay::StreamRelay::new());
+            r.set_target_game(root_pid, exe_stem, !game.desktop_app, prev_fg);
+            // Many games draw nothing and ignore posted input until they
+            // really have focus, so games get it too, while hidden.
+            r.set_direct(true);
+            r
         };
 
-        let already_listening = sunshine_listening();
-        let sunshine_active = sunshine_child.is_some() || already_listening;
-        let state = if sunshine_active { "active" } else { "game_only" };
-        let warning = if !sunshine_active {
-            Some(
-                "The game is running, but no encoder is listening. Install Sunshine on this \
-                 machine to capture and stream it; Moonlight on the player's device then \
-                 connects to the address below."
-                    .to_string(),
-            )
-        } else if sunshine_child.is_some() && !already_listening {
-            // The process is up but its ports are not open yet; Sunshine on a
-            // cold start spends a while probing encoders before it listens.
-            Some(SUNSHINE_STARTING_NOTE.to_string())
-        } else {
-            None
-        };
+        // Optionally start Sunshine alongside if installed, while Mesh-Compute's
+        // built-in StreamRelay serves video, audio and touch/gamepad input
+        // directly to the Mesh-Compute mobile app over port 8080.
+        {
+            let mut live = self.live.lock().unwrap();
+            if live.sunshine.is_none() && !sunshine_listening() {
+                if let Some(p) = find_sunshine() {
+                    match sunshine_command(&p).spawn() {
+                        Ok(child) => live.sunshine = Some(child),
+                        Err(e) => tracing::warn!(error = %e, "could not start sunshine"),
+                    }
+                }
+            }
+        }
 
         let (width, height, fps, bitrate) = encode_plan(spec);
+        relay.update_spec(crate::stream_relay::CaptureSpec::clamped(
+            width, height, fps, 62,
+        ));
         let view = StreamSessionView {
             session_id: format!("stream_{:x}", now_ms() as u64),
             game_id: game.id.clone(),
             game_name: game.name.clone(),
             endpoint: format!("{}:{}", lan_address(), STREAM_PORT),
-            state: state.into(),
+            state: "active".into(),
             started_at_ms: now_ms(),
             width,
             height,
             fps,
             bitrate_kbps: bitrate,
-            codec: "h264".into(),
-            warning,
+            codec: "mesh-stream".into(),
+            warning: note,
+            player: player.to_string(),
+            mode: mode.into(),
         };
 
-        *self.live.lock().unwrap() = Some(LiveSession {
+        let mut live = self.live.lock().unwrap();
+        if live.seats.is_empty() {
+            let _ = std::fs::remove_file(self.log_path());
+            self.log_line(&format!("SERVER started on {}", view.endpoint));
+            self.open_console();
+        }
+        self.log_line(&format!(
+            "JOIN {player}: {} ({} copy, {}x{} @ {} fps)",
+            game.name, mode, width, height, fps
+        ));
+        live.seats.push(Seat {
             view: view.clone(),
-            game: Some(game_child),
-            sunshine: sunshine_child,
+            relay,
+            game: game_child,
+            root_pid,
         });
+        refresh_exclusions(&live.seats);
 
         tracing::info!(
             game = %game.name,
+            player,
+            mode,
             endpoint = %view.endpoint,
-            "streaming session started"
+            "streaming seat started"
         );
         Ok(view)
     }
 
-    pub fn stop(&self) -> Result<Option<StreamSessionView>> {
+    /// The host starting a game on its own machine is just the host's seat.
+    pub fn start(&self, game_id: &str, spec: &StreamClientSpec) -> Result<StreamSessionView> {
+        self.play(game_id, spec, HOST_PLAYER)
+    }
+
+    /// A player leaves. Only their own instance goes away.
+    pub fn leave(&self, player: &str) -> Result<Option<StreamSessionView>> {
         let mut live = self.live.lock().unwrap();
-        let Some(mut session) = live.take() else {
+        let Some(idx) = live.seats.iter().position(|s| s.view.player == player) else {
             return Ok(None);
         };
-        let mut unconfirmed = false;
-        if let Some(child) = session.game.as_mut() {
-            // A launcher (Steam, an app-exec alias, a Store app) can spawn the
-            // real program and exit at once. When that happened there is no
-            // process of ours left to end, and pretending otherwise would leave
-            // the game running behind a "stopped" label. `kill_tree` reports
-            // whether Windows actually found a live process, which is the only
-            // honest signal available here.
-            unconfirmed = !kill_tree(child);
+        let view = close_seat(live.seats.remove(idx));
+        self.log_line(&format!("LEFT {player}"));
+        if live.seats.is_empty() {
+            self.close_console();
         }
-        if let Some(child) = session.sunshine.as_mut() {
-            let _ = kill_tree(child);
+        refresh_exclusions(&live.seats);
+        end_encoder_if_idle(&mut live);
+        Ok(Some(view))
+    }
+
+    /// The host ends the whole stream: every player's game, and the encoder.
+    pub fn stop(&self) -> Result<Option<StreamSessionView>> {
+        let mut live = self.live.lock().unwrap();
+        if live.seats.is_empty() {
+            return Ok(None);
         }
-        // Do not let `Drop` run the kills a second time.
-        session.game = None;
-        session.sunshine = None;
-        session.view.state = "stopped".into();
-        if unconfirmed {
-            let note = "The program had already exited, or it handed off to a process Mesh-Compute \
-                        did not start (a launcher or Store app). If it is still on screen, close it \
-                        from its own window.";
-            session.view.warning = Some(match session.view.warning.take() {
-                Some(existing) => format!("{existing} {note}"),
-                None => note.to_string(),
-            });
+        let mut first: Option<StreamSessionView> = None;
+        let seats: Vec<Seat> = live.seats.drain(..).collect();
+        for seat in seats {
+            let view = close_seat(seat);
+            if first.is_none() || view.player == HOST_PLAYER {
+                first = Some(view);
+            }
         }
-        tracing::info!(game = %session.view.game_name, unconfirmed, "streaming session stopped");
-        // `LiveSession` now implements `Drop`, so its fields cannot be moved out.
-        // `game`/`sunshine` are already `None`, so the drop is a no-op here and
-        // returning a copy of the view preserves the original behaviour.
-        Ok(Some(session.view.clone()))
+        end_encoder_if_idle(&mut live);
+        self.log_line("SERVER stopped by the host");
+        self.close_console();
+        Ok(first)
+    }
+
+    /// Reclaim seats nobody is using: a joined player who walked away, or a
+    /// game that closed itself before ever opening a window.
+    fn reap(&self) {
+        let mut live = self.live.lock().unwrap();
+        let mut gone = Vec::new();
+        for (i, seat) in live.seats.iter_mut().enumerate() {
+            let abandoned = seat.view.player != HOST_PLAYER
+                && seat.relay.viewer_count() == 0
+                && seat.relay.idle_ms() > SEAT_IDLE_LIMIT_MS;
+            let dead_on_arrival = match seat.game.as_mut() {
+                Some(child) => {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                        && !seat.relay.has_window()
+                        && seat.relay.viewer_count() == 0
+                        && seat.relay.idle_ms() > 30_000
+                }
+                None => false,
+            };
+            if abandoned || dead_on_arrival {
+                gone.push(i);
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        for i in gone.into_iter().rev() {
+            let seat = live.seats.remove(i);
+            tracing::info!(player = %seat.view.player, "reclaiming an idle streaming seat");
+            close_seat(seat);
+        }
+        refresh_exclusions(&live.seats);
+        end_encoder_if_idle(&mut live);
     }
 }
 
-impl Drop for LiveSession {
+fn launch_game(exe: &Path) -> Result<Child> {
+    // Launch the game from its own folder: most titles resolve assets and
+    // saves relative to the working directory.
+    let mut command = Command::new(exe);
+    if let Some(dir) = exe.parent() {
+        command.current_dir(dir);
+    }
+    command
+        .spawn()
+        .with_context(|| format!("could not start {}", exe.display()))
+}
+
+/// Tell every seat which processes belong to its neighbours.
+fn refresh_exclusions(seats: &[Seat]) {
+    for seat in seats {
+        let others: Vec<u32> = seats
+            .iter()
+            .filter(|o| !std::ptr::eq(*o, seat))
+            .filter_map(|o| o.root_pid)
+            .collect();
+        seat.relay.set_exclude_roots(others);
+    }
+}
+
+fn end_encoder_if_idle(live: &mut LiveSessions) {
+    if live.seats.is_empty() {
+        if let Some(mut child) = live.sunshine.take() {
+            let _ = kill_tree(&mut child);
+        }
+    }
+}
+
+/// End one seat: stop its capture, then its game if it owns one.
+fn close_seat(mut seat: Seat) -> StreamSessionView {
+    let shared = seat.game.is_none();
+    if !shared {
+        seat.relay.set_target_game(None, None, false, None);
+        seat.relay.stop_all();
+    }
+    let mut unconfirmed = false;
+    if let Some(child) = seat.game.as_mut() {
+        // A launcher (Steam, an app-exec alias, a Store app) can spawn the
+        // real program and exit at once. When that happened there is no
+        // process of ours left to end, and pretending otherwise would leave
+        // the game running behind a "stopped" label. `kill_tree` reports
+        // whether Windows actually found a live process, which is the only
+        // honest signal available here.
+        unconfirmed = !kill_tree(child);
+    }
+    seat.game = None;
+    let mut view = seat.view.clone();
+    view.state = "stopped".into();
+    if unconfirmed {
+        let note = "The program had already exited, or it handed off to a process Mesh-Compute \
+                    did not start (a launcher or Store app). If it is still on screen, close it \
+                    from its own window.";
+        view.warning = Some(match view.warning.take() {
+            Some(existing) => format!("{existing} {note}"),
+            None => note.to_string(),
+        });
+    }
+    tracing::info!(game = %view.game_name, player = %view.player, unconfirmed, "streaming seat closed");
+    view
+}
+
+impl Drop for Seat {
     fn drop(&mut self) {
-        // A session dropped without an explicit stop — app quit, Ctrl+C, a
-        // crash — must not leave the game and the encoder running. The game is
-        // killed by its whole tree so a launcher's real program goes too.
+        // A seat dropped without an explicit stop (app quit, Ctrl+C, a crash)
+        // must not leave the game running. The game is killed by its whole
+        // tree so a launcher's real program goes too.
         if let Some(child) = self.game.as_mut() {
             let _ = kill_tree(child);
         }
+    }
+}
+
+impl Drop for LiveSessions {
+    fn drop(&mut self) {
         if let Some(child) = self.sunshine.as_mut() {
             let _ = kill_tree(child);
         }
@@ -787,7 +1190,10 @@ pub fn probe() -> StreamProbe {
     let sunshine_path = find_sunshine();
     let sunshine_installed = sunshine_path.is_some();
     let sunshine_running = sunshine_listening();
-    let (gpu_model, encoders) = detect_gpu();
+    let (gpu_model, mut encoders) = detect_gpu();
+    if !encoders.iter().any(|e| e == "mesh-native") {
+        encoders.insert(0, "mesh-native".to_string());
+    }
     let ffmpeg = which("ffmpeg").is_some();
     let lan_ips = crate::control::local_lan_ips();
     let host_name = std::env::var("COMPUTERNAME")
@@ -796,12 +1202,6 @@ pub fn probe() -> StreamProbe {
     let can_host = can_host_here();
 
     let mut blockers = Vec::new();
-    if !sunshine_installed {
-        blockers.push(
-            "Sunshine is not installed on this machine, so there is no encoder to capture the game."
-                .into(),
-        );
-    }
     if !can_host {
         blockers.push(
             "This device can join a stream but not start one. A phone has no way to capture a \
@@ -812,21 +1212,14 @@ pub fn probe() -> StreamProbe {
 
     let mut notes = Vec::new();
     notes.push(
-        "Players use Moonlight. Its Android build ships armeabi-v7a, so 32-bit phones work."
+        "Built-in cloud gaming server: Android phones play directly inside the Mesh-Compute app (no extra apps needed)."
             .into(),
     );
     notes.push(
-        "720p30 needs about 10 Mbps on the LAN; 1080p60 needs about 25 Mbps.".into(),
+        "720p30 needs about 10 Mbps on the LAN; 540p30 works smoothly on slower Wi-Fi.".into(),
     );
-    if sunshine_installed && !sunshine_running {
-        notes.push(
-            "Sunshine is installed but not listening yet. Starting a game starts it; it can \
-             take about half a minute before players can connect."
-                .into(),
-        );
-    }
     if let Some(enc) = encoders.first() {
-        notes.push(format!("Preferred encoder: {enc}."));
+        notes.push(format!("Active stream path: {enc}."));
     }
 
     StreamProbe {
@@ -840,12 +1233,8 @@ pub fn probe() -> StreamProbe {
         ffmpeg,
         gpu_model,
         encoders,
-        codec: "h264".into(),
-        // "Ready" means an encoder exists, so a stream can be started; whether
-        // it is listening *now* is `sunshine_running`, and it is started with
-        // the game. Saying `ready` only when already running made the badge
-        // claim a running encoder before the user had even picked a game.
-        ready: sunshine_installed && can_host,
+        codec: "mesh-stream".into(),
+        ready: can_host,
         can_host,
         player_platforms: player_platforms(),
         blockers,
@@ -862,17 +1251,14 @@ pub fn can_host_here() -> bool {
     !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
-/// The platforms Moonlight ships a player for — i.e. everything that can *watch*
-/// a stream. A phone is in this list; it is only ever in this list.
+/// Everything that can join and play a live game stream from this host.
 pub fn player_platforms() -> Vec<String> {
     vec![
+        "Android (Mesh-Compute app — built-in player)".into(),
+        "Web Browser (built-in player)".into(),
         "Windows".into(),
         "macOS".into(),
         "Linux".into(),
-        "Android (including 32-bit armeabi-v7a)".into(),
-        "iOS".into(),
-        "Apple TV / tvOS".into(),
-        "Raspberry Pi".into(),
     ]
 }
 
@@ -1164,6 +1550,243 @@ pub fn browse(raw: &str) -> Result<BrowseResult> {
         entries,
         executables,
     })
+}
+
+fn detect_installed_games() -> Vec<(String, PathBuf, String)> {
+    let mut found: Vec<(String, PathBuf, String)> = Vec::new();
+    #[cfg(windows)]
+    {
+        detect_steam_games(&mut found);
+        detect_epic_games(&mut found);
+        detect_games_folders(&mut found);
+        detect_emulators(&mut found);
+    }
+    found
+}
+
+#[cfg(windows)]
+fn is_helper_exe(path: &Path) -> bool {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    stem.contains("unins")
+        || stem.contains("setup")
+        || stem.contains("redist")
+        || stem.contains("vcredist")
+        || stem.contains("crash")
+        || stem.contains("updater")
+        || stem.contains("report")
+        || stem == "dxsetup"
+        || stem == "ue4prereqsetup_x64"
+}
+
+#[cfg(windows)]
+fn pick_largest_game_exe(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+            && !is_helper_exe(&p)
+        {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if best.as_ref().map(|(b, _)| size > *b).unwrap_or(true) {
+                best = Some((size, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(windows)]
+fn parse_vdf_kv(line: &str) -> Option<(&str, &str)> {
+    let mut parts = line.split('"');
+    let _ = parts.next()?;
+    let key = parts.next()?;
+    let _ = parts.next()?;
+    let val = parts.next()?;
+    Some((key, val))
+}
+
+#[cfg(windows)]
+fn detect_steam_games(out: &mut Vec<(String, PathBuf, String)>) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(output) = Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if let Some((_, rhs)) = line.split_once("REG_SZ") {
+                    let p = PathBuf::from(rhs.trim().replace('/', "\\"));
+                    if p.is_dir() {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let default_steam = PathBuf::from(r"C:\Program Files (x86)\Steam");
+    if default_steam.is_dir() && !roots.contains(&default_steam) {
+        roots.push(default_steam);
+    }
+
+    let mut libraries = Vec::new();
+    for root in roots {
+        let lib_vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(raw) = std::fs::read_to_string(&lib_vdf) {
+            for line in raw.lines() {
+                if let Some((k, v)) = parse_vdf_kv(line) {
+                    if k.eq_ignore_ascii_case("path") {
+                        let lib = PathBuf::from(v.replace("\\\\", "\\"));
+                        if lib.is_dir() && !libraries.contains(&lib) {
+                            libraries.push(lib);
+                        }
+                    }
+                }
+            }
+        }
+        if !libraries.contains(&root) {
+            libraries.push(root);
+        }
+    }
+
+    for lib in libraries {
+        let steamapps = lib.join("steamapps");
+        let Ok(entries) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut name = None;
+            let mut installdir = None;
+            for line in raw.lines() {
+                if let Some((k, v)) = parse_vdf_kv(line) {
+                    if k == "name" {
+                        name = Some(v.to_string());
+                    } else if k == "installdir" {
+                        installdir = Some(v.to_string());
+                    }
+                }
+            }
+            let (Some(title), Some(dir_name)) = (name, installdir) else {
+                continue;
+            };
+            let lower = title.to_ascii_lowercase();
+            if lower.contains("redistributable")
+                || lower.contains("steamworks")
+                || lower.starts_with("proton")
+                || lower == "steamvr"
+            {
+                continue;
+            }
+            let game_dir = steamapps.join("common").join(&dir_name);
+            if let Some(exe) = pick_largest_game_exe(&game_dir) {
+                out.push((title, exe, "detected".into()));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn detect_epic_games(out: &mut Vec<(String, PathBuf, String)>) {
+    let manifests = Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    let Ok(entries) = std::fs::read_dir(manifests) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("item") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(name) = val.get("DisplayName").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(loc) = val.get("InstallLocation").and_then(Value::as_str) else {
+            continue;
+        };
+        let launch = val.get("LaunchExecutable").and_then(Value::as_str).unwrap_or("");
+        let dir = Path::new(loc);
+        let exe = if !launch.is_empty() && dir.join(launch).is_file() {
+            dir.join(launch)
+        } else if let Some(found) = pick_largest_game_exe(dir) {
+            found
+        } else {
+            continue;
+        };
+        out.push((name.to_string(), exe, "detected".into()));
+    }
+}
+
+#[cfg(windows)]
+fn detect_games_folders(out: &mut Vec<(String, PathBuf, String)>) {
+    for drive in ['C', 'D', 'E', 'F'] {
+        let root = PathBuf::from(format!("{drive}:\\Games"));
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(exe) = pick_largest_game_exe(&p) {
+                    out.push((name, exe, "detected".into()));
+                }
+            } else if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+                && !is_helper_exe(&p)
+            {
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Game".into());
+                out.push((name, p, "detected".into()));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn detect_emulators(out: &mut Vec<(String, PathBuf, String)>) {
+    let known = [
+        (
+            "BlueStacks (Free Fire / PUBG)",
+            r"C:\Program Files\BlueStacks_nxt\HD-Player.exe",
+        ),
+        (
+            "GameLoop (PUBG / Free Fire)",
+            r"C:\Program Files\TxGameAssistant\ui\AndroidEmulatorEn.exe",
+        ),
+        ("LDPlayer", r"C:\LDPlayer\LDPlayer9\dnplayer.exe"),
+    ];
+    for (label, path_str) in known {
+        let p = PathBuf::from(path_str);
+        if p.is_file() {
+            out.push((label.to_string(), p, "detected".into()));
+        }
+    }
 }
 
 fn now_ms() -> i64 {

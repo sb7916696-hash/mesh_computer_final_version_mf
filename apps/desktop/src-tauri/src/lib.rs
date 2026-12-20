@@ -659,6 +659,92 @@ async fn agent_cancel(state: State<'_, DesktopState>, task_id: String) -> Result
 }
 
 #[tauri::command]
+async fn agent_remote(state: State<'_, DesktopState>, request: Option<Value>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/remote", request).await)
+}
+
+#[tauri::command]
+async fn agent_remote_stop(state: State<'_, DesktopState>, id: String) -> Result<Reply, String> {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    Ok(agent_call(&state, &format!("/v1/remote/{safe}/stop"), Some(json!({}))).await)
+}
+
+#[tauri::command]
+async fn agent_llama_split(state: State<'_, DesktopState>, on: Option<bool>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/llama-split", on.map(|on| json!({ "on": on }))).await)
+}
+
+const LAUNCH_PROGRAMS: &[&str] = &["python.exe", "node.exe", "ffmpeg.exe", "blender.exe"];
+
+/// Programs currently decided before they start.
+#[tauri::command]
+async fn launch_managed() -> Vec<String> {
+    LAUNCH_PROGRAMS
+        .iter()
+        .filter(|exe| {
+            let key = format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\{exe}"
+            );
+            hidden_command("reg")
+                .args(["query", &key, "/v", "MeshManaged"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .map(|exe| exe.to_string())
+        .collect()
+}
+
+/// Changing this writes to the registry, so Windows asks for approval.
+#[tauri::command]
+async fn set_launch_managed(exe: String, on: bool) -> Result<(), String> {
+    if !LAUNCH_PROGRAMS.contains(&exe.as_str()) {
+        return Err("not a program Mesh can manage".into());
+    }
+    let shim = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("mesh-launch.exe");
+    let action = if on { "add" } else { "remove" };
+    let script = format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '--ifeo','{action}','{exe}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        shim.display().to_string().replace('\'', "''")
+    );
+    let status = hidden_command("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("not changed (administrator approval is needed)".into())
+    }
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+#[tauri::command]
+async fn agent_apps(state: State<'_, DesktopState>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/apps", None).await)
+}
+
+#[tauri::command]
+async fn agent_app_rule(
+    state: State<'_, DesktopState>,
+    name: String,
+    rule: String,
+) -> Result<Reply, String> {
+    let body = json!({ "name": name, "rule": rule });
+    Ok(agent_call(&state, "/v1/apps", Some(body)).await)
+}
+
+#[tauri::command]
 async fn agent_policy(state: State<'_, DesktopState>) -> Result<Reply, String> {
     Ok(agent_call(&state, "/v1/policy", None).await)
 }
@@ -1811,7 +1897,9 @@ async fn coordinator_stream(
     };
     let (path, body) = match action.as_str() {
         "probe" => ("/api/v1/stream/probe".to_string(), None),
+        "summary" => ("/api/v1/stream/summary".to_string(), None),
         "library" => ("/api/v1/stream/library".to_string(), None),
+        "scan" => (format!("/api/v1/stream/scan{query}"), Some(json!({}))),
         "session" => ("/api/v1/stream/session".to_string(), None),
         "add" => (
             format!("/api/v1/stream/library/add{query}"),
@@ -1823,6 +1911,14 @@ async fn coordinator_stream(
         ),
         "start" => (
             format!("/api/v1/stream/start{query}"),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "play" => (
+            format!("/api/v1/stream/play{query}"),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
+        "input" => (
+            format!("/api/v1/stream/input{query}"),
             Some(payload.unwrap_or_else(|| json!({}))),
         ),
         "stop" => (
@@ -2326,6 +2422,7 @@ fn mesh_firewall_ports() -> Vec<(&'static str, &'static str)> {
         // it is not part of the reachability test.
         ("TCP", "11434"),
         ("UDP", "50000"),
+        ("UDP", "5353"),
         ("TCP", "50052-50064"),
         // "Stream with mesh": Moonlight players on other devices reach
         // Sunshine's ports on the host. Without them a stream is refused before
@@ -2486,9 +2583,11 @@ async fn request_firewall_access() -> Result<Value, String> {
                 let mut parts: Vec<String> = Vec::new();
                 for (proto, port) in mesh_firewall_ports() {
                     for dir in ["in", "out"] {
+                        let edge = if dir == "in" && (proto == "UDP" || port == "8080") { " edge=yes" } else { "" };
+                        let actual_port = if port == "8080" { "8080-8099" } else { port };
                         parts.push(format!(
-                            "netsh advfirewall firewall delete rule name=\"Mesh-Compute {} {}\" dir={} | Out-Null; netsh advfirewall firewall add rule name=\"Mesh-Compute {} {}\" dir={} action=allow protocol={} localport={} profile=any enable=yes | Out-Null",
-                            proto, port, dir, proto, port, dir, proto, port
+                            "netsh advfirewall firewall delete rule name=\"Mesh-Compute {} {}\" dir={} | Out-Null; netsh advfirewall firewall add rule name=\"Mesh-Compute {} {}\" dir={} action=allow protocol={} localport={} profile=any enable=yes{} | Out-Null",
+                            proto, actual_port, dir, proto, actual_port, dir, proto, actual_port, edge
                         ));
                     }
                 }
@@ -2539,9 +2638,44 @@ async fn request_firewall_access() -> Result<Value, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// The game or app being played gets its own full-screen window, like a game,
+/// instead of a panel inside the dashboard. `async` because creating a window
+/// from a synchronous command deadlocks on Windows.
+#[tauri::command]
+async fn open_player(app: tauri::AppHandle, game: String) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(old) = app.get_webview_window("player") {
+        let _ = old.destroy();
+    }
+    let name = encode_query_value(&game);
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        "player",
+        tauri::WebviewUrl::App(format!("index.html#player/{name}").into()),
+    )
+    .title(format!("{game} - Mesh-Compute"))
+    .fullscreen(true)
+    .focused(true)
+    .build()
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn close_player(app: tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("player") {
+        let _ = window.destroy();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
+            // Closing the player only leaves the game; the room stays.
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
 
@@ -2639,12 +2773,21 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            open_player,
+            close_player,
             settings_load,
             settings_save,
             agent_identity,
             agent_status,
             agent_policy,
             agent_policy_set,
+            agent_apps,
+            agent_llama_split,
+            launch_managed,
+            set_launch_managed,
+            agent_remote,
+            agent_remote_stop,
+            agent_app_rule,
             agent_decide,
             agent_decisions,
             agent_coverage,

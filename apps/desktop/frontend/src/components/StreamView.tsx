@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   formatRelative,
+  getBrowserCoordinator,
   isUnreachable,
   type BrowseResult,
   type ControllerLayout,
@@ -14,22 +15,15 @@ import { useApi } from '../hooks/useApi'
 import { Badge, Empty, ErrorNote, Icon, Loading, Panel, PanelHead, ScopeLabel } from './ui'
 
 // ---------------------------------------------------------------------------
-// Stream with mesh.
+// Stream with mesh — built-in cloud gaming inside one Mesh-Compute app.
 //
-// The host picks a game (an .exe, or a folder that holds one), starts a
-// session, and the room plays it. Video and input travel through Sunshine and
-// Moonlight, which is what every real cloud-gaming stack does: the host
-// encodes H.264/HEVC with the GPU, the client decodes and sends input back.
-// Moonlight ships an armeabi-v7a build, so a 32-bit Android phone is a normal
-// client here, not a special case.
-//
-// Everything below the session is honest about what is and is not installed on
-// this machine: the probe reports Sunshine, the GPU encoder and the actual
-// address to type, and refuses to claim "ready" when it is not.
+// The host laptop runs and captures the game (like an LLM server), and any
+// joined phone plays it directly inside the Mesh-Compute app with native
+// multi-touch controls (Shooter / Gamepad / Touch Mouse) and live audio.
 // ---------------------------------------------------------------------------
 
-/** Read this device's display, input and platform facts. The phone is the
- *  only source of truth for its own screen, so the layout maths asks it. */
+type ControlPreset = 'shooter' | 'gamepad' | 'mouse'
+
 function readClientSpec(): StreamClientSpec {
   const nav = typeof navigator !== 'undefined' ? navigator : undefined
   let screenW =
@@ -46,11 +40,7 @@ function readClientSpec(): StreamClientSpec {
       : 1
   let refresh = 60
 
-  // The Android shell can read these exactly; the browser cannot expose panel
-  // refresh at all, so 60 is the honest default there.
-  const bridge = (window as unknown as {
-    MeshAndroid?: { getDisplayInfo?: () => string }
-  }).MeshAndroid
+  const bridge = window.MeshAndroid
   if (bridge?.getDisplayInfo) {
     try {
       const info = JSON.parse(bridge.getDisplayInfo()) as {
@@ -66,7 +56,7 @@ function readClientSpec(): StreamClientSpec {
       }
       if (info.refreshHz && info.refreshHz > 1) refresh = info.refreshHz
     } catch {
-      // keep the browser's numbers
+      // keep browser numbers
     }
   }
 
@@ -97,18 +87,18 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
   const sessionFetcher = useCallback(() => api.streamSession(), [])
 
   const probe = useApi(probeFetcher, 15_000)
-  const library = useApi(libraryFetcher, 0)
+  const library = useApi(libraryFetcher, 4000)
   const session = useApi(sessionFetcher, 4000)
 
   const [spec, setSpec] = useState<StreamClientSpec>(() => readClientSpec())
   const [layout, setLayout] = useState<ControllerLayout | null>(null)
+  const [preset, setPreset] = useState<ControlPreset>('shooter')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
+  const [browserPlaying, setBrowserPlaying] = useState<{ gameName: string } | null>(null)
 
-  // Keep the device facts current: rotating the phone changes them, and the
-  // overlay must follow without a reload.
   useEffect(() => {
     const update = () => setSpec(readClientSpec())
     window.addEventListener('resize', update)
@@ -119,8 +109,6 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
     }
   }, [])
 
-  // The overlay is computed by the daemon from the spec above, so the numbers
-  // on screen come from the same code that would drive a client.
   useEffect(() => {
     let cancelled = false
     api
@@ -154,12 +142,34 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
-  const unreachable = isUnreachable(probe.error) || isUnreachable(library.error)
+  const launchPlayer = (gameId: string, gameName: string) => {
+    if (window.MeshAndroid?.openGamePlayer) {
+      const nodeId = localStorage.getItem('mesh_node_id') || ''
+      window.MeshAndroid.openGamePlayer(
+        getBrowserCoordinator(),
+        gameId,
+        gameName,
+        nodeId,
+        preset,
+      )
+    } else if (api.isDesktop) {
+      void api.openPlayer(gameName)
+    } else {
+      setBrowserPlaying({ gameName })
+    }
+  }
 
-  // Stopping can come back with something the host must know: a launcher may
-  // have started the game in a process Mesh-Compute does not own, so the
-  // program is still open even though the session ended. Say so instead of
-  // claiming the stream is closed.
+  const handlePlayGame = (game: StreamGame) => {
+    void run(
+      `play:${game.id}`,
+      async () => {
+        const res = await api.streamPlay(game.id, spec)
+        await session.refetch()
+        launchPlayer(res.session.game_id, res.session.game_name)
+      },
+    )
+  }
+
   const stopStream = () =>
     void run(
       'stop',
@@ -169,6 +179,8 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
       },
       () => session.refetch(),
     )
+
+  const unreachable = isUnreachable(probe.error) || isUnreachable(library.error)
 
   return (
     <div className="space-y-4">
@@ -186,67 +198,124 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
         </div>
       )}
 
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
-        {/* --- Host side ------------------------------------------------ */}
-        <div className="space-y-4">
-          <Panel>
-            <PanelHead
-              title="Stream with mesh"
-              detail={
-                isAdmin
-                  ? 'Run a game here; the room plays it over the network.'
-                  : `Games stream from ${probe.data?.host_name ?? 'the host'}. You can play from this device.`
-              }
-              action={
-                <Badge
-                  tone={
-                    probe.data?.ready
-                      ? 'ok'
-                      : unreachable
-                        ? 'bad'
-                        : probe.data
-                          ? 'warn'
-                          : 'neutral'
-                  }
-                >
-                  {probe.data?.ready
-                    ? 'host ready'
-                    : unreachable
-                      ? 'unreachable'
-                      : probe.data
-                        ? 'encoder missing'
-                        : 'checking…'}
-                </Badge>
-              }
-            />
-            <HostCapability probe={probe.data ?? null} loading={probe.loading && !probe.data} />
-          </Panel>
+      {/* Prominent Live Cloud Stream banner for players */}
+      {live && streaming && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3"
+          style={{ borderColor: 'var(--ok)', background: 'var(--surface)' }}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <Badge tone="ok" dot>live on host</Badge>
+              <p className="truncate text-[13.5px] font-semibold">{live.game_name}</p>
+            </div>
+            <p className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-3)' }}>
+              {live.width}×{live.height} @ {live.fps} FPS · Ready to play inside this app
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {!isAdmin && (
+              <button
+                type="button"
+                onClick={() => launchPlayer(live.game_id, live.game_name)}
+                className="btn-primary btn-sm"
+              >
+                <Icon name="play" className="h-3.5 w-3.5" />
+                Play Now
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={stopStream}
+                disabled={busy === 'stop'}
+                className="btn-secondary btn-sm"
+              >
+                {busy === 'stop' ? 'Stopping…' : 'Stop Stream'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
+        {/* --- Host & Game Library -------------------------------------- */}
+        <div className="space-y-4">
           <Panel>
             <PanelHead
               title="Game library"
               detail={
                 isAdmin
-                  ? "Point at a game's .exe, or at the folder that contains it."
-                  : 'Games the host has made available to this room.'
+                  ? 'Detected and added games on this PC. Mobile devices play them from here.'
+                  : `Games available from ${probe.data?.host_name ?? 'the host laptop'}. Tap Play to launch on this phone.`
               }
               action={
-                <button
-                  type="button"
-                  onClick={() => setPicking(true)}
-                  className="btn-secondary btn-sm"
-                  disabled={!isAdmin}
-                  title={isAdmin ? undefined : 'The game must run on the host machine'}
-                >
-                  <Icon name="plus" className="h-3.5 w-3.5" />
-                  Add game
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {isAdmin && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run('scan', () => api.streamScan(), () => library.refetch())
+                        }
+                        className="btn-secondary btn-sm"
+                        disabled={busy === 'scan'}
+                        title="Scan Steam, Epic, Games folders, and emulators"
+                      >
+                        {busy === 'scan' ? 'Scanning…' : 'Detect games'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPicking(true)}
+                        className="btn-primary btn-sm"
+                      >
+                        <Icon name="plus" className="h-3.5 w-3.5" />
+                        Add game
+                      </button>
+                    </>
+                  )}
+                  {!isAdmin && (
+                    <Badge tone={games.length > 0 ? 'ok' : 'neutral'}>
+                      {games.length} {games.length === 1 ? 'game' : 'games'}
+                    </Badge>
+                  )}
+                </div>
               }
             />
+
+            {!isAdmin && games.length > 0 && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[11px]"
+                style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)' }}
+              >
+                <span style={{ color: 'var(--ink-3)' }}>Touch controls preset:</span>
+                <div className="flex gap-1">
+                  {([
+                    ['shooter', 'Shooter (PUBG / FF)'],
+                    ['gamepad', 'Gamepad'],
+                    ['mouse', 'Touch Mouse'],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setPreset(key)}
+                      className={preset === key ? 'btn-primary btn-sm' : 'btn-quiet btn-sm'}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {library.data && games.length === 0 ? (
               <Empty
-                title="No games yet"
-                hint="Add a game executable or its folder. Nothing is installed or modified: Mesh-Compute only launches what you point it at."
+                title="No games detected yet"
+                hint={
+                  isAdmin
+                    ? 'Click "Detect games" to scan Steam/Epic/Games folders, or "Add game" to pick any .exe.'
+                    : 'Waiting for the host laptop to detect or add games.'
+                }
               />
             ) : (
               <ul className="divide-y" style={{ borderColor: 'var(--line)' }}>
@@ -258,6 +327,7 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
                     streaming={streaming}
                     busy={busy}
                     isAdmin={isAdmin}
+                    onPlay={() => handlePlayGame(game)}
                     onStart={() =>
                       void run(
                         `start:${game.id}`,
@@ -279,6 +349,37 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
             )}
           </Panel>
 
+          <Panel>
+            <PanelHead
+              title="Cloud game server"
+              detail={
+                isAdmin
+                  ? 'Runs games on this laptop; joined phones play inside Mesh-Compute.'
+                  : `Connected to ${probe.data?.host_name ?? 'host'}.`
+              }
+              action={
+                <Badge
+                  tone={
+                    probe.data?.ready
+                      ? 'ok'
+                      : unreachable
+                        ? 'bad'
+                        : probe.data
+                          ? 'warn'
+                          : 'neutral'
+                  }
+                >
+                  {probe.data?.ready
+                    ? 'server ready'
+                    : unreachable
+                      ? 'unreachable'
+                      : 'checking…'}
+                </Badge>
+              }
+            />
+            <HostCapability probe={probe.data ?? null} loading={probe.loading && !probe.data} />
+          </Panel>
+
           {live && <LiveSessionCard session={live} onStop={stopStream} busy={busy === 'stop'} isAdmin={isAdmin} />}
         </div>
 
@@ -286,8 +387,8 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
         <div className="space-y-4">
           <Panel>
             <PanelHead
-              title="Play from this device"
-              detail="What this device reports, and the controls it will get."
+              title="Play on this device"
+              detail="All-in-one built-in player — no extra app needed."
               action={
                 <Badge tone="neutral">
                   {layout?.profile.replace('_', ' ') ?? 'measuring'}
@@ -296,31 +397,18 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
             />
             <div className="space-y-3 px-4 py-3">
               <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-3)' }}>
-                Open <strong>Moonlight</strong> on this device, add the host address below, and
-                pick the game. Moonlight has a 32-bit Android build, so older phones work too.
+                Tap <strong>Play</strong> on any game in the library. The game runs on the host
+                laptop while video, audio, and touch controls stream directly inside{' '}
+                <strong>Mesh-Compute</strong>.
               </p>
-              <div
-                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
-                style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)' }}
-              >
-                <div className="min-w-0">
-                  <p className="text-[10px] uppercase tracking-[0.12em]" style={{ color: 'var(--ink-4)' }}>
-                    Host address
-                  </p>
-                  <p className="mono mt-0.5 truncate text-[13px] font-semibold">
-                    {live?.endpoint ?? probe.data?.address ?? '—'}
-                  </p>
-                </div>
-                <CopyButton value={live?.endpoint ?? probe.data?.address ?? ''} />
-              </div>
               <DeviceFacts spec={spec} />
             </div>
           </Panel>
 
           <Panel>
             <PanelHead
-              title="Controls"
-              detail="Generated from this device's own screen, not a fixed preset."
+              title="Touch & control layout"
+              detail="Scaled to this device's screen and refresh rate."
             />
             <div className="px-4 py-3">
               {!layout ? (
@@ -329,8 +417,7 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
                 <>
                   <ControllerPreview layout={layout} />
                   <p className="mt-2 text-[10.5px] leading-snug" style={{ color: 'var(--ink-4)' }}>
-                    Moonlight draws the live on-screen pad; this is the same layout computed from
-                    this device's own screen, so you know where each control sits before you start.
+                    Inside the player you can switch anytime between Shooter (left stick + drag camera + Fire/Scope/Jump), Gamepad, and direct Touch Mouse.
                   </p>
                 </>
               )}
@@ -348,69 +435,37 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
           }}
         />
       )}
+
+      {browserPlaying && (
+        <BrowserStreamPlayer
+          gameName={browserPlaying.gameName}
+          onClose={() => {
+            void api.streamInput([{ type: 'release_all' }]).catch(() => {})
+            setBrowserPlaying(null)
+          }}
+        />
+      )}
     </div>
   )
 }
 
 function HostCapability({ probe, loading }: { probe: StreamProbe | null; loading: boolean }) {
-  if (loading) return <Loading label="Checking encoders on this host…" />
+  if (loading) return <Loading label="Checking host stream engine…" />
   if (!probe) {
     return (
       <Empty
         title="Cannot read the host"
-        hint="The coordinator is not answering, so the encoder state is unknown."
+        hint="The coordinator is not answering, so the server state is unknown."
       />
     )
   }
   return (
     <div className="space-y-3 px-4 py-3">
       <div className="grid gap-2 sm:grid-cols-2">
-        <Fact label="Encoder" value={probe.sunshine_installed ? 'Sunshine installed' : 'Not installed'} tone={probe.sunshine_installed ? 'ok' : 'warn'} />
-        <Fact label="GPU" value={probe.gpu_model || 'not reported'} />
-        <Fact label="Hardware" value={probe.encoders.join(' · ')} />
-        <Fact label="Codec" value={`${probe.codec.toUpperCase()} (universal)`} />
-      </div>
-
-      <div className="rounded-md border px-3 py-2" style={{ borderColor: 'var(--line)' }}>
-        <p className="text-[10px] uppercase tracking-[0.12em]" style={{ color: 'var(--ink-4)' }}>
-          Players connect to
-        </p>
-        <div className="mt-1 flex items-center justify-between gap-2">
-          <p className="mono truncate text-[13px] font-semibold">{probe.address}</p>
-          <CopyButton value={probe.address} />
-        </div>
-        {probe.lan_ips.length > 1 && (
-          <p className="mono mt-1 truncate text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
-            also {probe.lan_ips.filter((ip) => !probe.address.startsWith(ip)).join(' · ')}
-          </p>
-        )}
-      </div>
-
-      <div className="rounded-md border px-3 py-2" style={{ borderColor: 'var(--line)' }}>
-        <p className="text-[10px] uppercase tracking-[0.12em]" style={{ color: 'var(--ink-4)' }}>
-          Stream direction
-        </p>
-        <ul className="mt-1.5 space-y-1 text-[11px] leading-snug">
-          <li className="flex items-start justify-between gap-2">
-            <span style={{ color: 'var(--ink-2)' }}>Desktop → desktop, phone, tablet, TV</span>
-            <span className="shrink-0 font-medium" style={{ color: 'var(--ok)' }}>
-              plays
-            </span>
-          </li>
-          <li className="flex items-start justify-between gap-2">
-            <span style={{ color: 'var(--ink-2)' }}>Phone → anywhere</span>
-            <span className="shrink-0 font-medium" style={{ color: 'var(--ink-4)' }}>
-              player only
-            </span>
-          </li>
-        </ul>
-        <p className="mt-1.5 text-[10.5px] leading-snug" style={{ color: 'var(--ink-3)' }}>
-          A stream starts on the machine that runs the game. A phone joins one but never starts
-          one: it has no game window to capture and no encoder to run.
-        </p>
-        <p className="mt-1.5 text-[10.5px] leading-snug" style={{ color: 'var(--ink-4)' }}>
-          Players: {probe.player_platforms.join(' · ')}
-        </p>
+        <Fact label="Stream engine" value="Built-in Mesh Stream" tone="ok" />
+        <Fact label="GPU" value={probe.gpu_model || 'Standard display capture'} />
+        <Fact label="Path" value={probe.encoders.join(' · ')} />
+        <Fact label="Players" value="Mesh-Compute Mobile & Web" />
       </div>
 
       {probe.blockers.map((line) => (
@@ -420,23 +475,6 @@ function HostCapability({ probe, loading }: { probe: StreamProbe | null; loading
           style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--warn)' }}
         >
           <p>{line}</p>
-          {!probe.sunshine_installed && (
-            // The only remaining step is installing the encoder. Names are
-            // given, not hidden behind a "learn more" page, because a host
-            // cannot finish this inside Mesh-Compute.
-            <p className="mt-1.5">
-              Install{' '}
-              <a
-                href="https://github.com/LizardByte/Sunshine/releases"
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                Sunshine
-              </a>{' '}
-              on this machine, then reopen this page. Players use Moonlight to connect.
-            </p>
-          )}
         </div>
       ))}
 
@@ -475,6 +513,7 @@ function GameRow({
   streaming,
   busy,
   isAdmin,
+  onPlay,
   onStart,
   onStop,
   onRemove,
@@ -484,11 +523,13 @@ function GameRow({
   streaming: boolean
   busy: string | null
   isAdmin: boolean
+  onPlay: () => void
   onStart: () => void
   onStop: () => void
   onRemove: () => void
 }) {
   const isLive = live?.game_id === game.id && streaming
+  const otherLive = streaming && !isLive
   return (
     <li className="flex items-start gap-3 px-4 py-2.5">
       <span
@@ -498,24 +539,35 @@ function GameRow({
         <Icon name="play" className="h-3.5 w-3.5" />
       </span>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <p className="truncate text-[12.5px] font-semibold" title={game.name}>
             {game.name}
           </p>
           {isLive && <Badge tone="ok" dot>live</Badge>}
+          {game.source === 'detected' && <Badge tone="neutral">detected</Badge>}
         </div>
-        <p className="mono truncate text-[10px] " style={{ color: 'var(--ink-4)' }} title={game.exe}>
+        <p className="mono truncate text-[10px]" style={{ color: 'var(--ink-4)' }} title={game.exe}>
           {game.exe}
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        {isLive ? (
+        {!isAdmin ? (
+          <button
+            type="button"
+            onClick={onPlay}
+            disabled={otherLive || busy === `play:${game.id}`}
+            className="btn-primary btn-sm"
+            title={otherLive ? 'Another game is currently streaming on the host' : 'Play on this device'}
+          >
+            <Icon name="play" className="h-3 w-3" />
+            {busy === `play:${game.id}` ? 'Starting…' : isLive ? 'Join & Play' : 'Play'}
+          </button>
+        ) : isLive ? (
           <button
             type="button"
             onClick={onStop}
-            disabled={!isAdmin || busy === 'stop'}
+            disabled={busy === 'stop'}
             className="btn-secondary btn-sm"
-            title={isAdmin ? undefined : 'Only the host can end the stream'}
           >
             {busy === 'stop' ? 'Stopping…' : 'Stop'}
           </button>
@@ -523,24 +575,120 @@ function GameRow({
           <button
             type="button"
             onClick={onStart}
-            disabled={!isAdmin || streaming || busy === `start:${game.id}`}
+            disabled={streaming || busy === `start:${game.id}`}
             className="btn-primary btn-sm"
-            title={isAdmin ? undefined : 'Only the host can start a stream'}
           >
             {busy === `start:${game.id}` ? 'Starting…' : 'Stream'}
           </button>
         )}
-        <button
-          type="button"
-          onClick={onRemove}
-          className="btn-quiet btn-sm"
-          disabled={!isAdmin || isLive}
-          title={isAdmin ? 'Remove from library' : undefined}
-        >
-          Remove
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={onRemove}
+            className="btn-quiet btn-sm"
+            disabled={isLive}
+            title="Remove from library"
+          >
+            Remove
+          </button>
+        )}
       </div>
     </li>
+  )
+}
+
+/** Browser/desktop fallback player when running outside the Android native shell. */
+export function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose: () => void }) {
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const [target, setTarget] = useState<{ base: string; nodeId: string } | null>(null)
+  useEffect(() => {
+    void api.playerTarget().then(setTarget)
+  }, [])
+  // The host needs a moment to start the game and find its window, so a first
+  // request can arrive before there is anything to show. Retry quietly instead
+  // of leaving a broken-image icon on a black screen.
+  const [attempt, setAttempt] = useState(0)
+  const [live, setLive] = useState(false)
+  const src = target
+    ? `${target.base}/api/v1/stream/mjpeg?w=1280&h=720&fps=30&q=62&node_id=${encodeURIComponent(target.nodeId)}&t=${attempt}`
+    : undefined
+  useEffect(() => {
+    if (live) return
+    const timer = setInterval(() => setAttempt((n) => n + 1), 5000)
+    return () => clearInterval(timer)
+  }, [live])
+
+  const sendAbs = (clientX: number, clientY: number) => {
+    const el = imgRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+    void api.streamInput([{ type: 'mouse_move_abs', x, y }]).catch(() => {})
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent, down: boolean) => {
+      // Ctrl+Shift+Q leaves. Escape belongs to the game or app.
+      if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'Q' && down) {
+        onClose()
+        return
+      }
+      e.preventDefault()
+      const code = e.key.length === 1 ? e.key.toUpperCase() : e.key.toUpperCase()
+      void api.streamInput([{ type: 'key', code, down }]).catch(() => {})
+    }
+    const downH = (e: KeyboardEvent) => onKey(e, true)
+    const upH = (e: KeyboardEvent) => onKey(e, false)
+    window.addEventListener('keydown', downH)
+    window.addEventListener('keyup', upH)
+    return () => {
+      window.removeEventListener('keydown', downH)
+      window.removeEventListener('keyup', upH)
+    }
+  }, [onClose])
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col bg-black">
+      <button
+        type="button"
+        onClick={onClose}
+        title={`Leave ${gameName} (Ctrl+Shift+Q)`}
+        className="btn-secondary btn-sm absolute right-2 top-2 z-10 opacity-30 hover:opacity-100"
+      >
+        Exit
+      </button>
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+        {!live && (
+          <div className="absolute text-[13px] text-slate-300">
+            Starting the game on the host and waiting for its first frame…
+          </div>
+        )}
+        <img
+          ref={imgRef}
+          key={attempt}
+          src={src}
+          onLoad={() => setLive(true)}
+          onError={() => setLive(false)}
+          alt={gameName}
+          className="max-h-full max-w-full select-none object-contain"
+          draggable={false}
+          onMouseMove={(e) => sendAbs(e.clientX, e.clientY)}
+          onMouseDown={(e) => {
+            sendAbs(e.clientX, e.clientY)
+            const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left'
+            void api.streamInput([{ type: 'mouse_button', button, down: true }]).catch(() => {})
+          }}
+          onMouseUp={(e) => {
+            const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left'
+            void api.streamInput([{ type: 'mouse_button', button, down: false }]).catch(() => {})
+          }}
+          onWheel={(e) => void api.streamInput([{ type: 'mouse_wheel', delta: e.deltaY < 0 ? 1 : -1 }]).catch(() => {})}
+          onContextMenu={(e) => e.preventDefault()}
+        />
+      </div>
+    </div>
   )
 }
 
@@ -571,7 +719,7 @@ function LiveSessionCard({
         <div className="grid gap-2 sm:grid-cols-3">
           <Fact label="Stream" value={`${session.width}×${session.height} @ ${session.fps}`} />
           <Fact label="Bitrate" value={`${(session.bitrate_kbps / 1000).toFixed(1)} Mbps`} />
-          <Fact label="Codec" value={session.codec.toUpperCase()} />
+          <Fact label="Protocol" value={session.codec} />
         </div>
         {session.warning && (
           <p
@@ -581,13 +729,12 @@ function LiveSessionCard({
             {session.warning}
           </p>
         )}
-        {live && (
+        {live && isAdmin && (
           <button
             type="button"
             onClick={onStop}
-            disabled={!isAdmin || busy}
+            disabled={busy}
             className="btn-secondary btn-sm"
-            title={isAdmin ? undefined : 'Only the host can end the stream'}
           >
             {busy ? 'Stopping…' : 'Stop the stream'}
           </button>
@@ -624,10 +771,8 @@ function DeviceFacts({ spec }: { spec: StreamClientSpec }) {
   )
 }
 
-/** Draws the overlay the daemon computed, at the aspect ratio this device uses. */
 function ControllerPreview({ layout }: { layout: ControllerLayout }) {
   const [vx, vy, vw, vh] = layout.video_rect
-  // Preview canvas: width fixed, height from the device's own ratio.
   const canvasW = 340
   const canvasH = Math.round(canvasW / Math.max(layout.aspect_ratio, 0.4))
 
@@ -635,7 +780,6 @@ function ControllerPreview({ layout }: { layout: ControllerLayout }) {
     if (kind === 'button') return '9999px'
     if (kind === 'stick') return '9999px'
     if (kind === 'dpad') return '8px'
-    if (kind === 'shoulder' || kind === 'trigger') return '6px'
     return '6px'
   }
 
@@ -651,7 +795,6 @@ function ControllerPreview({ layout }: { layout: ControllerLayout }) {
           background: '#0d1117',
         }}
       >
-        {/* video window */}
         <div
           className="absolute flex items-center justify-center"
           style={{
@@ -697,15 +840,6 @@ function ControllerPreview({ layout }: { layout: ControllerLayout }) {
         <span className="mono">target ≥ {Math.round(layout.touch_target_px)}px</span>
       </div>
 
-      {layout.recommend_landscape && (
-        <p
-          className="rounded-md border px-3 py-2 text-[11px]"
-          style={{ borderColor: 'var(--accent-line)', background: 'var(--accent-wash)', color: 'var(--accent-ink)' }}
-        >
-          Rotate to landscape for the full two-thumb layout.
-        </p>
-      )}
-
       <ul className="space-y-1">
         {layout.notes.map((note) => (
           <li key={note} className="flex gap-1.5 text-[10.5px] leading-snug" style={{ color: 'var(--ink-3)' }}>
@@ -718,30 +852,6 @@ function ControllerPreview({ layout }: { layout: ControllerLayout }) {
   )
 }
 
-function CopyButton({ value }: { value: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <button
-      type="button"
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(value)
-          setCopied(true)
-          setTimeout(() => setCopied(false), 1400)
-        } catch {
-          setCopied(false)
-        }
-      }}
-      disabled={!value}
-      className="btn-quiet btn-sm shrink-0"
-    >
-      <Icon name="copy" className="h-3.5 w-3.5" />
-      {copied ? 'Copied' : 'Copy'}
-    </button>
-  )
-}
-
-/** A small folder browser so the host can point at a game without typing. */
 function GamePicker({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
   const [browse, setBrowse] = useState<BrowseResult | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -763,11 +873,13 @@ function GamePicker({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
     void load('')
   }, [load])
 
+  const [asApp, setAsApp] = useState(false)
+
   const add = async (path: string) => {
     setBusy(true)
     setError(null)
     try {
-      await api.streamAddGame(path)
+      await api.streamAddGame(path, asApp)
       onAdded()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -795,6 +907,7 @@ function GamePicker({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
             <p className="mono mt-1 truncate text-[11.5px]" title={browse?.path || 'drives'}>
               {browse?.path || 'This PC'}
             </p>
+            <label className="mt-1 flex items-center gap-1.5 text-[11.5px]"><input type="checkbox" checked={asApp} onChange={(e) => setAsApp(e.target.checked)} />This is an app (Blender, editor): use real mouse and keyboard. It takes over this laptop's screen while in use.</label>
           </div>
           <button type="button" onClick={onClose} className="btn-quiet btn-sm -mr-1" aria-label="Close">
             ✕

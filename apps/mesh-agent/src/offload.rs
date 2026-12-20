@@ -703,7 +703,8 @@ fn result_text(snapshot: &TaskSnapshot, key: &str) -> Option<String> {
     snapshot
         .result
         .as_ref()
-        .and_then(|result| result.get(key))
+        // A program run by the worker reports its text under `output`.
+        .and_then(|result| result.get(key).or_else(|| result.get("output")?.get(key)))
         .and_then(Value::as_str)
         .map(str::to_string)
         .filter(|text| !text.is_empty())

@@ -18,10 +18,13 @@ pub mod llm_gateway;
 pub mod llm_split;
 /// This node's llama.cpp RPC device, which is what a layer split places
 /// layers on.
+pub mod router;
 pub mod rpc_device;
 pub mod state;
 /// "Stream with mesh": run a game here and let the room play it.
 pub mod stream;
+pub mod stream_controls;
+pub mod stream_relay;
 pub mod transfer;
 pub mod worker;
 

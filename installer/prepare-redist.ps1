@@ -45,11 +45,10 @@ New-Item -ItemType Directory -Path $winDir -Force | Out-Null
 Get-Checked 'https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe' `
     (Join-Path $winDir 'MoonlightSetup-6.2.0.exe') 'EE2A1B56EC83010F4F8A275BB71892A7DC7A3BC874DFAEBE706B74D5D10831BD'
 
-# --- Players for phones and tablets -----------------------------------------
+# --- Mobile app for phones and tablets (single all-in-one APK) ------------
 $apkDir = Join-Path $redist 'android'
 New-Item -ItemType Directory -Path $apkDir -Force | Out-Null
-Get-Checked 'https://github.com/moonlight-stream/moonlight-android/releases/download/v12.2/app-nonRoot-release.apk' `
-    (Join-Path $apkDir 'Moonlight-Android-v12.2.apk') 'A871F6190365386EF3AC5722A016D4DA015EE1555631EC257F6E5DC3F4A45FE0'
+Remove-Item -LiteralPath (Join-Path $apkDir 'Moonlight-Android-v12.2.apk') -Force -ErrorAction SilentlyContinue
 $meshApk = Join-Path (Split-Path -Parent $PSScriptRoot) 'installer\dist\MeshCompute-v1.0.0.apk'
 if (Test-Path -LiteralPath $meshApk) {
     Copy-Item -LiteralPath $meshApk -Destination (Join-Path $apkDir 'MeshCompute-v1.0.0.apk') -Force
@@ -75,5 +74,5 @@ if (-not (Test-Path -LiteralPath (Join-Path $llamaDest 'llama-server.exe'))) {
 Write-Host ''
 Write-Host 'Staged packages in installer\redist:' -ForegroundColor Cyan
 Get-ChildItem -LiteralPath $redist -Recurse -File |
-    Where-Object { $_.DirectoryName -eq $redist -or $_.Name -in 'sunshine.exe', 'llama-server.exe', 'ggml-rpc-server.exe', 'MoonlightSetup-6.2.0.exe', 'MeshCompute-v1.0.0.apk', 'Moonlight-Android-v12.2.apk' } |
+    Where-Object { $_.DirectoryName -eq $redist -or $_.Name -in 'sunshine.exe', 'llama-server.exe', 'ggml-rpc-server.exe', 'MoonlightSetup-6.2.0.exe', 'MeshCompute-v1.0.0.apk' } |
     Select-Object Name, Length | Format-Table -AutoSize

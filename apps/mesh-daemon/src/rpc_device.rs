@@ -112,6 +112,41 @@ pub fn start() -> Option<String> {
         .clone()
 }
 
+/// Tie the helper's life to ours. It lives in a job that Windows closes when
+/// this process ends for any reason, including being killed; without this the
+/// helpers piled up until no port was left for a new one.
+#[cfg(windows)]
+pub(crate) fn close_with_this_process(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else {
+            return;
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&limits) as u32,
+        );
+        if set.is_ok() {
+            // The job handle is deliberately never closed: Windows closes it
+            // when this process exits, which is what ends the helper.
+            let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn close_with_this_process(_child: &Child) {}
+
 /// Whether nothing is listening on `port`.
 ///
 /// The wildcard address is deliberate. Windows does not reliably refuse a bind
@@ -190,6 +225,7 @@ fn spawn_device() -> anyhow::Result<String> {
             continue;
         }
 
+        close_with_this_process(&child);
         CHILD
             .get_or_init(|| Mutex::new(None))
             .lock()

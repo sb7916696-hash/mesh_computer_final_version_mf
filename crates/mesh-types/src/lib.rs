@@ -343,7 +343,10 @@ impl Default for DonationPolicy {
             // UI is the floor the donation gate actually applies. A higher
             // default here made "allow on battery" a no-op on ordinary laptops.
             min_battery_percent: 30.0,
-            allow_on_battery: false,
+            // Laptops are the normal case. A donor that refuses work the moment
+            // it is unplugged makes a two-laptop room silently useless; the
+            // battery floor above still protects its owner.
+            allow_on_battery: true,
             max_thermal_c: 80.0,
             allow_when_throttled: false,
         }
@@ -661,7 +664,9 @@ mod tests {
         // A donor is stricter than an origin.
         let d = DonationPolicy::default();
         assert!(d.reserve_cpu_percent >= p.reserve_cpu_percent);
-        assert!(!d.allow_on_battery);
+        // Donating on battery is allowed by default, above the floor.
+        assert!(d.allow_on_battery);
+        assert!(d.min_battery_percent >= 20.0);
     }
 
     #[test]

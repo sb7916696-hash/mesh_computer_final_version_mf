@@ -159,6 +159,13 @@ fn advertised_capabilities(
     // this one. Absent when llama.cpp's RPC server is not installed, because a
     // device that is not listening must not be offered as a target.
     caps.rpc_endpoint = crate::rpc_device::endpoint();
+    // What this device has installed, so the router never sends it a job it
+    // cannot run.
+    for label in crate::router::installed_tool_labels() {
+        if !caps.runtimes.contains(label) {
+            caps.runtimes.push(label.clone());
+        }
+    }
     caps
 }
 
@@ -345,6 +352,24 @@ async fn run_loop(
 
 /// Pull, execute and report exactly one task.
 ///
+/// Resolves once the coordinator says this task was cancelled.
+async fn cancelled(http: &reqwest::Client, coordinator_url: &str, task_id: &str) {
+    let url = format!(
+        "{}/api/v1/tasks/{task_id}",
+        coordinator_url.trim_end_matches('/')
+    );
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(response) = http.get(&url).send().await else {
+            continue;
+        };
+        let task: Value = response.json().await.unwrap_or(Value::Null);
+        if task["state"] == "CANCELLED" {
+            return;
+        }
+    }
+}
+
 /// Split out of `run_loop` so it can run concurrently with the heartbeat. The
 /// task body is the same as before: stage inputs, execute, upload outputs, then
 /// POST the completion with the fence that authorises this attempt.
@@ -386,13 +411,16 @@ async fn run_one_task(
             .await
             {
                 Ok(_staged) => {
-                    let outcome = execute_task_in(
-                        &workload,
-                        &payload,
-                        timeout_ms,
-                        Some(&dir),
-                    )
-                    .await;
+                    // Dropping the run kills the process, so a cancel from
+                    // the submitter really stops a long-running job.
+                    let outcome = tokio::select! {
+                        outcome = execute_task_in(&workload, &payload, timeout_ms, Some(&dir)) => outcome,
+                        () = cancelled(&http, &coordinator_url, &task_id) => ExecOutcome {
+                            success: false,
+                            result: Value::Null,
+                            error: Some("cancelled".into()),
+                        },
+                    };
                     (outcome, Some(dir))
                 }
                 Err(e) => (
@@ -876,6 +904,13 @@ async fn run_native(
             })
             .unwrap_or_default();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // A program that travelled with the job sits in the work directory, and
+        // the OS does not look there for a relative name.
+        let carried = program
+            .strip_prefix("./")
+            .zip(work_dir)
+            .map(|(rest, dir)| dir.join(rest).to_string_lossy().into_owned());
+        let program = carried.as_deref().unwrap_or(program);
         return match exec.execute_program(program, &refs).await {
             Ok(r) => ExecOutcome {
                 success: r.exit_code == 0,

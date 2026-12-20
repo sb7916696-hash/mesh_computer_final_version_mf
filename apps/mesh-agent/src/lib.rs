@@ -1,3 +1,6 @@
+pub mod app_rules;
+pub mod remote;
+pub mod launch;
 pub mod auto_offload;
 pub mod config;
 pub mod control;

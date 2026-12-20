@@ -55,7 +55,7 @@ use windows::Win32::System::Threading::{
 pub const DEFAULT_AGENT_PIPE: &str = r"\\.\pipe\mesh-agent";
 
 /// Hard deadline for agent connection and launch decision before failing open.
-pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_millis(150);
+pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum JSON control frame size (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -190,7 +190,11 @@ pub fn run_target(
             DecisionAction::Remote => {
                 let mut stdout = std::io::stdout().lock();
                 let mut stderr = std::io::stderr().lock();
-                let code = stream_remote_execution(pipe_handle, &mut stdout, &mut stderr)?;
+                let mut code = stream_remote_execution(pipe_handle, &mut stdout, &mut stderr)?;
+                // No device could start it, so it must still happen here.
+                if code == -999 {
+                    code = spawn_bypass_ifeo(target_exe, &command_line, Some(&cwd), None)?;
+                }
                 Ok(LaunchOutcome {
                     mode: LaunchMode::RemoteForwarded,
                     exit_code: code,
@@ -856,7 +860,7 @@ mod tests {
         let start = Instant::now();
         let cfg = LauncherConfig {
             pipe_name,
-            decision_timeout: DEFAULT_DECISION_TIMEOUT,
+            decision_timeout: Duration::from_millis(150),
         };
         let outcome = run_target(
             &cmd_exe_path(),

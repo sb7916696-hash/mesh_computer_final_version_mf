@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Core events and window APIs for the dashboard window.",
-  "windows": ["main"],
+  "windows": ["main", "player"],
   "permissions": ["core:default"]
 }

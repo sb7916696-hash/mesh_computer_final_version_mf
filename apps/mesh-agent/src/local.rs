@@ -26,6 +26,29 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "SystemRoot",
     "SYSTEMROOT",
     "LOCALAPPDATA",
+    // Real tools (Blender, Python's launcher, Qt apps, installers' helpers)
+    // resolve their config and user directories through these. None of them
+    // is a secret; leaving them out makes tools fail or warn on a peer.
+    "APPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "SystemDrive",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "windir",
+    "ComSpec",
+    "OS",
+    "COMPUTERNAME",
+    "USERNAME",
+    "USERDOMAIN",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
     "TEMP",
     "TMP",
     "HOME",
@@ -147,6 +170,29 @@ fn sanitize(key: &str) -> String {
         .collect::<String>()
 }
 
+/// Tools whose installers do not put them on `PATH`. A job arriving from a peer
+/// names them by file name, so look in their standard install folders.
+fn resolve_installed_tool<P: AsRef<std::ffi::OsStr>>(program: P) -> std::ffi::OsString {
+    let program = program.as_ref().to_os_string();
+    let name = program.to_string_lossy().to_ascii_lowercase();
+    if name != "blender" && name != "blender.exe" {
+        return program;
+    }
+    let Some(files) = std::env::var_os("ProgramFiles") else {
+        return program;
+    };
+    let mut found: Vec<PathBuf> =
+        std::fs::read_dir(PathBuf::from(files).join("Blender Foundation"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join("blender.exe"))
+            .filter(|path| path.is_file())
+            .collect();
+    found.sort();
+    found.pop().map(PathBuf::into_os_string).unwrap_or(program)
+}
+
 /// Run one workload, forwarding output to `events` and honouring `cancel`.
 ///
 /// Event contract: `Started` first, then zero or more `Stdout`/`Stderr`, then
@@ -166,6 +212,12 @@ pub async fn run(
     }
 
     let (program, argv) = command_argv(&spec);
+    let mut program = resolve_installed_tool(program);
+    // A program that travelled with the job sits in the working directory, and
+    // a relative name is not looked up there by the OS.
+    if let Some(rest) = program.to_str().and_then(|p| p.strip_prefix("./")) {
+        program = std::path::Path::new(&spec.cwd).join(rest).into_os_string();
+    }
     let mut cmd = Command::new(&program);
     cmd.args(&argv)
         .current_dir(&spec.cwd)

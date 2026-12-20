@@ -19,11 +19,16 @@ $ApkSigner = "$BuildTools\apksigner.bat"
 $Javac = "C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot\bin\javac.exe"
 $Keytool = "C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot\bin\keytool.exe"
 $Jar = "C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot\bin\jar.exe"
+$env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot"
+$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 
 Set-Location $ProjectDir
 
 Write-Host "=== 1. Cleaning build directories ===" -ForegroundColor Cyan
-Remove-Item -Path "$ProjectDir\build" -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path "$ProjectDir\build") {
+    Remove-Item -Path "$ProjectDir\build" -Recurse -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 150
+}
 New-Item -ItemType Directory -Path "$ProjectDir\build\compiled_res", "$ProjectDir\build\gen", "$ProjectDir\build\classes", "$ProjectDir\build\dex" -Force | Out-Null
 if (-not (Test-Path $DistDir)) {
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
@@ -53,15 +58,29 @@ $Classes = Get-ChildItem -Path "$ProjectDir\build\classes" -Filter "*.class" -Re
 & $D8 --min-api 24 --lib $AndroidJar --output "$ProjectDir\build\dex" $Classes
 if ($LASTEXITCODE -ne 0) { throw "d8 dex failed" }
 
-Write-Host "=== 6. Adding classes.dex and assets with forward slashes ===" -ForegroundColor Cyan
-Set-Location $ProjectDir
-& $Jar -uf "$ProjectDir\build\unaligned.apk" "assets"
-if ($LASTEXITCODE -ne 0) { throw "jar add assets failed" }
+Write-Host "=== 6. Adding classes.dex and normalized web assets ===" -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::Open("$ProjectDir\build\unaligned.apk", [System.IO.Compression.ZipArchiveMode]::Update)
+try {
+    $existing = $zip.GetEntry("classes.dex")
+    if ($existing) { $existing.Delete() }
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$ProjectDir\build\dex\classes.dex", "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
 
-Set-Location "$ProjectDir\build\dex"
-& $Jar -uf "$ProjectDir\build\unaligned.apk" "classes.dex"
-Set-Location $ProjectDir
-if ($LASTEXITCODE -ne 0) { throw "jar add classes.dex failed" }
+    $assetsRoot = "$ProjectDir\assets"
+    if (Test-Path $assetsRoot) {
+        $assetFiles = Get-ChildItem -Path $assetsRoot -Recurse -File
+        foreach ($af in $assetFiles) {
+            $rel = $af.FullName.Substring($assetsRoot.Length + 1).Replace('\', '/')
+            $entryName = "assets/$rel"
+            $oldEntry = $zip.GetEntry($entryName)
+            if ($oldEntry) { $oldEntry.Delete() }
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $af.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        }
+    }
+} finally {
+    $zip.Dispose()
+}
 
 Write-Host "=== 7. Aligning APK with zipalign ===" -ForegroundColor Cyan
 & $ZipAlign -p -f 4 "$ProjectDir\build\unaligned.apk" "$ProjectDir\build\aligned.apk"
@@ -100,3 +119,5 @@ Copy-Item -Path $FinalApk -Destination "$ProjectDir\MeshCompute.apk" -Force
 Write-Host "`nAndroid APK successfully created and verified!" -ForegroundColor Green
 Get-ChildItem -Path $FinalApk | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
 & $ApkSigner verify --verbose $FinalApk
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
+if (Test-Path "$FinalApk.idsig") { Remove-Item "$FinalApk.idsig" -Force }

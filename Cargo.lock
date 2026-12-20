@@ -2795,6 +2795,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -2874,6 +2875,7 @@ name = "mesh-launch"
 version = "0.1.0"
 dependencies = [
  "mesh-types",
+ "mesh-winplat",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

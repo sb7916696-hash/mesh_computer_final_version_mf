@@ -1,3 +1,4 @@
+import AppsPanel from './AppsPanel'
 import { useCallback, useEffect, useState } from 'react'
 import {
   api,
@@ -233,8 +234,8 @@ export default function SettingsView({
   const maxVramGiB = Math.max(16, Math.ceil(totalVram / (1024 * 1024 * 1024)))
 
   const currentCpuLoad = liveCpu?.utilization_percent ?? null
-  const proposedCpuMaxLoad = form ? 100 - form.reserve_cpu_percent : 75
-  const cpuConstrained = currentCpuLoad !== null && currentCpuLoad > proposedCpuMaxLoad
+  const proposedCpuMaxLoad = form ? Math.max(0, Math.min(100, Math.round(100 - form.reserve_cpu_percent))) : 75
+  const cpuConstrained = currentCpuLoad !== null && currentCpuLoad >= proposedCpuMaxLoad
 
   const currentMemAvailable = liveMemory?.available_bytes ?? null
   const proposedMemReserve = form?.reserve_memory_bytes ?? 2 * 1024 * 1024 * 1024
@@ -467,9 +468,9 @@ export default function SettingsView({
             />
             <div className="space-y-5 px-4 py-4">
               <Threshold
-                label="CPU reserve"
-                value={`${form.reserve_cpu_percent}%`}
-                detail={`Anything above ${proposedCpuMaxLoad}% utilisation counts as no headroom.`}
+                label="Auto-offload above CPU load"
+                value={`${proposedCpuMaxLoad}%`}
+                detail={`Triggers offloading above ${proposedCpuMaxLoad}% CPU (${form.reserve_cpu_percent}% kept reserved).`}
                 live={
                   currentCpuLoad !== null
                     ? `now ${formatPercent(currentCpuLoad)}`
@@ -478,31 +479,31 @@ export default function SettingsView({
                 constrained={cpuConstrained}
                 meterValue={currentCpuLoad ?? 0}
                 markerPercent={proposedCpuMaxLoad}
-                markerLabel={`offload at ${proposedCpuMaxLoad}%`}
+                markerLabel={`offload above ${proposedCpuMaxLoad}%`}
                 control={
                   <div className="flex items-center gap-3">
                     <input
                       type="range"
-                      min="0"
+                      min="5"
                       max="100"
                       step="1"
-                      value={form.reserve_cpu_percent}
-                      onChange={(e) => update('reserve_cpu_percent', Number(e.target.value))}
+                      value={proposedCpuMaxLoad}
+                      onChange={(e) =>
+                        update('reserve_cpu_percent', Math.max(0, Math.min(95, 100 - Number(e.target.value))))
+                      }
                       className="h-1.5 w-full max-w-[220px] cursor-pointer"
                       style={{ accentColor: 'var(--accent)' }}
                     />
                     <input
                       type="number"
-                      min="0"
+                      min="5"
                       max="100"
                       step="1"
-                      value={form.reserve_cpu_percent}
-                      onChange={(e) =>
-                        update(
-                          'reserve_cpu_percent',
-                          Math.max(0, Math.min(100, Number(e.target.value))),
-                        )
-                      }
+                      value={proposedCpuMaxLoad}
+                      onChange={(e) => {
+                        const trigger = Math.max(5, Math.min(100, Number(e.target.value)))
+                        update('reserve_cpu_percent', 100 - trigger)
+                      }}
                       className="input w-16 text-center"
                     />
                   </div>
@@ -610,6 +611,8 @@ export default function SettingsView({
               />
             </div>
           </Panel>
+
+          <AppsPanel />
 
           <div className="grid gap-4 lg:grid-cols-[1.05fr_1fr]">
             {/* --- Connection --------------------------------------------- */}

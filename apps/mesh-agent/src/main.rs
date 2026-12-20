@@ -172,6 +172,9 @@ async fn main() -> Result<()> {
         "control API listening (loopback only)"
     );
     let state = control::ControlState::new(config.clone(), identity.clone(), runtime.clone());
+    // Launch decisions and the llama.cpp split belong to the running agent only.
+    tokio::spawn(mesh_agent::launch::serve_pipe(state.clone()));
+    tokio::spawn(mesh_agent::launch::keep_llama_split(state.clone()));
     let control_task = tokio::spawn(control::serve_listener(
         listener,
         state.clone(),

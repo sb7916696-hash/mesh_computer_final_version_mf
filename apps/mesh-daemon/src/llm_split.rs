@@ -95,21 +95,15 @@ pub async fn ask(
 
     let port = free_port()?;
     let started = Instant::now();
-    // The RPC devices are named RPC0..RPC<n> in the order given to `--rpc`, and
-    // `--device` restricts placement to exactly these. Without it llama.cpp also
-    // uses whatever local GPU the runner has, which is a split, but not the
-    // across-the-room split this task asked for.
-    let devices: String = (0..rpc.len())
-        .map(|index| format!("RPC{index}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    // No `--device` restriction. One RPC server can export several devices (an
+    // integrated and a discrete GPU), so "RPC0..RPC<n>" for n endpoints could
+    // name two devices on the same peer and leave the other machine unused.
+    // llama.cpp's default spreads the layers over every device it is given.
     let mut child = Command::new(&server)
         .arg("-m")
         .arg(&model)
         .arg("--rpc")
         .arg(rpc.join(","))
-        .arg("--device")
-        .arg(&devices)
         // Every layer to the split devices. `99` is llama.cpp's "all of them".
         .arg("-ngl")
         .arg("99")
@@ -158,7 +152,7 @@ pub async fn ask(
 
     // The port opens before the model is loaded; a request in that window
     // answers 503. Readiness is the server saying so.
-    let ready_deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(5_000, 240_000));
+    let ready_deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(5_000, 30 * 60 * 1_000));
     let mut ready = false;
     while Instant::now() < ready_deadline {
         if let Ok(response) = client.get(format!("{base}/health")).send().await {

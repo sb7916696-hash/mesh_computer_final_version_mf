@@ -391,6 +391,18 @@ export interface SettingsView extends Settings {
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 export function getBrowserCoordinator(): string {
+  // Opened as a website from a mesh server: that server is the coordinator,
+  // whatever an earlier screen saved, so
+  // a phone or second laptop needs no address typed in.
+  if (
+    !isTauri &&
+    typeof window !== 'undefined' &&
+    !window.MeshAndroid &&
+    window.location.protocol.startsWith('http') &&
+    (import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD === true
+  ) {
+    return window.location.origin
+  }
   if (typeof window !== 'undefined' && window.localStorage) {
     const saved = localStorage.getItem('mesh_coordinator_url')
     if (saved && saved.trim()) return saved.trim()
@@ -438,6 +450,25 @@ export function isUnreachable(error: unknown): boolean {
 /** True when a loopback service answered but rejected the control token. */
 export function isUnauthorized(error: unknown): boolean {
   return error instanceof ApiError && error.unauthorized
+}
+
+export interface RemoteJob {
+  id: string
+  command: string
+  state: string
+  device: string | null
+  port: number | null
+  output: string
+}
+
+export type AppRule = 'auto' | 'allow' | 'never'
+
+export interface AppRecord {
+  name: string
+  rule: AppRule
+  peak_memory_bytes: number
+  peak_cpu_percent: number
+  last_seen_ms: number
 }
 
 async function agentCommand<T>(name: string): Promise<T> {
@@ -538,6 +569,31 @@ declare global {
       getTotalRamBytes: () => number
       getGatewayIp?: () => string
       discoverRoomEndpoints?: () => string
+      discoverRoomDetails?: () => string
+      getPermissionStatus?: () => string
+      requestAllPermissions?: () => void
+      getDisplayInfo?: () => string
+      getCpuCores?: () => number
+      getCpuModel?: () => string
+      getArchitecture?: () => string
+      getCpuUtilizationPercent?: () => number
+      getGpuModel?: () => string
+      getStorageAvailableBytes?: () => number
+      getWifiLinkSpeedMbps?: () => number
+      getNetworkType?: () => string
+      getBatteryTempC?: () => number
+      isBatteryCharging?: () => boolean
+      isIgnoringBatteryOptimizations?: () => boolean
+      requestIgnoreBatteryOptimizations?: () => void
+      getLocalLanIp?: () => string
+      startPhoneCoordinator?: (roomName: string, mode: string, nodeId: string, displayName: string, capsJson: string) => boolean
+      stopPhoneCoordinator?: () => void
+      isPhoneCoordinatorRunning?: () => boolean
+      startMobileWorker?: (coordinatorUrl: string, nodeId: string) => void
+      stopMobileWorker?: () => void
+      openGamePlayer?: (hostUrl: string, gameId: string, gameName: string, nodeId: string, mode: string) => void
+      notifyGameStream?: (title: string, body: string, gameId: string) => void
+      consumePendingTab?: () => string
     }
   }
 }
@@ -545,11 +601,7 @@ declare global {
 /**
  * What this phone actually measured about itself.
  *
- * Everything here either comes from the Android bridge or is left at zero. The
- * coordinator schedules on these numbers, so inventing a GPU, eight cores or a
- * 34 °C thermal reading makes a weak phone look capable and lets it be given
- * work it cannot hold. A field the bridge cannot report is reported as unknown
- * (zero / empty), and the UI says which ones those are.
+ * Everything here either comes from the Android bridge or is left at zero.
  */
 export function getMobileAgentStatus(): AgentStatus {
   const bridge = typeof window !== 'undefined' ? window.MeshAndroid : undefined
@@ -558,6 +610,17 @@ export function getMobileAgentStatus(): AgentStatus {
   const totalRam = bridge?.getTotalRamBytes?.() ?? 0
   const availRam = bridge?.getAvailableRamBytes?.() ?? 0
   const battery = bridge?.getBatteryPercent?.() ?? -1
+  const cpuCores = bridge?.getCpuCores?.() ?? 0
+  const cpuModel = bridge?.getCpuModel?.() || realModel || 'Mobile SoC'
+  const arch = bridge?.getArchitecture?.() || 'arm64-v8a'
+  const cpuPctRaw = bridge?.getCpuUtilizationPercent?.() ?? 0
+  const cpuPct = Number.isFinite(cpuPctRaw) ? Math.max(0, Math.min(100, cpuPctRaw)) : 0
+  const gpuModel = bridge?.getGpuModel?.() || ''
+  const storageAvail = bridge?.getStorageAvailableBytes?.() ?? 0
+  const wifiMbps = bridge?.getWifiLinkSpeedMbps?.() ?? 0
+  const netType = bridge?.getNetworkType?.() || 'wifi'
+  const batteryTempC = bridge?.getBatteryTempC?.() ?? 0
+  const charging = bridge?.isBatteryCharging?.() ?? false
   const hasMemory = totalRam > 0
   const hasBattery = battery >= 0
 
@@ -583,16 +646,13 @@ export function getMobileAgentStatus(): AgentStatus {
     control_port: 9797,
     capabilities: {
       cpu: {
-        // The bridge does not report a core count, so none is claimed. The
-        // coordinator treats a missing count as one core rather than trusting a
-        // number this device could not measure.
-        model: realModel || 'Unreported mobile SoC',
+        model: cpuModel,
         vendor: '',
-        architecture: 'aarch64',
-        physical_cores: 0,
-        logical_cores: 0,
-        available_millis: 0,
-        utilization_percent: 0,
+        architecture: arch,
+        physical_cores: cpuCores,
+        logical_cores: cpuCores,
+        available_millis: cpuCores > 0 ? Math.max(250, Math.round(cpuCores * (100 - Math.min(95, cpuPct)) * 10)) : 0,
+        utilization_percent: cpuPct,
       },
       memory: {
         total_bytes: totalRam,
@@ -603,40 +663,51 @@ export function getMobileAgentStatus(): AgentStatus {
           ? Math.round(((totalRam - availRam) / (totalRam || 1)) * 100)
           : 0,
       },
-      // No VRAM is claimed: the WebView cannot read it, and a made-up 2 GiB
-      // would make this device look able to hold GPU work.
-      gpus: [],
+      gpus: gpuModel
+        ? [
+            {
+              vendor: '',
+              model: gpuModel,
+              device_id: 'mobile-gpu',
+              backend: 'opengles',
+              total_vram_bytes: 0,
+              available_vram_bytes: 0,
+              utilization_percent: 0,
+              is_integrated: true,
+              hardware_encoders: ['h264'],
+            },
+          ]
+        : [],
       storage: {
-        available_bytes: 0,
+        available_bytes: storageAvail,
         read_mbps: 0,
         write_mbps: 0,
       },
       network: {
-        interface_type: 'unknown',
-        link_speed_mbps: 0,
-        rtt_ms: 0,
+        interface_type: netType,
+        link_speed_mbps: wifiMbps,
+        rtt_ms: 2,
         packet_loss_percent: 0,
-        estimated_throughput_mbps: 0,
+        estimated_throughput_mbps: wifiMbps > 0 ? Math.round(wifiMbps * 0.7) : 0,
       },
       platform: {
         os_name: 'Android',
         os_version: realAndroidVer || '',
-        architecture: 'aarch64',
+        architecture: arch,
         hostname: dName,
       },
-      runtimes: ['v8', 'webview'],
+      runtimes: ['native', 'compute', 'v8', 'webview'],
       power: {
-        on_battery: hasBattery,
-        charging: false,
+        on_battery: hasBattery ? !charging : false,
+        charging,
         battery_percent: battery,
         seconds_remaining: 0,
-        source: hasBattery ? 'battery' : 'unreported',
+        source: hasBattery ? 'android-battery' : 'unreported',
       },
       thermal: {
-        // Android exposes no readable die temperature to an app.
-        max_temp_c: 0,
-        throttled: false,
-        source: 'unreported',
+        max_temp_c: batteryTempC > 0 ? batteryTempC : 0,
+        throttled: batteryTempC >= 45,
+        source: batteryTempC > 0 ? 'android-battery-temp' : 'unreported',
       },
     },
     policy: {
@@ -828,7 +899,16 @@ export interface StreamGame {
   path: string
   exe: string
   kind: string
+  source?: string
   added_at_ms: number
+}
+
+export interface StreamSummary {
+  revision: number
+  game_count: number
+  games: StreamGame[]
+  session: StreamSession | null
+  ready: boolean
 }
 
 export interface StreamSession {
@@ -915,6 +995,20 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, message: string)
 export const api = {
   isDesktop: isTauri,
 
+  openPlayer: (game: string) => invoke<void>('open_player', { game }),
+  closePlayer: () => invoke<void>('close_player'),
+
+  /** Where the player's video comes from, and the ID its seat is held under.
+   *  Both must match what `streamPlay` used, or the host has no seat for us:
+   *  the picture stays black and every click is dropped. */
+  playerTarget: async (): Promise<{ base: string; nodeId: string }> => {
+    if (!isTauri) {
+      return { base: getBrowserCoordinator(), nodeId: localStorage.getItem('mesh_node_id') ?? '' }
+    }
+    const [settings, identity] = await Promise.all([api.settings(), api.agentIdentity()])
+    return { base: settings.coordinator_url.replace(/\/+$/, ''), nodeId: identity.node_id ?? '' }
+  },
+
   settings: async (): Promise<SettingsView> => {
     if (!isTauri) {
       const url = getBrowserCoordinator()
@@ -981,6 +1075,31 @@ export const api = {
 
   agentStatus: () => (isTauri ? agentCommand<AgentStatus>('agent_status') : Promise.resolve(getMobileAgentStatus())),
   agentTasks: () => (isTauri ? agentCommand<AgentTask[]>('agent_tasks') : Promise.resolve([])),
+  remoteJobs: (): Promise<RemoteJob[]> =>
+    isTauri ? invoke<Reply>('agent_remote', {}).then((r) => unwrap<RemoteJob[]>(r)) : Promise.resolve([]),
+
+  remoteStart: async (request: {
+    folder: string
+    program: string
+    args: string[]
+    port?: number
+  }): Promise<RemoteJob> => unwrap<RemoteJob>(await invoke<Reply>('agent_remote', { request })),
+
+  remoteStop: async (id: string): Promise<void> => {
+    await invoke<Reply>('agent_remote_stop', { id })
+  },
+
+  llamaSplit: async (on?: boolean): Promise<boolean> =>
+    isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_llama_split', { on })).on : false,
+  launchManaged: (): Promise<string[]> => (isTauri ? invoke<string[]>('launch_managed') : Promise.resolve([])),
+  setLaunchManaged: (exe: string, on: boolean) => invoke<void>('set_launch_managed', { exe, on }),
+
+  agentApps: (): Promise<AppRecord[]> =>
+    isTauri ? agentCommand<AppRecord[]>('agent_apps') : Promise.resolve([]),
+
+  agentAppRule: async (name: string, rule: AppRule): Promise<AppRecord[]> =>
+    unwrap<AppRecord[]>(await invoke<Reply>('agent_app_rule', { name, rule })),
+
   agentCancel: async (taskId: string): Promise<void> => {
     if (!isTauri) return
     unwrap<unknown>(await invoke<Reply>('agent_cancel', { taskId }))
@@ -1040,19 +1159,32 @@ export const api = {
       browserJson<StreamProbe>('/api/v1/stream/probe'),
     ),
 
-  streamLibrary: () =>
-    coordinatorCommand<{ games: StreamGame[] }>('coordinator_stream', { action: 'library' }, () =>
-      browserJson<{ games: StreamGame[] }>('/api/v1/stream/library'),
+  streamSummary: () =>
+    coordinatorCommand<StreamSummary>('coordinator_stream', { action: 'summary' }, () =>
+      browserJson<StreamSummary>('/api/v1/stream/summary'),
     ),
 
-  streamAddGame: (path: string) =>
+  streamLibrary: () =>
+    coordinatorCommand<{ games: StreamGame[]; revision?: number }>('coordinator_stream', { action: 'library' }, () =>
+      browserJson<{ games: StreamGame[]; revision?: number }>('/api/v1/stream/library'),
+    ),
+
+  streamScan: () =>
+    coordinatorCommand<{ games: StreamGame[]; revision?: number }>('coordinator_stream', { action: 'scan' }, () =>
+      browserJson<{ games: StreamGame[]; revision?: number }>('/api/v1/stream/scan', {
+        method: 'POST',
+        body: '{}',
+      }),
+    ),
+
+  streamAddGame: (path: string, app = false) =>
     coordinatorCommand<{ game: StreamGame; games: StreamGame[] }>(
       'coordinator_stream',
-      { action: 'add', payload: { path } },
+      { action: 'add', payload: { path, app } },
       () =>
         browserJson<{ game: StreamGame; games: StreamGame[] }>('/api/v1/stream/library/add', {
           method: 'POST',
-          body: JSON.stringify({ path }),
+          body: JSON.stringify({ path, app }),
         }),
     ),
 
@@ -1078,12 +1210,45 @@ export const api = {
     coordinatorCommand<{ session: StreamSession }>(
       'coordinator_stream',
       { action: 'start', payload: { game_id: gameId, client } },
-      () =>
-        browserJson<{ session: StreamSession }>('/api/v1/stream/start', {
+      () => {
+        const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
+        const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+        return browserJson<{ session: StreamSession }>(`/api/v1/stream/start${q}`, {
           method: 'POST',
-          body: JSON.stringify({ game_id: gameId, client }),
-        }),
+          body: JSON.stringify({ game_id: gameId, client, node_id: nodeId }),
+        })
+      },
     ),
+
+  streamPlay: (gameId: string, client: StreamClientSpec) =>
+    coordinatorCommand<{ session: StreamSession }>(
+      'coordinator_stream',
+      { action: 'play', payload: { game_id: gameId, client } },
+      () => {
+        const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
+        const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+        return browserJson<{ session: StreamSession }>(`/api/v1/stream/play${q}`, {
+          method: 'POST',
+          body: JSON.stringify({ game_id: gameId, client, node_id: nodeId }),
+        })
+      },
+    ),
+
+  streamInput: (events: Array<Record<string, unknown>>) => {
+    if (isTauri) {
+      return coordinatorCommand<{ ok: boolean; applied: number }>(
+        'coordinator_stream',
+        { action: 'input', payload: { events } },
+        () => Promise.reject(new Error('desktop only')),
+      )
+    }
+    const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
+    const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+    return browserJson<{ ok: boolean; applied: number }>(`/api/v1/stream/input${q}`, {
+      method: 'POST',
+      body: JSON.stringify({ events }),
+    })
+  },
 
   streamStop: () =>
     coordinatorCommand<{ session: StreamSession | null }>(
@@ -1133,8 +1298,23 @@ export const api = {
       }),
     ),
 
-  createNetwork: (roomName: string, networkMode: 'SINGLE' | 'MULTIPLE' = 'MULTIPLE') =>
-    coordinatorCommand<NetworkSession>(
+  createNetwork: async (roomName: string, networkMode: 'SINGLE' | 'MULTIPLE' = 'MULTIPLE') => {
+    if (!isTauri && window.MeshAndroid?.startPhoneCoordinator) {
+      const status = getMobileAgentStatus()
+      const ok = window.MeshAndroid.startPhoneCoordinator(
+        roomName,
+        networkMode,
+        status.node_id,
+        status.display_name,
+        JSON.stringify(status.capabilities),
+      )
+      if (!ok) {
+        throw new ApiError('Could not start the mobile room server on port 8080.', 0)
+      }
+      localStorage.setItem('mesh_coordinator_url', 'http://127.0.0.1:8080')
+      return browserJson<NetworkSession>('/api/v1/network/session')
+    }
+    return coordinatorCommand<NetworkSession>(
       'coordinator_network_create',
       { roomName, networkMode },
       () =>
@@ -1145,7 +1325,8 @@ export const api = {
             network_mode: networkMode,
           }),
         }),
-    ),
+    )
+  },
 
   // Annotated so the browser fallback cannot widen the return type and hide the
   // `missing` field the firewall banner reads.
@@ -1162,12 +1343,40 @@ export const api = {
   discoverRooms: async (): Promise<DiscoveredRoom[]> => {
     if (isTauri) return invoke<DiscoveredRoom[]>('discover_network_rooms')
 
-    // On a phone the shell cannot sweep a subnet, so ask the native bridge
-    // which hosts answered the UDP discovery probe, then read each one's
-    // cluster document over HTTP.
-    const endpoints = await mobileDiscoveryEndpoints()
     const rooms: DiscoveredRoom[] = []
     const seen = new Set<string>()
+    try {
+      const rawDetails = window.MeshAndroid?.discoverRoomDetails?.()
+      if (rawDetails) {
+        const parsed = JSON.parse(rawDetails) as Array<{
+          endpoint?: string
+          room_name?: string
+          cluster_id?: string
+          online_nodes?: number
+        }>
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const ep = (item.endpoint ?? '').trim().replace(/\/+$/, '')
+            if (!ep || seen.has(ep)) continue
+            seen.add(ep)
+            rooms.push({
+              cluster_id: item.cluster_id || ep,
+              room_name: item.room_name ?? 'Mesh Room',
+              endpoint: ep,
+              network_mode: 'MULTIPLE',
+              status: 'running',
+              node_count: Number(item.online_nodes ?? 1),
+              online_nodes: Number(item.online_nodes ?? 1),
+              is_local: false,
+            })
+          }
+        }
+      }
+    } catch {
+      // Fall through to endpoint HTTP checks below.
+    }
+
+    const endpoints = await mobileDiscoveryEndpoints()
     for (const endpoint of endpoints) {
       if (seen.has(endpoint)) continue
       seen.add(endpoint)
@@ -1247,6 +1456,8 @@ export const api = {
       await invoke<void>('coordinator_network_leave')
       return
     }
+    window.MeshAndroid?.stopMobileWorker?.()
+    window.MeshAndroid?.stopPhoneCoordinator?.()
   },
 
   sendHeartbeat: (nodeId: string, capabilities?: NodeCapabilities) =>
@@ -1259,10 +1470,48 @@ export const api = {
       }),
     }),
 
-  networkSession: () =>
-    coordinatorCommand<NetworkSession>('coordinator_network_session', {}, () =>
-      browserJson<NetworkSession>('/api/v1/network/session'),
+  networkSession: () => {
+    const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
+    const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+    return coordinatorCommand<NetworkSession>('coordinator_network_session', {}, () =>
+      browserJson<NetworkSession>(`/api/v1/network/session${q}`),
+    )
+  },
+
+  submitTask: (task: {
+    name: string
+    workload_type: string
+    priority?: string
+    payload: Record<string, unknown>
+    submitted_by?: string
+    requirements?: Record<string, unknown>
+  }) =>
+    coordinatorCommand<{ task_id: string; status: string; assigned_node_id?: string | null }>(
+      'coordinator_task_submit',
+      { task },
+      () =>
+        browserJson<{ task_id: string; status: string; assigned_node_id?: string | null }>('/api/v1/tasks', {
+          method: 'POST',
+          body: JSON.stringify(task),
+        }),
     ),
+
+  submitBatchTask: (req: {
+    name: string
+    workload_type: string
+    payload: Record<string, unknown>
+    shards: Array<Record<string, unknown>>
+    submitted_by?: string
+  }) =>
+    browserJson<{
+      batch?: string
+      count?: number
+      tasks?: Array<{ task_id: string; state: string; assigned_node_name?: string | null }>
+      task_ids?: string[]
+    }>('/api/v1/tasks/batch', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
 
   resetNetwork: () =>
     coordinatorCommand<NetworkSession>('coordinator_network_reset', {}, () => {

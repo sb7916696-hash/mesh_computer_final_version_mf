@@ -3,7 +3,7 @@
 ; Supported OS: Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 (x64)
 
 #define MyAppName "Mesh-Compute"
-#define MyAppVersion "2.0.7"
+#define MyAppVersion "2.7.0"
 #define MyAppPublisher "Mesh-Compute Project"
 #define MyAppURL "https://github.com/mesh-compute/mesh-compute"
 #define MyAppExeName "mesh-desktop.exe"
@@ -22,9 +22,11 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir={#SourceDir}\installer\dist
-OutputBaseFilename=MeshComputeSetup-v2.0.7
+OutputBaseFilename=MeshComputeSetup-v2.7.0
 SetupIconFile={#SourceDir}\apps\desktop\src-tauri\icons\icon.ico
 Compression=lzma2/fast
+LZMAUseSeparateProcess=no
+LZMANumBlockThreads=2
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -41,6 +43,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add Mesh-Compute CLI to System PATH (recommended)"; GroupDescription: "System Integration:"; Flags: checkedonce
+Name: "virtualdisplay"; Description: "Add a virtual display, so streamed games run off your screen (installs a display driver)"; GroupDescription: "Game streaming:"
 Name: "installmoonlight"; Description: "Install the Moonlight player on this PC (lets this desktop play games from other Mesh-Compute hosts)"; GroupDescription: "Players:"; Flags: checkedonce
 
 [Dirs]
@@ -57,6 +60,11 @@ Name: "{app}\workloads"; Permissions: users-full
 Name: "{app}\sunshine\config"; Permissions: users-full
 
 [Files]
+; Virtual display driver (MIT, signed by SignPath Foundation) and FFmpeg (GPL),
+; which reads that display for the stream.
+Source: "{#SourceDir}\installer\redist\vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion
+Source: "{#SourceDir}\installer\virtual-display.ps1"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "{#SourceDir}\installer\redist\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 ; Core binaries. Tauri links WebView2Loader statically on x64, so no loader
 ; DLL ships with the app; the WebView2 runtime itself is handled below.
 Source: "{#SourceDir}\target\release\mesh-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -71,6 +79,7 @@ Source: "{#SourceDir}\installer\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{app}
 ; Launchers and Scripts
 Source: "{#SourceDir}\mesh-launcher.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\start-mesh.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\start-mesh-server.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\start-mesh.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\apps\desktop\src-tauri\icons\icon.ico"; DestDir: "{app}"; DestName: "icon.ico"; Flags: ignoreversion
 
@@ -88,9 +97,9 @@ Source: "{#SourceDir}\installer\redist\sunshine\*"; DestDir: "{app}\sunshine"; F
 ; and the layer-split path; the daemon finds it in `{app}\llama.cpp`.
 Source: "{#SourceDir}\installer\redist\llama.cpp\*"; DestDir: "{app}\llama.cpp"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; Players for phones and tablets: the Mesh-Compute mobile app and Moonlight.
-; Copy either APK to the device and open it to install. Moonlight carries
-; 32-bit (armeabi-v7a) native code, so older phones work as players.
+; Mobile app for phones and tablets: one all-in-one Mesh-Compute APK with
+; built-in cloud gaming player and touch controls (no separate Moonlight app
+; required). Copy to the phone and install.
 Source: "{#SourceDir}\installer\redist\android\*"; DestDir: "{app}\mobile"; Flags: ignoreversion
 
 ; Moonlight player installer for Windows; run from [Run] unless deselected in
@@ -103,8 +112,9 @@ Source: "{#SourceDir}\workloads\*"; DestDir: "{app}\workloads"; Flags: ignorever
 [Icons]
 ; Start Menu Shortcuts
 Name: "{group}\{#MyAppName}"; Filename: "{app}\mesh-desktop.exe"; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Distributed Cluster Control Plane"
+Name: "{group}\Mesh-Compute Server (No GUI)"; Filename: "{app}\start-mesh-server.cmd"; IconFilename: "{app}\icon.ico"; Comment: "Run Mesh-Compute coordinator, LLM server, and game stream server in console log mode without GUI"
 Name: "{group}\Mesh-Compute CLI"; Filename: "cmd.exe"; Parameters: "/K ""{app}\mesh.exe --help"""; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Command Line Interface"
-Name: "{group}\Phone && tablet player apps"; Filename: "{app}\mobile"; Comment: "Folder with the Mesh-Compute and Moonlight APKs for phones and tablets"
+Name: "{group}\Mesh-Compute Mobile App (APK)"; Filename: "{app}\mobile"; Comment: "Folder with the all-in-one Mesh-Compute Android APK for phones and tablets"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 ; Desktop Shortcut (Direct native GUI launch - No console windows, no tabs)
@@ -138,7 +148,10 @@ Filename: "{app}\redist\WebView2Setup.exe"; Parameters: "/silent /install"; \
 ; sunshine.exe), and the app/llama.cpp binaries. Doing it here means the first
 ; launch from the Start menu is already reachable; the app re-checks at start-up
 ; and re-asks if anything is missing.
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"""; StatusMsg: "Configuring Windows Firewall rules, LAN discovery ports, and app permissions..."; Flags: runhidden waituntilterminated
+; The virtual display: the driver needs admin, its layout belongs to the user.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\config\virtual-display.ps1"" -Action install -InstallDir ""{app}"""; StatusMsg: "Installing the virtual display driver..."; Flags: runhidden waituntilterminated; Tasks: virtualdisplay
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\config\virtual-display.ps1"" -Action configure -InstallDir ""{app}"""; StatusMsg: "Placing the virtual display..."; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: virtualdisplay
 ; Install the Moonlight player for Windows when the Players task is kept.
 ; The bundle is WiX Burn, which accepts /quiet, and brings its own VC++
 ; runtime payload if the machine lacks one.
@@ -151,6 +164,12 @@ Filename: "{app}\mesh-desktop.exe"; Description: "{cm:LaunchProgram,{#StringChan
 ; deliberately kept: they are the user's data, not installer residue.
 Type: filesandordirs; Name: "{commonappdata}\MeshCompute\logs"
 Type: filesandordirs; Name: "{commonappdata}\MeshCompute\data\cache"
+; Room state. A reinstall must start with no room, no pairing and no node
+; identity, or the new app resumes the network the old one created. Models
+; and games live outside these folders and are never touched.
+Type: filesandordirs; Name: "{%USERPROFILE}\.mesh"
+Type: filesandordirs; Name: "{userappdata}\com.meshcompute.app"
+Type: filesandordirs; Name: "{localappdata}\com.meshcompute.app"
 
 [Code]
 
@@ -238,6 +257,11 @@ begin
     // installed elsewhere (or is running by hand) is not ours to kill.
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Get-Process sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + ExpandConstant('{app}') + '\sunshine\sunshine.exe'' } | Stop-Process -Force"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{app}\config\register-permissions.ps1') + '" -Uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\config\virtual-display.ps1') + '" -Action remove -InstallDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RemoveManagedIfeoKeys;
   end;
 end;
+
+[UninstallRun]
+; Before any file is removed: a program still routed to a deleted shim could not start.
+Filename: "{app}\mesh-launch.exe"; Parameters: "--ifeo clear"; Flags: runhidden waituntilterminated; RunOnceId: "MeshIfeoClear"

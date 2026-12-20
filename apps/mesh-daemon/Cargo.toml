@@ -59,6 +59,9 @@ rustls-pemfile = { workspace = true }
 # UDP discovery socket (SO_REUSEADDR / SO_BROADCAST on the discovery port).
 socket2 = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
 [dev-dependencies]
 # `ServiceExt::oneshot` lets the router tests exercise real routes (and prove a
 # removed one is a 404) without binding a port.

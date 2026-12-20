@@ -1,3 +1,4 @@
+import RemotePanel from './RemotePanel'
 import { useCallback, useMemo, useState } from 'react'
 import {
   api,
@@ -22,19 +23,27 @@ import {
 } from './ui'
 
 // ---------------------------------------------------------------------------
-// Tasks is the room's ledger: everything the coordinator has scheduled, who is
-// running it, where it came from, and how it ended. Read-only except for
-// cancelling work still in flight. Nothing here submits work — offloading is a
-// decision mesh-agent makes on the device that owns the task.
-//
-// The ledger is scoped twice. A room starts its ledger at zero when it is
-// created, and a device only sees tasks created after it joined. Both rules are
-// enforced by the coordinator from the id passed here; the UI never filters
-// away another device's work on its own.
+// Tasks is the room's live offload ledger: displays active and completed
+// automatically offloaded workloads, target nodes, and execution outputs.
 // ---------------------------------------------------------------------------
 
 const TERMINAL = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const STATES = ['ALL', 'PENDING', 'ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED'] as const
+
+function taskOutputText(task: CoordinatorTask): string {
+  if (!task.result) return ''
+  if (typeof task.result === 'string') return task.result
+  if (typeof task.result === 'object' && task.result !== null) {
+    const obj = task.result as Record<string, unknown>
+    if (typeof obj.stdout === 'string' && obj.stdout.trim()) return obj.stdout.trim()
+    try {
+      return JSON.stringify(obj, null, 2)
+    } catch {
+      return String(task.result)
+    }
+  }
+  return String(task.result)
+}
 
 export default function TasksView({
   nodeId,
@@ -47,12 +56,13 @@ export default function TasksView({
     () => api.coordinatorTasks(isAdmin ? null : nodeId),
     [isAdmin, nodeId],
   )
-  const tasks = useApi(fetcher, 5000)
+  const tasks = useApi(fetcher, 3000)
 
   const [query, setQuery] = useState('')
   const [state, setState] = useState<string>('ALL')
   const [busy, setBusy] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [expandedId, setExpandedId] = useState<string | null>(null)
 
   const rows = useMemo(() => {
     const list = tasks.data ?? []
@@ -98,13 +108,14 @@ export default function TasksView({
 
   return (
     <div className="space-y-4">
+      <RemotePanel />
       <Panel>
         <PanelHead
           title="Room task ledger"
           detail={
             isAdmin
-              ? 'Everything in this room, from the moment it was created. Newest first.'
-              : 'Tasks since this device joined the room. Newest first.'
+              ? 'Everything in this room, from the moment it was created. Tap a row to view output.'
+              : 'Tasks since this device joined. Tap any task to inspect its output.'
           }
           action={
             <div className="flex items-center gap-2">
@@ -123,7 +134,7 @@ export default function TasksView({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter by name, id, node…"
-            className="input max-w-[260px]"
+            className="input w-full sm:max-w-[260px]"
           />
           <div className="flex flex-wrap items-center gap-1">
             {STATES.map((s) => (
@@ -171,93 +182,172 @@ export default function TasksView({
             hint={
               query || state !== 'ALL'
                 ? 'Clear the filter to see everything the coordinator has recorded.'
-                : 'Tasks appear here when mesh-agent on any device decides to run or offload work.'
+                : 'Use "Run on Mesh" above or submit work from any device.'
             }
           />
         ) : (
-          <div className="max-h-[calc(100vh-260px)] overflow-auto">
-            <table className="dt">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>State</th>
-                  <th>Origin</th>
-                  <th>Ran on</th>
-                  <th className="text-right">Latency</th>
-                  <th className="text-right">Io</th>
-                  <th>Reason</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((task) => {
-                  const latency = taskLatency(task)
-                  const canCancel = !TERMINAL.has(task.state.toUpperCase())
-                  return (
-                    <tr key={task.task_id}>
-                      <td className="max-w-[220px]">
-                        <p className="truncate font-medium" style={{ color: 'var(--ink)' }} title={task.name}>
+          <>
+            {/* Mobile card list (prevents horizontal overflow on narrow phones) */}
+            <ul className="divide-y md:hidden" style={{ borderColor: 'var(--line)' }}>
+              {rows.map((task) => {
+                const latency = taskLatency(task)
+                const canCancel = !TERMINAL.has(task.state.toUpperCase())
+                const out = taskOutputText(task)
+                const isOpen = expandedId === task.task_id
+                return (
+                  <li key={task.task_id} className="px-4 py-3">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setExpandedId(isOpen ? null : task.task_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') setExpandedId(isOpen ? null : task.task_id)
+                      }}
+                      className="space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="min-w-0 truncate text-[12.5px] font-semibold" style={{ color: 'var(--ink)' }}>
                           {task.name}
                         </p>
-                        <p className="mono text-[10px]">
-                          <span style={{ color: 'var(--ink-4)' }}>{shortId(task.task_id, 16)}</span>
-                          <span style={{ color: 'var(--ink-4)' }}> · {formatRelative(task.created_at_ms)}</span>
-                        </p>
-                      </td>
-                      <td>
                         <Badge tone={stateTone(task.state)}>{task.state.toLowerCase()}</Badge>
-                        {task.attempts > 1 && (
-                          <p className="mt-0.5 text-[10px]" style={{ color: 'var(--warn)' }}>
-                            attempt {task.attempts}
-                          </p>
-                        )}
-                      </td>
-                      <td className="max-w-[130px] truncate" title={task.submitted_by_name || task.origin_node_id}>
-                        {task.submitted_by_name || shortId(task.origin_node_id, 12)}
-                      </td>
-                      <td className="max-w-[130px] truncate">
-                        {task.assigned_node_name ? (
-                          task.assigned_node_name
-                        ) : (
-                          <span style={{ color: 'var(--ink-4)' }}>unassigned</span>
-                        )}
-                      </td>
-                      <td className="mono text-right whitespace-nowrap">
-                        {latency !== null ? formatDuration(latency) : '—'}
-                      </td>
-                      <td className="mono text-right whitespace-nowrap text-[11px]">
-                        {task.input_bytes > 0 || task.output_bytes > 0
-                          ? `${formatBytes(task.input_bytes)}→${formatBytes(task.output_bytes)}`
-                          : '—'}
-                      </td>
-                      <td className="max-w-[220px]">
-                        <p className="truncate text-[11px]" style={{ color: 'var(--ink-3)' }} title={taskReason(task)}>
-                          {taskReason(task) || '—'}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                        <span>From: {task.submitted_by_name || shortId(task.origin_node_id, 10)}</span>
+                        <span>→</span>
+                        <span>Ran on: {task.assigned_node_name || 'unassigned'}</span>
+                        {latency !== null && <span className="mono">({formatDuration(latency)})</span>}
+                      </div>
+                      {out && (
+                        <pre
+                          className="mono overflow-x-auto whitespace-pre-wrap break-words rounded border px-2.5 py-1.5 text-[10.5px]"
+                          style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)', color: 'var(--ink)' }}
+                        >
+                          {out}
+                        </pre>
+                      )}
+                      {task.error && (
+                        <p className="text-[10.5px]" style={{ color: 'var(--bad)' }}>{task.error}</p>
+                      )}
+                      {isOpen && taskReason(task) && (
+                        <p className="text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
+                          Scheduler: {taskReason(task)} {task.mechanism ? `(${task.mechanism})` : ''}
                         </p>
-                        {task.error && (
-                          <p className="truncate text-[10.5px]" style={{ color: 'var(--bad)' }} title={task.error}>
-                            {task.error}
+                      )}
+                    </div>
+                    {canCancel && (
+                      <div className="mt-2">
+                        <button
+                          type="button"
+                          className="btn-quiet btn-sm"
+                          disabled={busy === task.task_id}
+                          onClick={() => void cancel(task)}
+                        >
+                          {busy === task.task_id ? '…' : 'Cancel'}
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+
+            {/* Desktop table */}
+            <div className="hidden max-h-[calc(100vh-260px)] overflow-auto md:block">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>Task</th>
+                    <th>State</th>
+                    <th>Origin</th>
+                    <th>Ran on</th>
+                    <th className="text-right">Latency</th>
+                    <th className="text-right">Io</th>
+                    <th>Output / Reason</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((task) => {
+                    const latency = taskLatency(task)
+                    const canCancel = !TERMINAL.has(task.state.toUpperCase())
+                    const out = taskOutputText(task)
+                    const isOpen = expandedId === task.task_id
+                    return (
+                      <tr
+                        key={task.task_id}
+                        onClick={() => setExpandedId(isOpen ? null : task.task_id)}
+                        className="cursor-pointer"
+                      >
+                        <td className="max-w-[220px]">
+                          <p className="truncate font-medium" style={{ color: 'var(--ink)' }} title={task.name}>
+                            {task.name}
                           </p>
-                        )}
-                      </td>
-                      <td className="text-right">
-                        {canCancel && (
-                          <button
-                            type="button"
-                            className="btn-quiet btn-sm"
-                            disabled={busy === task.task_id}
-                            onClick={() => void cancel(task)}
-                          >
-                            {busy === task.task_id ? '…' : 'Cancel'}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
+                          <p className="mono text-[10px]">
+                            <span style={{ color: 'var(--ink-4)' }}>{shortId(task.task_id, 16)}</span>
+                            <span style={{ color: 'var(--ink-4)' }}> · {formatRelative(task.created_at_ms)}</span>
+                          </p>
+                        </td>
+                        <td>
+                          <Badge tone={stateTone(task.state)}>{task.state.toLowerCase()}</Badge>
+                          {task.attempts > 1 && (
+                            <p className="mt-0.5 text-[10px]" style={{ color: 'var(--warn)' }}>
+                              attempt {task.attempts}
+                            </p>
+                          )}
+                        </td>
+                        <td className="max-w-[130px] truncate" title={task.submitted_by_name || task.origin_node_id}>
+                          {task.submitted_by_name || shortId(task.origin_node_id, 12)}
+                        </td>
+                        <td className="max-w-[130px] truncate">
+                          {task.assigned_node_name ? (
+                            task.assigned_node_name
+                          ) : (
+                            <span style={{ color: 'var(--ink-4)' }}>unassigned</span>
+                          )}
+                        </td>
+                        <td className="mono text-right whitespace-nowrap">
+                          {latency !== null ? formatDuration(latency) : '—'}
+                        </td>
+                        <td className="mono text-right whitespace-nowrap text-[11px]">
+                          {task.input_bytes > 0 || task.output_bytes > 0
+                            ? `${formatBytes(task.input_bytes)}→${formatBytes(task.output_bytes)}`
+                            : '—'}
+                        </td>
+                        <td className="max-w-[280px]">
+                          {out ? (
+                            <p className={`${isOpen ? 'whitespace-pre-wrap break-words' : 'truncate'} mono text-[11px]`} style={{ color: 'var(--ink)' }} title={out}>
+                              {out}
+                            </p>
+                          ) : (
+                            <p className="truncate text-[11px]" style={{ color: 'var(--ink-3)' }} title={taskReason(task)}>
+                              {taskReason(task) || '—'}
+                            </p>
+                          )}
+                          {task.error && (
+                            <p className="truncate text-[10.5px]" style={{ color: 'var(--bad)' }} title={task.error}>
+                              {task.error}
+                            </p>
+                          )}
+                        </td>
+                        <td className="text-right" onClick={(e) => e.stopPropagation()}>
+                          {canCancel && (
+                            <button
+                              type="button"
+                              className="btn-quiet btn-sm"
+                              disabled={busy === task.task_id}
+                              onClick={() => void cancel(task)}
+                            >
+                              {busy === task.task_id ? '…' : 'Cancel'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </Panel>
     </div>

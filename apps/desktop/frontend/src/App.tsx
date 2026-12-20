@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import NetworkGatewayView from './components/NetworkGatewayView'
 import OverviewView from './components/OverviewView'
 import TasksView from './components/TasksView'
@@ -10,6 +10,7 @@ import { Icon, Logo, StatusDot } from './components/ui'
 import {
   AGENT_DOWN_LINE,
   api,
+  getBrowserCoordinator,
   isUnauthorized,
   isUnreachable,
   shortId,
@@ -43,6 +44,7 @@ const TITLES: Record<string, string> = {
 
 export default function App() {
   const location = useLocation()
+  const navigate = useNavigate()
   const scroller = useRef<HTMLElement | null>(null)
 
   const identityFetcher = useCallback(() => api.agentIdentity(), [])
@@ -56,12 +58,14 @@ export default function App() {
   )
   const settingsFetcher = useCallback(() => api.settings(), [])
   const sessionFetcher = useCallback(() => api.networkSession(), [])
+  const streamSummaryFetcher = useCallback(() => api.streamSummary(), [])
 
   const identity = useApi(identityFetcher, 10_000)
   const agent = useApi(statusFetcher, 2000)
   const cluster = useApi(clusterFetcher, 5000)
   const settings = useApi(settingsFetcher, 0)
   const session = useApi(sessionFetcher, 4000)
+  const streamSummary = useApi(streamSummaryFetcher, 4000)
 
   const [settingsView, setSettingsView] = useState<SettingsViewPayload | null>(null)
   const [safetyOverride, setSafetyOverride] = useState<SafetyState | null>(null)
@@ -76,6 +80,10 @@ export default function App() {
   const [disconnectToast, setDisconnectToast] = useState<string | null>(null)
   const hadSuccessfulClusterRef = useRef(false)
   const consecutiveDownRef = useRef(0)
+  // When a room was last created or joined. Readings fetched around that moment
+  // can still describe the state before it ("closed", "standalone") and arrive
+  // late, so room status is not acted on for a short while.
+  const joinedAtRef = useRef(0)
 
   useEffect(() => {
     if (cluster.data) {
@@ -199,12 +207,15 @@ export default function App() {
     void handleLeaveRoom()
   }, [])
 
-  // Workers on Android keep their lease by pulsing the coordinator.
+  // Workers on Android keep their lease by pulsing the coordinator and execute offloaded tasks.
   useEffect(() => {
     if (!isNetworkJoined || api.isDesktop) return
 
     const nodeId = localStorage.getItem('mesh_node_id')
     if (!nodeId) return
+
+    const coord = getBrowserCoordinator()
+    window.MeshAndroid?.startMobileWorker?.(coord, nodeId)
 
     const sendPulse = () => {
       api.sendHeartbeat(nodeId).catch(() => {})
@@ -212,7 +223,9 @@ export default function App() {
 
     sendPulse()
     const pulseTimer = setInterval(sendPulse, 5000)
-    return () => clearInterval(pulseTimer)
+    return () => {
+      clearInterval(pulseTimer)
+    }
   }, [isNetworkJoined])
 
   useEffect(() => {
@@ -224,13 +237,28 @@ export default function App() {
     }
   }, [disconnectToast])
 
+  // A launch that remembers being "joined" while the coordinator reports no
+  // room (the previous session ended it, or it was reinstalled) must start at
+  // the gateway, not resume a network that no longer exists.
+  useEffect(() => {
+    if (!booted || !isNetworkJoined || !cluster.data) return
+    if (Date.now() - joinedAtRef.current < 12_000) return
+    if (cluster.data.status?.toLowerCase() === 'standalone') {
+      localStorage.removeItem('mesh_network_joined')
+      localStorage.removeItem('mesh_network_role')
+      localStorage.removeItem('mesh_room_name')
+      setIsNetworkJoined(false)
+    }
+  }, [booted, isNetworkJoined, cluster.data])
+
   useEffect(() => {
     if (!booted || !isNetworkJoined) {
       consecutiveDownRef.current = 0
       return
     }
 
-    const roomStatus = cluster.data?.status?.toLowerCase()
+    const roomStatus =
+      Date.now() - joinedAtRef.current < 12_000 ? undefined : cluster.data?.status?.toLowerCase()
     if (
       roomStatus === 'closed' ||
       roomStatus === 'dissolved' ||
@@ -258,10 +286,87 @@ export default function App() {
   const coordinatorUrl = settingsView?.coordinator_url ?? ''
   const isWorkerRole =
     settingsView?.network_role === 'WORKER' || localStorage.getItem('mesh_network_role') === 'WORKER'
-  const isAdmin = Boolean(session.data?.is_admin) && !isWorkerRole
+  const isAdmin =
+    Boolean(session.data?.is_admin || (!api.isDesktop && localStorage.getItem('mesh_network_role') === 'ADMIN')) &&
+    !isWorkerRole
   // Workers see work, not host configuration. Settings is the host's
   // console: ports, data directory, reset. A worker only needs to leave.
-  const navItems = isAdmin ? NAV : NAV.filter((item) => item.to !== '/settings')
+  const navItems = isAdmin && api.isDesktop ? NAV : NAV.filter((item) => item.to !== '/settings')
+  const streamLiveSession = streamSummary.data?.session ?? null
+  const streamIsLive =
+    streamLiveSession?.state === 'active' || streamLiveSession?.state === 'game_only'
+  const streamGameCount = streamSummary.data?.game_count ?? 0
+  const streamRevision = streamSummary.data?.revision ?? 0
+  const [streamAlert, setStreamAlert] = useState<{ title: string; gameId?: string; gameName?: string; live: boolean } | null>(null)
+  const lastNotifiedKeyRef = useRef<string>('')
+
+  useEffect(() => {
+    ;(window as unknown as { __meshOpenTab?: (tab: string) => void }).__meshOpenTab = (tab: string) => {
+      navigate('/' + tab.replace(/^\/+/, ''))
+    }
+    const pending = window.MeshAndroid?.consumePendingTab?.()
+    if (pending) {
+      navigate('/' + pending.replace(/^\/+/, ''))
+    }
+    return () => {
+      delete (window as unknown as { __meshOpenTab?: (tab: string) => void }).__meshOpenTab
+    }
+  }, [navigate])
+
+  useEffect(() => {
+    if (!isNetworkJoined || !streamSummary.data) return
+    if (!streamIsLive && streamGameCount === 0) {
+      lastNotifiedKeyRef.current = ''
+      setStreamAlert(null)
+      return
+    }
+    if (streamIsLive && streamLiveSession) {
+      const key = `live:${streamLiveSession.session_id}`
+      if (lastNotifiedKeyRef.current !== key) {
+        lastNotifiedKeyRef.current = key
+        const title = `${streamLiveSession.game_name} is live on host`
+        setStreamAlert({
+          title,
+          gameId: streamLiveSession.game_id,
+          gameName: streamLiveSession.game_name,
+          live: true,
+        })
+        if (!api.isDesktop) {
+          window.MeshAndroid?.notifyGameStream?.(
+            title,
+            'Tap to play directly on your phone',
+            streamLiveSession.game_id,
+          )
+        }
+      }
+      return
+    }
+    if (streamGameCount > 0) {
+      const key = `games:${streamRevision}:${streamGameCount}`
+      if (lastNotifiedKeyRef.current !== key && !lastNotifiedKeyRef.current.startsWith('live:')) {
+        lastNotifiedKeyRef.current = key
+        const firstGame = streamSummary.data.games?.[0]
+        const title =
+          streamGameCount === 1 && firstGame
+            ? `Game detected on host: ${firstGame.name}`
+            : `${streamGameCount} games ready to stream on host`
+        setStreamAlert({
+          title,
+          gameId: firstGame?.id,
+          gameName: firstGame?.name,
+          live: false,
+        })
+        if (!api.isDesktop) {
+          window.MeshAndroid?.notifyGameStream?.(
+            title,
+            'Open Stream tab and tap Play to launch on your phone',
+            firstGame?.id ?? '',
+          )
+        }
+      }
+    }
+  }, [isNetworkJoined, streamSummary.data, streamIsLive, streamLiveSession, streamGameCount, streamRevision])
+
   const online = cluster.data?.online_nodes ?? null
   const total = cluster.data?.node_count ?? null
 
@@ -270,13 +375,14 @@ export default function App() {
   // -------------------------------------------------------------------------
   if (!isNetworkJoined) {
     return (
-      <div className="h-full w-full overflow-hidden" style={{ background: 'var(--canvas)', color: 'var(--ink)' }}>
+      <div className="h-full w-full overflow-y-auto overflow-x-hidden" style={{ background: 'var(--canvas)', color: 'var(--ink)' }}>
         {!booted && <BootScreen agentReady={Boolean(agent.data)} coordinatorReady={Boolean(cluster.data)} />}
         <NetworkGatewayView
           nodeId={agentNodeId}
           notice={disconnectToast}
           onClearNotice={() => setDisconnectToast(null)}
           onJoined={() => {
+            joinedAtRef.current = Date.now()
             setDisconnectToast(null)
             setIsNetworkJoined(true)
             hadSuccessfulClusterRef.current = false
@@ -362,17 +468,31 @@ export default function App() {
         </div>
 
         <nav className="mt-3 space-y-0.5 px-3">
-          {navItems.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              className={({ isActive }) => `nav-item ${isActive ? 'nav-item-active' : ''}`}
-            >
-              <Icon name={item.icon} className="h-4 w-4 shrink-0" />
-              {item.label}
-            </NavLink>
-          ))}
+          {navItems.map((item) => {
+            const showStreamBadge = item.to === '/stream' && (streamIsLive || streamGameCount > 0)
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                className={({ isActive }) => `nav-item ${isActive ? 'nav-item-active' : ''}`}
+              >
+                <Icon name={item.icon} className="h-4 w-4 shrink-0" />
+                <span className="flex-1">{item.label}</span>
+                {showStreamBadge && (
+                  <span
+                    className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold leading-none"
+                    style={{
+                      background: streamIsLive ? 'var(--ok)' : 'var(--accent)',
+                      color: '#ffffff',
+                    }}
+                  >
+                    {streamIsLive ? 'LIVE' : streamGameCount}
+                  </span>
+                )}
+              </NavLink>
+            )
+          })}
         </nav>
 
         <div className="mt-auto px-3 pb-3">
@@ -405,7 +525,7 @@ export default function App() {
 
       <div className="flex h-full min-w-0 flex-1 flex-col">
         <header
-          className="flex h-[52px] shrink-0 items-center gap-3 border-b px-5"
+          className="flex h-[52px] shrink-0 items-center gap-2 border-b px-3 md:gap-3 md:px-5"
           style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
         >
           <div className="min-w-0">
@@ -439,7 +559,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLeaveRoom()}
-                className="btn-secondary"
+                className="btn-secondary hidden md:inline-flex"
                 title="Disconnect this device from the room"
               >
                 <Icon name="logout" className="h-3.5 w-3.5" />
@@ -484,7 +604,7 @@ export default function App() {
         </header>
 
         {/* Banners, in order of severity. Each is a thin rule, not a card. */}
-        {!api.isDesktop && (
+        {!api.isDesktop && !window.MeshAndroid && (
           <Notice tone="neutral">
             Browser preview. The agent control API and the settings file are only reachable
             from the desktop window.
@@ -541,6 +661,52 @@ export default function App() {
             Safety control failed: {safetyError}
           </Notice>
         )}
+        {streamAlert && location.pathname !== '/stream' && (
+          <Notice
+            tone="neutral"
+            action={
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (
+                      streamAlert.live &&
+                      streamAlert.gameId &&
+                      window.MeshAndroid?.openGamePlayer
+                    ) {
+                      const nodeId = localStorage.getItem('mesh_node_id') || ''
+                      window.MeshAndroid.openGamePlayer(
+                        getBrowserCoordinator(),
+                        streamAlert.gameId,
+                        streamAlert.gameName || 'Game',
+                        nodeId,
+                        'shooter',
+                      )
+                    } else {
+                      navigate('/stream')
+                    }
+                  }}
+                  className="btn-primary btn-sm"
+                >
+                  {streamAlert.live ? 'Play Now' : 'Open Stream'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStreamAlert(null)}
+                  className="btn-quiet btn-sm"
+                >
+                  Dismiss
+                </button>
+              </div>
+            }
+          >
+            <strong style={{ color: streamAlert.live ? 'var(--ok)' : 'var(--accent-ink)' }}>
+              {streamAlert.live ? 'Live Stream' : 'Game Ready'}
+            </strong>
+            {' — '}
+            {streamAlert.title}
+          </Notice>
+        )}
 
         <main ref={scroller} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-20 md:px-5 md:pb-4">
           <Routes>
@@ -576,21 +742,34 @@ export default function App() {
         className="fixed inset-x-0 bottom-0 z-20 flex border-t pb-[env(safe-area-inset-bottom)] md:hidden"
         style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
       >
-        {navItems.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.end}
-            className="flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-medium"
-            style={({ isActive }) => ({
-              color: isActive ? 'var(--accent-ink)' : 'var(--ink-3)',
-              background: isActive ? 'var(--accent-wash)' : 'transparent',
-            })}
-          >
-            <Icon name={item.icon} className="h-5 w-5" />
-            {item.label}
-          </NavLink>
-        ))}
+        {navItems.map((item) => {
+          const showStreamBadge = item.to === '/stream' && (streamIsLive || streamGameCount > 0)
+          return (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              className="relative flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-medium"
+              style={({ isActive }) => ({
+                color: isActive ? 'var(--accent-ink)' : 'var(--ink-3)',
+                background: isActive ? 'var(--accent-wash)' : 'transparent',
+              })}
+            >
+              <span className="relative">
+                <Icon name={item.icon} className="h-5 w-5" />
+                {showStreamBadge && (
+                  <span
+                    className="absolute -right-2.5 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[8.5px] font-bold leading-none text-white"
+                    style={{ background: streamIsLive ? 'var(--ok)' : '#ef4444' }}
+                  >
+                    {streamIsLive ? '●' : streamGameCount}
+                  </span>
+                )}
+              </span>
+              {item.label}
+            </NavLink>
+          )
+        })}
         <button
           type="button"
           onClick={() => void handleLeaveRoom()}

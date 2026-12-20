@@ -30,6 +30,7 @@ use mesh_winplat::watcher::MeshProcWatch;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::watch;
 
+use crate::app_rules::{is_console_program, AppRule};
 use crate::config::AgentConfig;
 use crate::control::{
     evaluate_decision, ControlState, CoverageStrategy, DecisionLogEntry, RunRequest,
@@ -84,9 +85,24 @@ const SELF_PROTECTED_EXES: &[&str] = &[
     "searchprotocolhost.exe",
     "smartscreen.exe",
     "taskmgr.exe",
+    // AI coding tools, version control and device bridges hold live sessions
+    // and credentials. Killing and replaying one destroys the user's work.
+    "claude.exe",
+    "codex.exe",
+    "cursor.exe",
+    "antigravity ide.exe",
+    "git-remote-https.exe",
+    "git-remote-http.exe",
+    "git-lfs.exe",
+    "gh.exe",
+    "adb.exe",
+    "winget.exe",
+    "explorer.exe",
 ];
 
 const PROTECTED_PARENTS: &[&str] = &[
+    // Already decided at launch; never stopped afterwards.
+    "mesh-launch.exe",
     "antigravity.exe",
     "language_server.exe",
     "code.exe",
@@ -94,6 +110,76 @@ const PROTECTED_PARENTS: &[&str] = &[
     "msedge.exe",
     "msedgewebview2.exe",
 ];
+
+/// Whether an invocation is a finite batch job that can be killed here and
+/// started again elsewhere without losing anything.
+///
+/// This is deliberately a short list of what is allowed, not a list of what is
+/// forbidden. Offloading terminates a running process, so anything unknown
+/// (an editor, an assistant, a sync client, a server) must be left alone.
+pub fn is_offload_candidate(exe_name: &str, args: &[String]) -> bool {
+    let exe = exe_name.trim().to_ascii_lowercase();
+    let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let has = |flag: &str| lower.iter().any(|a| a == flag);
+
+    if talks_to_a_partner(args) {
+        return false;
+    }
+    let first = lower.first().map(String::as_str);
+    let script = |endings: &[&str]| {
+        lower
+            .iter()
+            .any(|a| !a.starts_with('-') && endings.iter().any(|e| a.ends_with(e)))
+    };
+
+    match exe.as_str() {
+        // A Blender window may hold unsaved work; only headless renders move.
+        "blender.exe" | "blender" => has("-b") || has("--background"),
+        "ffmpeg.exe" | "ffmpeg" => has("-i"),
+        "ollama.exe" | "ollama" => lower.first().is_some_and(|a| a == "run") && args.len() > 2,
+        "handbrakecli.exe" | "magick.exe" | "whisper-cli.exe" | "llama-cli.exe"
+        | "llama-bench.exe" | "pandoc.exe" | "tesseract.exe" => !args.is_empty(),
+        "java.exe" => has("-jar") || script(&[".java"]),
+        "ruby.exe" => script(&[".rb"]) && !has("-e"),
+        "rscript.exe" => script(&[".r"]) && !has("-e"),
+        "deno.exe" | "bun.exe" => first == Some("run") && script(&[".js", ".ts", ".mjs"]),
+        "go.exe" => first == Some("run") && script(&[".go"]),
+        "7z.exe" => matches!(first, Some("a" | "x" | "e")),
+        "soffice.exe" | "soffice.com" => has("--headless") && has("--convert-to"),
+        _ if exe.starts_with("python")
+            && lower.windows(2).any(|w| {
+                w[0] == "-m" && matches!(w[1].as_str(), "pytest" | "unittest")
+            }) =>
+        {
+            true
+        }
+        _ if exe.starts_with("python") || exe == "node.exe" || exe == "node" => {
+            // Only a script named on the command line; never a REPL, a `-m`
+            // module (often a long-running service) or inline code.
+            lower
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|a| {
+                    a.ends_with(".py") || a.ends_with(".js") || a.ends_with(".mjs")
+                })
+                && !has("-m")
+                && !has("-c")
+        }
+        _ => false,
+    }
+}
+
+/// A process talking over stdin/stdout, or serving, has a partner on this
+/// machine that would be left holding a dead pipe.
+pub fn talks_to_a_partner(args: &[String]) -> bool {
+    args.iter().map(|a| a.to_ascii_lowercase()).any(|a| {
+        a == "--stdio"
+            || a == "serve"
+            || a == "server"
+            || a.contains("stream-json")
+            || a.contains("mcp")
+    })
+}
 
 /// Returns `true` if `exe_name` is a protected/host/IDE/OS utility process
 /// that the background watcher must never freeze or terminate.
@@ -123,6 +209,12 @@ pub fn is_internal_runtime_context(cmd_args: &[String], cwd: Option<&Path>) -> b
             || l.contains("vscode")
             || l.contains("antigravity")
     };
+    // A job the mesh is already running is never moved again. Without this a
+    // busy peer took the job it had just been given and sent it back, and the
+    // two laptops passed it between them forever.
+    if cwd_lower.contains("\\mesh-tasks\\") || cwd_lower.contains("/mesh-tasks/") {
+        return true;
+    }
     if check_str(&cwd_lower) {
         return true;
     }
@@ -138,6 +230,17 @@ pub fn extract_restartable_run_request(
     cmd_args: &[String],
     cwd: Option<&Path>,
     rss_bytes: u64,
+) -> Option<RunRequest> {
+    run_request(exe_path, cmd_args, cwd, rss_bytes, false)
+}
+
+/// As above; `allowed` means the user has said this program may be moved.
+pub(crate) fn run_request(
+    exe_path: &Path,
+    cmd_args: &[String],
+    cwd: Option<&Path>,
+    rss_bytes: u64,
+    allowed: bool,
 ) -> Option<RunRequest> {
     let exe_name = exe_path
         .file_name()
@@ -160,7 +263,9 @@ pub fn extract_restartable_run_request(
         // install and its own model store.
         "ollama".to_string()
     } else {
-        exe_path.to_string_lossy().to_string()
+        // The peer does not share this machine's install paths, so send the
+        // tool's name and let the peer find its own copy.
+        exe_name.clone()
     };
 
     let args: Vec<String> = if cmd_args.len() > 1 {
@@ -168,6 +273,13 @@ pub fn extract_restartable_run_request(
     } else {
         Vec::new()
     };
+
+    // "Allow" widens the list to any command-line program, but never to one
+    // with windows (unsaved work) or a live partner on this machine.
+    let user_allowed = allowed && !talks_to_a_partner(&args) && is_console_program(exe_path);
+    if !user_allowed && !is_offload_candidate(&exe_name, &args) {
+        return None;
+    }
 
     // `ollama serve` is a server, not a job. Classifying it as Restartable is
     // the only way it reaches this function, so guard it here too: a server
@@ -227,7 +339,7 @@ pub fn extract_restartable_run_request(
 const COMPANION_EXTENSIONS: &[&str] = &[
     "py", "pyw", "js", "mjs", "cjs", "ts", "json", "txt", "cfg", "ini", "toml", "yaml", "yml",
     "csv", "tsv", "md", "shade", "sh", "bat", "cmd", "ps1", "lua", "r", "sql", "glsl", "frag",
-    "vert", "obj", "mtl", "svg", "html", "css", "xml",
+    "vert", "obj", "mtl", "svg", "html", "css", "xml", "java", "rb", "go", "mod",
 ];
 
 /// Largest companion file that is assumed to belong to the job (1 MiB).
@@ -308,6 +420,13 @@ fn relative_to(path: &Path, root: &Path) -> Option<String> {
     }
 }
 
+/// Returns `true` when measured CPU utilization reaches or exceeds the
+/// configured CPU offload ceiling (`100 - reserve_cpu_percent`).
+pub fn is_cpu_under_pressure(utilization_percent: f32, reserve_cpu_percent: f32) -> bool {
+    let ceiling = (100.0 - reserve_cpu_percent.clamp(0.0, 95.0)).clamp(5.0, 100.0);
+    utilization_percent >= ceiling
+}
+
 /// Start the always-on auto-offload watcher loop.
 pub fn spawn(
     config: Arc<AgentConfig>,
@@ -348,6 +467,9 @@ pub fn spawn(
         let mut seen_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
         let mut relieved_pids: HashSet<u32> = HashSet::new();
         let mut first_seen_ms: HashMap<u32, i64> = HashMap::new();
+        // Jobs brought back here after a peer could not start them.
+        let exempt: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();
+        let mut saved_ms = 0i64;
 
         loop {
             tokio::select! {
@@ -371,6 +493,13 @@ pub fn spawn(
             sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
             let now_ms = chrono::Utc::now().timestamp_millis();
 
+            if now_ms - saved_ms >= 15_000 {
+                saved_ms = now_ms;
+                if let Err(error) = state.apps.save() {
+                    tracing::warn!(%error, "could not save what was learned about apps");
+                }
+            }
+
             // Prune exited PIDs.
             let live_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
             seen_pids.retain(|pid| live_pids.contains(pid));
@@ -381,7 +510,8 @@ pub fn spawn(
             let policy = state.policy.read().await.clone();
             let avail_mem = caps.memory.available_bytes;
             let under_mem_pressure = avail_mem <= policy.reserve_memory_bytes;
-            let under_cpu_pressure = caps.cpu.utilization_percent >= policy.reserve_cpu_percent;
+            let under_cpu_pressure =
+                is_cpu_under_pressure(caps.cpu.utilization_percent, policy.reserve_cpu_percent);
             let system_struggling = under_mem_pressure || under_cpu_pressure;
 
             // Collect candidate PIDs to evaluate (newly launched or heavy un-relieved).
@@ -431,13 +561,29 @@ pub fn spawn(
                     continue;
                 }
 
+                if exempt.lock().is_ok_and(|set| set.contains(&pid)) {
+                    continue;
+                }
+                if state.apps.rule(&exe_name) == AppRule::Never {
+                    continue;
+                }
+
                 let rss = proc_info.memory();
+                let proc_cpu = proc_info.cpu_usage();
+                state.apps.observe(&exe_name, rss, proc_cpu, now_ms);
+                // What it used last time counts, because at launch it is small.
+                let expected = rss.max(state.apps.expected_memory(&exe_name));
                 let in_launch_window = first_seen_ms
                     .get(&pid)
                     .is_some_and(|t| now_ms - *t <= config.auto_offload.launch_window_ms as i64);
 
-                // Evaluate if newly launched inside window while system struggles, or if heavy.
-                if (is_new || in_launch_window) && (system_struggling || rss >= HEAVY_RSS_BYTES) {
+                // Evaluate newly launched processes OR already-running heavy/active processes
+                // whenever the host has crossed its CPU/RAM threshold.
+                let is_heavy_or_active = rss >= HEAVY_RSS_BYTES || proc_cpu >= 10.0;
+                if ((is_new || in_launch_window)
+                    && (system_struggling || expected >= HEAVY_RSS_BYTES))
+                    || (system_struggling && is_heavy_or_active)
+                {
                     let cmd: Vec<String> = proc_info
                         .cmd()
                         .iter()
@@ -472,7 +618,8 @@ pub fn spawn(
 
                 // Only act if system is struggling or process exceeds headroom.
                 let headroom = avail_mem.saturating_sub(policy.reserve_memory_bytes);
-                if !system_struggling && rss <= headroom {
+                let expected = rss.max(state.apps.expected_memory(&exe_name));
+                if !system_struggling && expected <= headroom {
                     continue;
                 }
 
@@ -497,12 +644,18 @@ pub fn spawn(
                     class_res.restartability,
                     Restartability::Restartable | Restartability::Chunkable(_)
                 );
-                let can_restart_remote =
-                    placeable && state.coordinator.is_some() && state.runtime.registered();
+                let just_launched = first_seen_ms.get(&pid).is_some_and(|t| {
+                    now_ms - *t <= config.auto_offload.launch_window_ms as i64
+                });
+                let can_restart_remote = placeable
+                    && just_launched
+                    && state.coordinator.is_some()
+                    && state.runtime.registered();
 
                 if can_restart_remote {
+                    let allowed = state.apps.rule(&exe_name) == AppRule::Allow;
                     if let Some(req) =
-                        extract_restartable_run_request(&exe_path, &cmd, cwd.as_deref(), rss)
+                        run_request(&exe_path, &cmd, cwd.as_deref(), expected, allowed)
                     {
                         let (prepared, decision, _v2, _strategy, log_entry) =
                             evaluate_decision(&state, &task_id, &req, now_ms, false).await;
@@ -534,8 +687,45 @@ pub fn spawn(
                                         decision,
                                     };
                                     let outbox = state.runtime.outbox();
+                                    let start_event = mesh_notifications::NotificationEvent {
+                                        event_id: mesh_notifications::NotificationEvent::stable_id(
+                                            &task_id,
+                                            mesh_notifications::NotificationKind::Offloaded,
+                                        ),
+                                        task_id: Some(task_id.clone()),
+                                        kind: mesh_notifications::NotificationKind::Offloaded,
+                                        title: format!("Offloaded {exe_name}"),
+                                        body: format!(
+                                            "{exe_name} ({} MiB) exceeded local headroom and was offloaded to the mesh",
+                                            rss / (1024 * 1024),
+                                        ),
+                                        device: None,
+                                        strategy: job
+                                            .decision
+                                            .execution_strategy
+                                            .map(|s| format!("{s:?}")),
+                                        reason: Some(job.decision.reason.clone()),
+                                        progress: Some(0.0),
+                                        bytes_in: 0,
+                                        bytes_out: 0,
+                                        latency_ms: 0,
+                                        created_ms: now_ms,
+                                    };
+                                    let start_outbox = Arc::clone(&outbox);
+                                    tokio::spawn(async move {
+                                        let _ = crate::notifications::deliver_now(
+                                            &start_outbox,
+                                            &start_event,
+                                        )
+                                        .await;
+                                    });
                                     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
                                     let (cancel_tx, cancel_rx) = watch::channel(false);
+                                    let exempt = Arc::clone(&exempt);
+                                    let local_exe = exe_path.clone();
+                                    let local_args: Vec<String> =
+                                        cmd.iter().skip(1).cloned().collect();
+                                    let local_cwd = PathBuf::from(&req.cwd);
                                     tokio::spawn(async move {
                                         let _keep_cancel = cancel_tx;
                                         // The remote worker streams chunks back; keep
@@ -556,6 +746,35 @@ pub fn spawn(
                                             device = ?report.device,
                                             "auto-offloaded external process finished"
                                         );
+                                        // The original was stopped, so a job that
+                                        // never ran anywhere must still happen.
+                                        let never_ran = !report.succeeded()
+                                            && (report.device.is_none()
+                                                || report
+                                                    .stderr
+                                                    .as_deref()
+                                                    .is_some_and(|e| e.contains("cannot start")));
+                                        if never_ran {
+                                            match std::process::Command::new(&local_exe)
+                                                .args(&local_args)
+                                                .current_dir(&local_cwd)
+                                                .spawn()
+                                            {
+                                                Ok(child) => {
+                                                    if let Ok(mut set) = exempt.lock() {
+                                                        set.insert(child.id());
+                                                    }
+                                                    tracing::warn!(
+                                                        task = %report.remote_task_id,
+                                                        "no device could start the job; running it here again"
+                                                    );
+                                                }
+                                                Err(error) => tracing::error!(
+                                                    %error,
+                                                    "no device could start the job and it could not be restarted here"
+                                                ),
+                                            }
+                                        }
                                         // Leave a durable record on the origin so the
                                         // result outlives the toast.
                                         match (&report.stdout, &report.stderr) {
@@ -648,6 +867,49 @@ mod tests {
     }
 
     #[test]
+    fn only_finite_batch_jobs_are_ever_moved() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // What once went wrong: an assistant and a git helper were killed here.
+        assert!(!is_offload_candidate(
+            "claude.exe",
+            &args(&["--output-format", "stream-json"])
+        ));
+        assert!(!is_offload_candidate("git-remote-https.exe", &args(&["origin"])));
+        assert!(!is_offload_candidate("notepad.exe", &args(&["a.txt"])));
+        assert!(!is_offload_candidate("node.exe", &args(&["server.js", "--stdio"])));
+        assert!(!is_offload_candidate("python.exe", &args(&["-m", "http.server"])));
+        assert!(!is_offload_candidate("blender.exe", &args(&["scene.blend"])));
+        assert!(is_offload_candidate("blender.exe", &args(&["-b", "scene.blend", "-a"])));
+        assert!(is_offload_candidate("ffmpeg.exe", &args(&["-i", "in.mp4", "out.mkv"])));
+        assert!(is_offload_candidate("python.exe", &args(&["train.py"])));
+    }
+
+    #[test]
+    fn more_kinds_of_finite_work_are_recognised() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        for (exe, line) in [
+            ("java.exe", &["-jar", "tool.jar"][..]),
+            ("Rscript.exe", &["model.r"][..]),
+            ("deno.exe", &["run", "job.ts"][..]),
+            ("go.exe", &["run", "main.go"][..]),
+            ("7z.exe", &["a", "out.7z", "data"][..]),
+            ("python.exe", &["-m", "pytest"][..]),
+            ("soffice.exe", &["--headless", "--convert-to", "pdf", "a.docx"][..]),
+        ] {
+            assert!(is_offload_candidate(exe, &args(line)), "{exe} {line:?}");
+        }
+        assert!(!is_offload_candidate("go.exe", &args(&["build"])));
+        assert!(!is_offload_candidate("java.exe", &args(&["-jar", "s.jar", "server"])));
+    }
+
+    #[test]
+    fn a_job_the_mesh_is_running_is_never_moved_again() {
+        let args = vec!["python".to_string(), "job.py".to_string()];
+        let task_dir = Path::new(r"C:\Users\a\AppData\Local\Temp\mesh-tasks\task-1");
+        assert!(is_internal_runtime_context(&args, Some(task_dir)));
+    }
+
+    #[test]
     fn a_script_named_on_the_command_line_is_staged() {
         let dir = job_dir();
         let inputs = auto_capture_inputs(
@@ -732,6 +994,17 @@ mod tests {
         );
         std::fs::remove_file(&outside).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cpu_pressure_uses_inverse_of_reserve_as_ceiling() {
+        // Reserve 85% free -> offload ceiling is 15% utilisation; 73% load is over limit.
+        assert!(is_cpu_under_pressure(73.0, 85.0));
+        assert!(is_cpu_under_pressure(15.0, 85.0));
+        assert!(!is_cpu_under_pressure(14.0, 85.0));
+        // Default reserve 25% free -> ceiling 75%.
+        assert!(!is_cpu_under_pressure(60.0, 25.0));
+        assert!(is_cpu_under_pressure(75.0, 25.0));
     }
 
     #[test]

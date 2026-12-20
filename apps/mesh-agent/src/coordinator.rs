@@ -479,6 +479,25 @@ fn error_message(body: &[u8]) -> String {
 /// How often the supervisor proves the node is still alive.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// What this machine offers for models: the `llm` runtime, and the llama.cpp
+/// RPC device another node places layers on.
+///
+/// Every heartbeat replaces the capabilities the coordinator holds, so leaving
+/// these out erased them five seconds after they were first reported and no
+/// layer split could ever find a second device.
+fn with_model_offer(mut caps: NodeCapabilities) -> NodeCapabilities {
+    if !caps.runtimes.iter().any(|r| r.eq_ignore_ascii_case("llm")) {
+        caps.runtimes.push("llm".to_string());
+    }
+    caps.rpc_endpoint = mesh_daemon::rpc_device::endpoint();
+    for label in mesh_daemon::router::installed_tool_labels() {
+        if !caps.runtimes.contains(label) {
+            caps.runtimes.push(label.clone());
+        }
+    }
+    caps
+}
+
 /// Keep this node registered for as long as the agent runs.
 ///
 /// Registration is retried until it succeeds, then a heartbeat every
@@ -492,6 +511,9 @@ pub async fn supervise(
     registered: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Starting the device waits for its socket, so keep it off the runtime.
+    let _ = tokio::task::spawn_blocking(mesh_daemon::rpc_device::start).await;
+
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes immediately; registration happens before it.
@@ -500,7 +522,7 @@ pub async fn supervise(
 
     loop {
         // --- registration ------------------------------------------------
-        let caps = capabilities.read().await.clone();
+        let caps = with_model_offer(capabilities.read().await.clone());
         match coordinator.register(&display_name, &caps).await {
             Ok(response) => {
                 registered.store(true, Ordering::Relaxed);
@@ -533,13 +555,13 @@ pub async fn supervise(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                let caps = capabilities.read().await.clone();
+                let caps = with_model_offer(capabilities.read().await.clone());
                 match coordinator.heartbeat(&caps).await {
                     Ok(true) => {}
                     Ok(false) => {
                         registered.store(false, Ordering::Relaxed);
                         tracing::warn!(node = %node_id, "coordinator lost our registration; re-registering");
-                        let caps = capabilities.read().await.clone();
+                        let caps = with_model_offer(capabilities.read().await.clone());
                         match coordinator.register(&display_name, &caps).await {
                             Ok(_) => {
                                 registered.store(true, Ordering::Relaxed);

@@ -63,9 +63,49 @@ pub struct BatchSubmitRequest {
     pub submitted_by: Option<String>,
 }
 
+/// The folder of the web app, when this daemon was started as a test server
+/// that devices open in a browser (`MESH_WEB_DIR`).
+fn web_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("MESH_WEB_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.join("index.html").is_file())
+}
+
+/// Serve one file of the web app. Only plain relative names are accepted.
+async fn web_file(uri: axum::http::Uri) -> Response {
+    let not_found = || (StatusCode::NOT_FOUND, "not found").into_response();
+    let Some(root) = web_dir() else {
+        return not_found();
+    };
+    let name = uri.path().trim_start_matches('/');
+    let name = if name.is_empty() { "index.html" } else { name };
+    let safe = !name.starts_with("api/")
+        && !name.contains('\\')
+        && !name.contains(':')
+        && name.split('/').all(|part| !part.is_empty() && part != "..");
+    if !safe {
+        return not_found();
+    }
+    let path = root.join(name);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return not_found();
+    };
+    let kind = match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    ([(axum::http::header::CONTENT_TYPE, kind)], bytes).into_response()
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(service_status))
+        .route("/", get(root))
         .route("/health", get(health))
         .route("/api/v1/cluster", get(cluster))
         .route("/api/v1/cluster/session", get(cluster_session))
@@ -79,14 +119,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/network/reset", post(cluster_reset))
         .route("/api/v1/network/room", delete(cluster_reset))
         .route("/api/v1/stream/probe", get(stream_probe_handler))
+        .route("/api/v1/stream/summary", get(stream_summary))
         .route("/api/v1/stream/library", get(stream_library))
+        .route("/api/v1/stream/scan", post(stream_scan))
         .route("/api/v1/stream/library/add", post(stream_library_add))
         .route("/api/v1/stream/library/remove", post(stream_library_remove))
         .route("/api/v1/stream/session", get(stream_session))
         .route("/api/v1/stream/start", post(stream_start))
+        .route("/api/v1/stream/play", post(stream_play))
         .route("/api/v1/stream/stop", post(stream_stop))
+        .route("/api/v1/stream/leave", post(stream_leave))
         .route("/api/v1/stream/controller", post(stream_controller))
+        .route("/api/v1/stream/bindings", get(stream_bindings_get).post(stream_bindings_save))
         .route("/api/v1/stream/browse", get(stream_browse))
+        .route("/api/v1/stream/media", get(stream_media))
+        .route("/api/v1/stream/mjpeg", get(stream_mjpeg))
+        .route("/api/v1/stream/input", post(stream_input))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/nodes/:id", get(node).delete(node_delete))
         .route("/api/v1/tasks", get(tasks).post(submit))
@@ -123,6 +171,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/worker/complete", post(worker_complete))
         .route("/api/v1/worker/progress", post(worker_progress))
         .route("/api/v1/worker/reject", post(worker_reject))
+        .fallback(web_file)
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -134,6 +183,14 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// The landing route. There is no worker page any more: workers are native
 /// agents that speak `/api/v1/worker/*`, so the root reports what this port is
 /// serving instead of a 404.
+/// The web app when serving one, otherwise the service status.
+async fn root(state: State<Arc<AppState>>, uri: axum::http::Uri) -> Response {
+    if web_dir().is_some() {
+        return web_file(uri).await;
+    }
+    service_status(state).await.into_response()
+}
+
 async fn service_status(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
     let cluster = s.cluster_view();
     Ok(Json(json!({
@@ -185,8 +242,37 @@ async fn stream_probe_handler() -> ApiResult<Value> {
     ))
 }
 
+async fn stream_summary(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    let games = s.stream.library();
+    let session = s.stream.session();
+    Ok(Json(json!({
+        "revision": s.stream.revision(),
+        "game_count": games.len(),
+        "games": games,
+        "session": session,
+        "sessions": s.stream.sessions(),
+        "ready": crate::stream::can_host_here(),
+    })))
+}
+
 async fn stream_library(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!({ "games": s.stream.library() })))
+    Ok(Json(json!({
+        "games": s.stream.library(),
+        "revision": s.stream.revision(),
+    })))
+}
+
+async fn stream_scan(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    host_only(connect, params.get("node_id").map(String::as_str), &s)?;
+    let games = s.stream.scan_games();
+    Ok(Json(json!({
+        "games": games,
+        "revision": s.stream.revision(),
+    })))
 }
 
 /// Gate the stream actions that run a program or read the disk.
@@ -215,6 +301,25 @@ fn host_only(
     }
 }
 
+fn member_or_host(
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    caller: Option<&str>,
+    s: &Arc<AppState>,
+) -> Result<(), ApiError> {
+    let from_loopback = connect
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback())
+        .unwrap_or(false);
+    let caller_is_member = caller.map(|id| s.is_member_node(id)).unwrap_or(false);
+    if from_loopback || caller_is_member {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "join this room before accessing the game stream".into(),
+        ))
+    }
+}
+
 async fn stream_library_add(
     State(s): State<Arc<AppState>>,
     connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -227,7 +332,10 @@ async fn stream_library_add(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    match s.stream.add_game(&path) {
+    let app = req.get("app").and_then(Value::as_bool).unwrap_or(false);
+    match s.stream.add_game(&path).map(|game| {
+        s.stream.set_desktop_app(&game.id, app).unwrap_or(game)
+    }) {
         Ok(game) => Ok(Json(json!({ "game": game, "games": s.stream.library() }))),
         Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
     }
@@ -247,8 +355,27 @@ async fn stream_library_remove(
     Ok(Json(json!({ "games": s.stream.library() })))
 }
 
-async fn stream_session(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!({ "session": s.stream.session() })))
+/// Which seat a request belongs to. The host's own machine (and its own node
+/// id) is the `host` seat; any other room member is their node id.
+fn player_of(s: &Arc<AppState>, params: &HashMap<String, String>) -> String {
+    match params.get("node_id").map(String::as_str) {
+        Some(id) if !id.is_empty() && id != s.local_node_id => id.to_string(),
+        _ => crate::stream::HOST_PLAYER.to_string(),
+    }
+}
+
+async fn stream_session(
+    State(s): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    let mine = params
+        .get("node_id")
+        .map(|_| player_of(&s, &params))
+        .and_then(|player| s.stream.session_for(&player));
+    Ok(Json(json!({
+        "session": mine.or_else(|| s.stream.session()),
+        "sessions": s.stream.sessions(),
+    })))
 }
 
 async fn stream_start(
@@ -272,6 +399,261 @@ async fn stream_start(
     }
 }
 
+/// Joined room members (such as the phone app) can tap Play on any game the
+/// host exposed in its library: joins if already live, or starts it on-demand.
+async fn stream_play(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    let caller = params
+        .get("node_id")
+        .map(String::as_str)
+        .or_else(|| req.get("node_id").and_then(Value::as_str));
+    member_or_host(connect, caller, &s)?;
+    let game_id = req
+        .get("game_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let spec = crate::stream::parse_client(
+        req.get("client").cloned().unwrap_or(Value::Null),
+    );
+    let player = player_of(&s, &params);
+    match s.stream.play(&game_id, &spec, &player) {
+        Ok(session) => {
+            let controls = s.stream.bindings_for_game(&session.game_id, None);
+            Ok(Json(json!({ "session": session, "controls": controls })))
+        }
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn stream_bindings_get(
+    State(s): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    let game_id = params.get("game_id").map(String::as_str).unwrap_or("");
+    let profile = params.get("profile").map(String::as_str);
+    let map = s.stream.bindings_for_game(game_id, profile);
+    Ok(Json(json!({
+        "controls": map,
+        "profiles": crate::stream_controls::available_profiles(),
+    })))
+}
+
+async fn stream_bindings_save(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    let caller = params
+        .get("node_id")
+        .map(String::as_str)
+        .or_else(|| req.get("node_id").and_then(Value::as_str));
+    member_or_host(connect, caller, &s)?;
+
+    if req.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+        let gid = req.get("game_id").and_then(Value::as_str).unwrap_or("");
+        s.stream.controls.clear_custom(gid);
+        let map = s.stream.bindings_for_game(gid, None);
+        return Ok(Json(json!({ "controls": map })));
+    }
+
+    if let Some(controls_val) = req.get("controls") {
+        let map: crate::stream_controls::GameControlMap =
+            serde_json::from_value(controls_val.clone())
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let saved = s.stream.controls.save_custom(map);
+        return Ok(Json(json!({ "controls": saved })));
+    }
+
+    let gid = req.get("game_id").and_then(Value::as_str).unwrap_or("");
+    let profile = req.get("profile_id").and_then(Value::as_str);
+    let map = s.stream.bindings_for_game(gid, profile);
+    let saved = s.stream.controls.save_custom(map);
+    Ok(Json(json!({ "controls": saved })))
+}
+
+struct ByteChannelStream(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>);
+
+impl tokio_stream::Stream for ByteChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn parse_capture_spec(params: &HashMap<String, String>) -> crate::stream_relay::CaptureSpec {
+    let w = params.get("w").and_then(|v| v.parse().ok()).unwrap_or(1280);
+    let h = params.get("h").and_then(|v| v.parse().ok()).unwrap_or(720);
+    let fps = params.get("fps").and_then(|v| v.parse().ok()).unwrap_or(30);
+    let q = params.get("q").and_then(|v| v.parse().ok()).unwrap_or(62);
+    crate::stream_relay::CaptureSpec::clamped(w, h, fps, q)
+}
+
+async fn stream_media(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    member_or_host(connect, params.get("node_id").map(String::as_str), &s)?;
+    let spec = parse_capture_spec(&params);
+    let want_audio = params.get("audio").map(|v| v != "0").unwrap_or(true);
+    let Some(relay) = s.stream.relay_for(&player_of(&s, &params)) else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "no game is streaming right now".into(),
+        ));
+    };
+    let mut guard = relay.subscribe_viewer(Some(spec));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(6);
+
+    tokio::spawn(async move {
+        let mut last_seq = 0u64;
+        // Send initial frame immediately if one is already buffered.
+        let init_frame = guard.video_rx.borrow().clone();
+        if let Some(frame) = init_frame {
+            last_seq = frame.seq;
+            let pkt = crate::stream_relay::encode_media_packet(
+                crate::stream_relay::PACKET_VIDEO_JPEG,
+                frame.width as u16,
+                frame.height as u16,
+                &frame.jpeg,
+            );
+            if tx.send(Ok(Bytes::from(pkt))).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            tokio::select! {
+                changed = guard.video_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let maybe = guard.video_rx.borrow_and_update().clone();
+                    if let Some(frame) = maybe {
+                        if frame.seq > last_seq {
+                            last_seq = frame.seq;
+                            let pkt = crate::stream_relay::encode_media_packet(
+                                crate::stream_relay::PACKET_VIDEO_JPEG,
+                                frame.width as u16,
+                                frame.height as u16,
+                                &frame.jpeg,
+                            );
+                            if tx.send(Ok(Bytes::from(pkt))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                audio_res = guard.audio_rx.recv(), if want_audio => {
+                    match audio_res {
+                        Ok(audio) => {
+                            let pkt = crate::stream_relay::encode_media_packet(
+                                crate::stream_relay::PACKET_AUDIO_PCM16,
+                                (audio.sample_rate / 10) as u16,
+                                audio.channels,
+                                &audio.pcm_le,
+                            );
+                            if tx.try_send(Ok(Bytes::from(pkt))).is_err() {
+                                // Drop audio chunk on backpressure rather than delaying video
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .header("Cache-Control", "no-store")
+        .body(axum::body::Body::from_stream(ByteChannelStream(rx)))
+        .unwrap())
+}
+
+async fn stream_mjpeg(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    member_or_host(connect, params.get("node_id").map(String::as_str), &s)?;
+    let spec = parse_capture_spec(&params);
+    let Some(relay) = s.stream.relay_for(&player_of(&s, &params)) else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "no game is streaming right now".into(),
+        ));
+    };
+    let mut guard = relay.subscribe_viewer(Some(spec));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+
+    tokio::spawn(async move {
+        let mut last_seq = 0u64;
+        loop {
+            if guard.video_rx.changed().await.is_err() {
+                break;
+            }
+            let maybe = guard.video_rx.borrow_and_update().clone();
+            if let Some(frame) = maybe {
+                if frame.seq > last_seq {
+                    last_seq = frame.seq;
+                    let header = format!(
+                        "--meshframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        frame.jpeg.len()
+                    );
+                    let mut buf = Vec::with_capacity(header.len() + frame.jpeg.len() + 2);
+                    buf.extend_from_slice(header.as_bytes());
+                    buf.extend_from_slice(&frame.jpeg);
+                    buf.extend_from_slice(b"\r\n");
+                    if tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            "Content-Type",
+            "multipart/x-mixed-replace; boundary=meshframe",
+        )
+        .header("Cache-Control", "no-store")
+        .body(axum::body::Body::from_stream(ByteChannelStream(rx)))
+        .unwrap())
+}
+
+async fn stream_input(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(payload): Json<crate::stream_relay::InputPayload>,
+) -> ApiResult<Value> {
+    member_or_host(connect, params.get("node_id").map(String::as_str), &s)?;
+    let events = payload.into_events();
+    let count = events.len();
+    // Input for a stream that has already ended (a late key-up, a release-all
+    // on the way out) is harmless, so it is not an error.
+    let Some(relay) = s.stream.relay_for(&player_of(&s, &params)) else {
+        return Ok(Json(json!({ "ok": true, "applied": 0, "streaming": false })));
+    };
+    relay.apply_events(&events);
+    s.stream.log_input(&player_of(&s, &params), &events);
+    Ok(Json(json!({ "ok": true, "applied": count })))
+}
+
 async fn stream_stop(
     State(s): State<Arc<AppState>>,
     connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -281,6 +663,21 @@ async fn stream_stop(
     // but ending it is the host's decision.
     host_only(connect, params.get("node_id").map(String::as_str), &s)?;
     match s.stream.stop() {
+        Ok(session) => Ok(Json(json!({ "session": session }))),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+/// A joined player gives up their own seat. The host's game and everyone
+/// else's stay up.
+async fn stream_leave(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Value> {
+    member_or_host(connect, params.get("node_id").map(String::as_str), &s)?;
+    let player = player_of(&s, &params);
+    match s.stream.leave(&player) {
         Ok(session) => Ok(Json(json!({ "session": session }))),
         Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
     }
@@ -1814,5 +2211,67 @@ mod tests {
             .await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn stream_play_and_input_require_room_membership_and_summary_works() {
+        use tower::ServiceExt;
+
+        let s = test_state();
+        let local = s.local_node_id.clone();
+
+        // Summary endpoint returns expected shape.
+        let sum_resp = router(s.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/stream/summary")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum_resp.status(), StatusCode::OK);
+
+        // Stranger cannot trigger play or inject input.
+        let stranger_play = router(s.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/stream/play?node_id=stranger-node")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"game_id":"missing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stranger_play.status(), StatusCode::FORBIDDEN);
+
+        let stranger_input = router(s.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/stream/input?node_id=stranger-node")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"type":"release_all"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stranger_input.status(), StatusCode::FORBIDDEN);
+
+        // Host member is allowed to send release_all input.
+        let host_input = router(s)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/stream/input?node_id={local}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"type":"release_all"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(host_input.status(), StatusCode::OK);
     }
 }
