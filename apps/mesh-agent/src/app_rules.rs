@@ -35,6 +35,9 @@ pub struct AppRecord {
     pub peak_memory_bytes: u64,
     pub peak_cpu_percent: f32,
     pub last_seen_ms: i64,
+    /// Completed runs and how long they took on average.
+    pub runs: u32,
+    pub avg_duration_s: f64,
 }
 
 #[derive(Debug)]
@@ -81,7 +84,7 @@ impl AppBook {
         let name = name.to_ascii_lowercase();
         let mut guard = self.lock();
         let (apps, dirty) = &mut *guard;
-        if !apps.contains_key(&name) && memory < REMEMBER_BYTES {
+        if !apps.contains_key(&name) && memory < REMEMBER_BYTES && cpu < 50.0 {
             return;
         }
         let record = apps.entry(name.clone()).or_insert_with(|| AppRecord {
@@ -97,6 +100,21 @@ impl AppBook {
             record.peak_cpu_percent = cpu;
             *dirty = true;
         }
+    }
+
+    /// A remembered program ended after `seconds`.
+    pub fn finished(&self, name: &str, seconds: f64) {
+        let mut guard = self.lock();
+        let (apps, dirty) = &mut *guard;
+        if let Some(app) = apps.get_mut(&name.to_ascii_lowercase()) {
+            app.runs += 1;
+            app.avg_duration_s += (seconds - app.avg_duration_s) / f64::from(app.runs);
+            *dirty = true;
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<AppRecord> {
+        self.lock().0.get(&name.to_ascii_lowercase()).cloned()
     }
 
     pub fn set_rule(&self, name: &str, rule: AppRule) -> std::io::Result<()> {

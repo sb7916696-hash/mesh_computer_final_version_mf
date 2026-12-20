@@ -1,6 +1,7 @@
 //! Subcommands and their dispatch.
 
 pub mod coordinator;
+pub mod doctor;
 pub mod llm;
 pub mod logs;
 pub mod run;
@@ -66,6 +67,9 @@ pub enum Commands {
     /// Engage the panic kill switch (observe-only mode, cancel active tasks)
     Panic(status::PanicArgs),
 
+    /// Check streaming, network and offload prerequisites (changes nothing)
+    Doctor,
+
     /// Print the client version
     Version,
 }
@@ -84,6 +88,7 @@ pub async fn dispatch(global: GlobalArgs, command: Commands) -> Result<u8, CliEr
         Commands::CreateRoom(args) => coordinator::create_room(&global, args).await,
         Commands::JoinRoom(args) => coordinator::join_room(&global, args).await,
         Commands::Panic(args) => status::panic(&global, args).await,
+        Commands::Doctor => doctor::execute(),
         Commands::Version => version(),
     }
 }

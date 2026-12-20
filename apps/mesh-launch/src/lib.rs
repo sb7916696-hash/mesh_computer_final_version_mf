@@ -55,7 +55,7 @@ use windows::Win32::System::Threading::{
 pub const DEFAULT_AGENT_PIPE: &str = r"\\.\pipe\mesh-agent";
 
 /// Hard deadline for agent connection and launch decision before failing open.
-pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum JSON control frame size (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -188,6 +188,9 @@ pub fn run_target(
                 })
             }
             DecisionAction::Remote => {
+                // Tell the agent we are still waiting; without this it must not
+                // run the job, or one that gave up would run it twice.
+                write_pipe_frame(&pipe_handle, &true, Some(Duration::from_secs(5)))?;
                 let mut stdout = std::io::stdout().lock();
                 let mut stderr = std::io::stderr().lock();
                 let mut code = stream_remote_execution(pipe_handle, &mut stdout, &mut stderr)?;

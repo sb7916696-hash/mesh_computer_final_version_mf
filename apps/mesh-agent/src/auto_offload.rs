@@ -470,6 +470,7 @@ pub fn spawn(
         // Jobs brought back here after a peer could not start them.
         let exempt: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();
         let mut saved_ms = 0i64;
+        let mut started: HashMap<u32, (String, i64)> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -502,6 +503,13 @@ pub fn spawn(
 
             // Prune exited PIDs.
             let live_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+            started.retain(|pid, (name, at)| {
+                let alive = live_pids.contains(pid);
+                if !alive {
+                    state.apps.finished(name, (now_ms - *at) as f64 / 1000.0);
+                }
+                alive
+            });
             seen_pids.retain(|pid| live_pids.contains(pid));
             relieved_pids.retain(|pid| live_pids.contains(pid));
             first_seen_ms.retain(|pid, _| live_pids.contains(pid));
@@ -571,6 +579,9 @@ pub fn spawn(
                 let rss = proc_info.memory();
                 let proc_cpu = proc_info.cpu_usage();
                 state.apps.observe(&exe_name, rss, proc_cpu, now_ms);
+                if is_new {
+                    started.insert(pid, (exe_name.clone(), now_ms));
+                }
                 // What it used last time counts, because at launch it is small.
                 let expected = rss.max(state.apps.expected_memory(&exe_name));
                 let in_launch_window = first_seen_ms

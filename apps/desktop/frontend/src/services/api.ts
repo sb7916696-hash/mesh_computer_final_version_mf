@@ -468,6 +468,8 @@ export interface AppRecord {
   rule: AppRule
   peak_memory_bytes: number
   peak_cpu_percent: number
+  runs: number
+  avg_duration_s: number
   last_seen_ms: number
 }
 
@@ -1091,6 +1093,10 @@ export const api = {
 
   llamaSplit: async (on?: boolean): Promise<boolean> =>
     isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_llama_split', { on })).on : false,
+  dryRun: async (on?: boolean): Promise<boolean> =>
+    isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_dry_run', { on })).on : false,
+  blocked: async (nodeId?: string, blocked?: boolean): Promise<string[]> =>
+    isTauri ? unwrap<{ blocked: string[] }>(await invoke<Reply>('blocked_devices', { nodeId, blocked })).blocked : [],
   launchManaged: (): Promise<string[]> => (isTauri ? invoke<string[]>('launch_managed') : Promise.resolve([])),
   setLaunchManaged: (exe: string, on: boolean) => invoke<void>('set_launch_managed', { exe, on }),
 

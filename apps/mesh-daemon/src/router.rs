@@ -153,7 +153,8 @@ pub fn device_has_tool(runtimes: &[String], route: &Route) -> bool {
     };
     if !runtimes.iter().any(|r| r.starts_with("tool:")) {
         // Only something that runs programs at all can be an older desktop.
-        return runtimes.iter().any(|r| r == "native");
+        // A device that lists nothing at all is unknown, not unable.
+        return runtimes.is_empty() || runtimes.iter().any(|r| r == "native");
     }
     let wanted = tool_label(tool);
     runtimes.iter().any(|r| *r == wanted)
@@ -224,6 +225,7 @@ mod tests {
         let labels = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(device_has_tool(&labels(&["native", "tool:ffmpeg"]), &route));
         assert!(!device_has_tool(&labels(&["native", "tool:python"]), &route));
+        assert!(device_has_tool(&[], &route));
         // An older build says nothing about tools.
         assert!(device_has_tool(&labels(&["native"]), &route));
     }

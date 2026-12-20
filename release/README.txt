@@ -1,4 +1,4 @@
-Install MeshComputeSetup-v2.7.0.exe on every Windows laptop (same version on both).
+Install MeshComputeSetup-v2.8.0.exe on every Windows laptop (same version on both).
 MeshCompute-v1.0.0.apk is the Android companion app.
 
 The installer includes third-party software under their own licences,

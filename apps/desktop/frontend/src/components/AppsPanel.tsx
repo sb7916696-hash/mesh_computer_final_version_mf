@@ -35,10 +35,12 @@ export default function AppsPanel() {
 
   const [split, setSplit] = useState(false)
   const [managed, setManaged] = useState<string[]>([])
+  const [dry, setDry] = useState(false)
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
   useEffect(() => {
     api.llamaSplit().then(setSplit).catch(() => {})
     api.launchManaged().then(setManaged).catch(() => {})
+    api.dryRun().then(setDry).catch(() => {})
   }, [])
 
   const choose = (name: string, rule: AppRule) =>
@@ -65,6 +67,10 @@ export default function AppsPanel() {
             onChange={(e) => api.llamaSplit(e.target.checked).then(setSplit).catch(fail)}
           />
           Split llama.cpp across the room (new terminals only; takes a few seconds)
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={dry} onChange={(e) => api.dryRun(e.target.checked).then(setDry).catch(fail)} />
+          Practice mode: decide and log only, always run here
         </label>
         <div className="flex flex-wrap items-center gap-3">
           <span>Decide before it starts:</span>
@@ -97,6 +103,7 @@ export default function AppsPanel() {
             <div className="flex items-center gap-3">
               <span style={{ color: 'var(--ink-3)' }}>
                 {app.peak_memory_bytes > 0 ? `${(app.peak_memory_bytes / 1024 ** 3).toFixed(1)} GiB` : ''}
+                {app.runs > 0 ? `, ${app.runs} runs of ${Math.round(app.avg_duration_s)}s` : ''}
               </span>
               <select
                 className="input"

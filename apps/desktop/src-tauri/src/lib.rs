@@ -674,6 +674,22 @@ async fn agent_llama_split(state: State<'_, DesktopState>, on: Option<bool>) -> 
     Ok(agent_call(&state, "/v1/llama-split", on.map(|on| json!({ "on": on }))).await)
 }
 
+#[tauri::command]
+async fn agent_dry_run(state: State<'_, DesktopState>, on: Option<bool>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/dry-run", on.map(|on| json!({ "on": on }))).await)
+}
+
+/// Read or change which devices the host has blocked.
+#[tauri::command]
+async fn blocked_devices(
+    state: State<'_, DesktopState>,
+    node_id: Option<String>,
+    blocked: Option<bool>,
+) -> Result<Reply, String> {
+    let body = node_id.map(|id| json!({ "node_id": id, "blocked": blocked.unwrap_or(true) }));
+    Ok(coordinator_call(&state, "/api/v1/blocked", body, true).await)
+}
+
 const LAUNCH_PROGRAMS: &[&str] = &["python.exe", "node.exe", "ffmpeg.exe", "blender.exe"];
 
 /// Programs currently decided before they start.
@@ -2783,6 +2799,8 @@ pub fn run() {
             agent_policy_set,
             agent_apps,
             agent_llama_split,
+            agent_dry_run,
+            blocked_devices,
             launch_managed,
             set_launch_managed,
             agent_remote,

@@ -1172,6 +1172,7 @@ pub fn router(state: ControlState) -> Router {
         .route("/v1/remote", get(list_remote).post(start_remote))
         .route("/v1/remote/:id/stop", post(stop_remote))
         .route("/v1/llama-split", get(get_llama_split).post(put_llama_split))
+        .route("/v1/dry-run", get(get_dry_run).post(put_dry_run))
         .route("/v1/run", post(run))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/:id/cancel", post(cancel_task))
@@ -1250,6 +1251,28 @@ async fn put_llama_split(
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     crate::launch::set_llama_split(&state, request.on)
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(serde_json::json!({ "on": request.on })))
+}
+
+async fn get_dry_run(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "on": state.config.data_dir.join("dry_run").is_file() }))
+}
+
+async fn put_dry_run(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(request): axum::Json<LlamaSplitRequest>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let file = state.config.data_dir.join("dry_run");
+    let done = if request.on {
+        std::fs::create_dir_all(&state.config.data_dir).and_then(|()| std::fs::write(&file, b"on"))
+    } else if file.is_file() {
+        std::fs::remove_file(&file)
+    } else {
+        Ok(())
+    };
+    done.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(axum::Json(serde_json::json!({ "on": request.on })))
 }
 

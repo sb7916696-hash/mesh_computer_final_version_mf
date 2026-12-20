@@ -135,6 +135,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/stream/media", get(stream_media))
         .route("/api/v1/stream/mjpeg", get(stream_mjpeg))
         .route("/api/v1/stream/input", post(stream_input))
+        .route("/api/v1/blocked", get(blocked_list).post(blocked_set))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/nodes/:id", get(node).delete(node_delete))
         .route("/api/v1/tasks", get(tasks).post(submit))
@@ -309,7 +310,9 @@ fn member_or_host(
     let from_loopback = connect
         .map(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback())
         .unwrap_or(false);
-    let caller_is_member = caller.map(|id| s.is_member_node(id)).unwrap_or(false);
+    let caller_is_member = caller
+        .map(|id| s.is_member_node(id) && !s.blocked().iter().any(|b| b == id))
+        .unwrap_or(false);
     if from_loopback || caller_is_member {
         Ok(())
     } else {
@@ -357,6 +360,29 @@ async fn stream_library_remove(
 
 /// Which seat a request belongs to. The host's own machine (and its own node
 /// id) is the `host` seat; any other room member is their node id.
+async fn blocked_list(State(s): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!({ "blocked": s.blocked() })))
+}
+
+/// Only the host's own machine may change who is blocked.
+async fn blocked_set(
+    State(s): State<Arc<AppState>>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Json(req): Json<Value>,
+) -> ApiResult<Value> {
+    if !connect.is_some_and(|c| c.0.ip().is_loopback()) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the host can do this".into()));
+    }
+    let node = req["node_id"].as_str().unwrap_or_default();
+    if node.is_empty() || node == s.local_node_id {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "choose another device".into()));
+    }
+    let list = s
+        .set_blocked(node, req["blocked"].as_bool().unwrap_or(true))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "blocked": list })))
+}
+
 fn player_of(s: &Arc<AppState>, params: &HashMap<String, String>) -> String {
     match params.get("node_id").map(String::as_str) {
         Some(id) if !id.is_empty() && id != s.local_node_id => id.to_string(),

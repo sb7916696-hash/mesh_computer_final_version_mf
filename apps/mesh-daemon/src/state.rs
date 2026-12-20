@@ -1145,6 +1145,12 @@ impl AppState {
     pub fn submit_task(&self, req: SubmitTaskRequest) -> Result<SubmitTaskResponse> {
         let now = now_ms().max(self.ledger_epoch_at());
 
+        if let Some(who) = req.submitted_by.as_deref() {
+            if self.blocked().iter().any(|b| b == who) {
+                anyhow::bail!("the host has blocked this device");
+            }
+        }
+
         // In SINGLE mode the administrator is the only submitter. A browser
         // worker that sends work is rejected here, not in the UI.
         if self.network_mode.read().unwrap().as_str() == "SINGLE" {
@@ -1830,11 +1836,42 @@ impl AppState {
     /// when it is still `PENDING` and this node can execute that workload. A
     /// claim fences out every earlier attempt: the task gets a fresh attempt id,
     /// lease id and a fencing token that only ever grows.
+    /// Devices the host has blocked: they can neither send work here nor open
+    /// or control a shared app. Kept beside the database, effective at once.
+    fn blocked_file() -> std::path::PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        home.join(".mesh").join("blocked.json")
+    }
+
+    pub fn blocked(&self) -> Vec<String> {
+        std::fs::read(Self::blocked_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_blocked(&self, node_id: &str, blocked: bool) -> std::io::Result<Vec<String>> {
+        let mut list = self.blocked();
+        list.retain(|n| n != node_id);
+        if blocked {
+            list.push(node_id.to_string());
+        }
+        let path = Self::blocked_file();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_vec(&list)?)?;
+        Ok(list)
+    }
+
     pub fn claim_next(&self, node_id: &str) -> Option<TaskAssignment> {
         // A dissolved room has no work: whatever is left in the task map belongs
         // to a room the host deleted, and handing it to a device that is on its
         // way out would start work nobody will collect.
-        if self.room_closed_for(node_id) {
+        if self.room_closed_for(node_id) || self.blocked().iter().any(|b| b == node_id) {
             return None;
         }
         // Asking for work *is* the liveness signal the scheduler uses, so it is

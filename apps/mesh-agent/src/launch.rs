@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
+use mesh_algorithms::offload_plan::{self, Device, Limits, Profile, Target};
+
 use crate::app_rules::AppRule;
 use crate::control::{evaluate_decision, ControlState};
 use crate::{auto_offload, offload};
@@ -82,19 +84,26 @@ async fn answer(state: ControlState, mut pipe: tokio::net::windows::named_pipe::
         return;
     };
     let Some(job) = plan(&state, &request).await else {
-        let _ = send(&mut pipe, &decision("LOCAL")).await;
+        let _ = send(&mut pipe, &decision("local")).await;
         // Keep the pipe until the shim has read the answer.
         let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read_u8()).await;
         return;
     };
-    // A shim that gave up waiting has already run it here.
-    if send(&mut pipe, &decision("REMOTE")).await.is_err() {
+    // Only a shim that answers is still waiting. One that gave up has already
+    // run the program here.
+    let sent_answer = send(&mut pipe, &decision("remote")).await;
+    let ack = tokio::time::timeout(Duration::from_secs(5), receive(&mut pipe)).await;
+    if !matches!(ack, Ok(Ok(Value::Bool(true)))) {
+        tracing::warn!(?sent_answer, ?ack, "the launcher stopped waiting; not sending the job");
+        let _ = std::fs::remove_dir_all(job.cwd.join(OUTSIDE));
         return;
     }
     let (tx, mut rx) = mpsc::channel::<axum::body::Bytes>(32);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let (_cancel, cancel_rx) = watch::channel(false);
+    let sent = job.cwd.join(OUTSIDE);
     let report = offload::execute(job, tx, cancel_rx, state.runtime.outbox()).await;
+    let _ = std::fs::remove_dir_all(sent);
     let _ = drain.await;
     for (kind, text) in [("stdout", &report.stdout), ("stderr", &report.stderr)] {
         for chunk in text.as_deref().unwrap_or_default().as_bytes().chunks(32 * 1024) {
@@ -139,16 +148,56 @@ async fn plan(state: &ControlState, request: &Value) -> Option<offload::OffloadJ
     let policy = state.policy.read().await.clone();
     let expected = state.apps.expected_memory(&exe_name);
     let available = capabilities.memory.available_bytes;
+    // Once a program's cost is known, compare finishing here with finishing
+    // on each peer. Until then only an already overloaded laptop moves it.
+    let known = state.apps.get(&exe_name).filter(|a| a.runs > 0);
     let busy = available <= policy.reserve_memory_bytes
         || expected > available.saturating_sub(policy.reserve_memory_bytes)
         || auto_offload::is_cpu_under_pressure(
             capabilities.cpu.utilization_percent,
             policy.reserve_cpu_percent,
         );
-    if !busy {
+    if let Some(app) = known {
+        let url = format!("{}/api/v1/nodes", coordinator.base().trim_end_matches('/'));
+        let nodes: Value = reqwest::get(url).await.ok()?.json().await.ok()?;
+        let here = Device {
+            id: state.identity.node_id.clone(),
+            ram_free_bytes: available,
+            cpu_pct: f64::from(capabilities.cpu.utilization_percent),
+            cores: capabilities.cpu.logical_cores,
+        };
+        let plan = offload_plan::decide(
+            &Profile {
+                runs: app.runs,
+                avg_duration_s: app.avg_duration_s,
+                peak_ram_bytes: app.peak_memory_bytes,
+                avg_cpu_pct: f64::from(app.peak_cpu_percent).min(100.0),
+            },
+            &here,
+            &peers(&nodes, &here.id),
+            &Limits {
+                ram_reserve_bytes: policy.reserve_memory_bytes,
+                cpu_limit_pct: f64::from(100.0 - policy.reserve_cpu_percent),
+                min_duration_s: 5.0,
+                remote_overhead_s: 2.0,
+                accept_slower_factor: 1.2,
+            },
+        );
+        tracing::info!(program = %exe_name, reason = %plan.reason, "launch plan");
+        if plan.target == Target::Local {
+            return None;
+        }
+    } else if !busy {
         return None;
     }
-    let run = auto_offload::run_request(&exe, &command, Some(&cwd), expected, rule == AppRule::Allow)?;
+    if state.config.data_dir.join("dry_run").is_file() {
+        tracing::info!(program = %exe_name, "dry run: would have moved this to another device");
+        return None;
+    }
+    let extra = bring_outside_files(&cwd, &mut command);
+    let mut run =
+        auto_offload::run_request(&exe, &command, Some(&cwd), expected, rule == AppRule::Allow)?;
+    run.inputs.extend(extra);
     let now = chrono::Utc::now().timestamp_millis();
     let id = format!("launch-{}", uuid::Uuid::new_v4().simple());
     let (prepared, decided, ..) = evaluate_decision(state, &id, &run, now, false).await;
@@ -164,6 +213,50 @@ async fn plan(state: &ControlState, request: &Value) -> Option<offload::OffloadJ
         plan,
         decision: decided,
     })
+}
+
+fn peers(nodes: &Value, own: &str) -> Vec<Device> {
+    nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["node_id"] != own && n["status"] == "online")
+        .map(|n| Device {
+            id: n["display_name"].as_str().unwrap_or("peer").to_string(),
+            ram_free_bytes: n["memory_available_bytes"].as_u64().unwrap_or(0),
+            cpu_pct: n["cpu_utilization"].as_f64().unwrap_or(0.0),
+            cores: n["cpu_cores"].as_u64().unwrap_or(1) as u32,
+        })
+        .collect()
+}
+
+/// Where files named from outside the job folder are placed for the trip.
+const OUTSIDE: &str = "mesh-inputs";
+
+/// A file named by a full path elsewhere (a model on another drive) is copied
+/// into the job folder and the argument rewritten, so it travels with the job.
+/// Returns the new relative names.
+fn bring_outside_files(cwd: &Path, command: &mut [String]) -> Vec<String> {
+    let mut added = Vec::new();
+    for argument in command.iter_mut().skip(1) {
+        let path = PathBuf::from(argument.as_str());
+        if !path.is_absolute() || !path.is_file() || path.starts_with(cwd) {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let relative = format!("{OUTSIDE}/{}-{name}", added.len());
+        let target = cwd.join(&relative);
+        let placed = std::fs::create_dir_all(cwd.join(OUTSIDE)).is_ok()
+            && (std::fs::hard_link(&path, &target).is_ok() || std::fs::copy(&path, &target).is_ok());
+        if placed {
+            tracing::info!(from = %path.display(), to = %relative, "sending a file from outside the folder");
+            *argument = relative.clone();
+            added.push(relative);
+        }
+    }
+    added
 }
 
 // --- llama.cpp room split ----------------------------------------------------
@@ -259,6 +352,32 @@ pub async fn keep_llama_split(state: ControlState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_named_outside_the_folder_travels_with_the_job() {
+        let root = std::env::temp_dir().join(format!("mesh-out-{}", uuid::Uuid::new_v4().simple()));
+        let (cwd, other) = (root.join("job"), root.join("models"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("m.gguf"), b"x").unwrap();
+        let mut command = vec![
+            "llama-cli.exe".to_string(),
+            other.join("m.gguf").to_string_lossy().to_string(),
+        ];
+        let added = bring_outside_files(&cwd, &mut command);
+        assert_eq!(added, vec!["mesh-inputs/0-m.gguf".to_string()]);
+        assert_eq!(command[1], added[0]);
+        assert!(cwd.join(&added[0]).is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_launcher_can_read_both_answers() {
+        for word in ["local", "remote"] {
+            let action = decision(word)["action"].clone();
+            serde_json::from_value::<mesh_types::v2::DecisionAction>(action).expect(word);
+        }
+    }
 
     #[test]
     fn only_online_peers_are_named_for_the_split() {
