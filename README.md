@@ -26,24 +26,21 @@ In our test, 66 of 69 kinds of task ran on the other laptop with a correct resul
 - **Make short jobs faster.** Sending a job takes a few seconds, and longer the first time a program is used.
 - **Move everything.** PowerShell and Bash scripts, installers, drivers, Git and package tools stay on your laptop, and so do jobs that use a service running on it. Programs started by a script can still move.
 - **Work over the internet.** The devices must be on the same Wi-Fi or hotspot, and the other laptops must join again if the one that made the room changes network.
-- **Run on macOS or Linux.** Mesh supports Windows laptops, with Android phones as companions.
+- **Run on macOS or Linux.** Mesh supports Windows laptops. An Android companion app is being tested.
 
 ### Not tested yet
 
-This is a beta. Training on a graphics card, and PHP, Ruby, Go and R, have not been tested. Game streaming, model splitting and the Android app were not retested for 1.0.0.
+This is a beta. Training on a graphics card, and PHP, Ruby, Go and R, have not been tested. Game streaming and model splitting were not retested for 1.0.0.
 
 > **Only share a room with people you trust.** While your program runs on another laptop, that laptop can read files on yours, except known places for passwords and keys and personal folders the program does not work in. Programs from other people run under your Windows account and can open your files. See [SECURITY.md](SECURITY.md).
 
 ---
 
-## Downloads (Releases)
+## Download
 
-Install the prebuilt packages directly from the [**Release v1.0.0 (beta)**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/tag/v1.0.0):
+Get the Windows installer (`MeshComputeSetup`) from the [**Releases page**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases). Install the same version on every laptop. The installer is not signed, so Windows may warn you: choose **More info**, then **Run anyway**.
 
-| Platform | Package | Download | Notes |
-|---|---|---|---|
-| **Windows (x64)** | Windows All-in-One Installer | [**MeshComputeSetup-v1.0.0.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshComputeSetup-v1.0.0.exe) | Includes `mesh-desktop`, `mesh-daemon`, `mesh-agent`, CLI (`mesh`), `llama.cpp` runtime, Sunshine stream host, WebView2 bootstrapper, auto firewall/discovery setup, and bundled mobile APK. |
-| **Android (7.0+)** | All-in-One Mobile App | [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshCompute-v1.0.0.apk) | Single self-contained APK: host or join rooms, run native compute tasks persistently in the background, view live node telemetry, and stream host PC games directly inside the app. |
+The Android app is still being tested and will be released later.
 
 ---
 
@@ -77,16 +74,15 @@ Mesh-Compute turns idle laptops, desktops, and mobile phones on the same Wi-Fi o
 ## Quick Start
 
 ### 1. Windows Host Setup
-1. Download and run [**MeshComputeSetup-v1.0.0.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshComputeSetup-v1.0.0.exe) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
+1. Download and run the installer from the [Releases page](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
 2. Open **Mesh-Compute** (or **Mesh-Compute Server (No GUI)** from the Start Menu).
 3. Choose **Host a room**, select **Multiple** (every peer can send and execute) or **Single** (admin controls offloading), and note the **6-digit join code**.
 4. In **Settings → Offload thresholds**, adjust **Auto-offload above CPU load** and **Memory reserve** to control when local heavy workloads offload to peers.
 
-### 2. Android Setup (Phone / Tablet)
-1. Download and install [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshCompute-v1.0.0.apk).
-2. Grant **Notifications** and **Unrestricted Background Battery** when prompted (keeps background task execution, heartbeats, and push alerts active while locked).
-3. Open **Join a room**, enter the 6-digit code shown on the host (auto-scan finds the host on your Wi-Fi or hotspot automatically), or host a room directly from your phone.
-4. Open the **Stream** tab and tap **Play** on any detected game to launch the fullscreen built-in player. Use **Map** inside the player to switch control presets, customize any button's key (`SEL=M`, `START=ESC`, etc.), or switch between Background Window and Direct Focus input.
+### 2. Add another laptop
+1. Install the same version there and open **Mesh-Compute**.
+2. Choose **Join a room** and enter the 6-digit code from the first laptop. Both must be on the same Wi-Fi or hotspot.
+3. Start your programs as usual. When your laptop is busy, they run on the other one.
 
 ---
 
