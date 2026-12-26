@@ -45,9 +45,18 @@ pub fn to_notification(event: &NotificationEvent) -> Notification {
     Notification {
         event_key: event.event_id.clone(),
         kind: event.kind.as_str().to_string(),
-        title: event.title.clone(),
-        body: event.body.clone(),
+        title: short(&event.title, 80),
+        body: short(&event.body, 240),
     }
+}
+
+/// Windows refuses to draw a notification whose text is very long, and a long
+/// error would then never be seen at all.
+fn short(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    text.chars().take(limit - 1).chain(Some('…')).collect()
 }
 
 /// When a failed attempt should be retried. `attempts` counts failures so far

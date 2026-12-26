@@ -23,6 +23,8 @@ pub enum AppRule {
     Auto,
     /// The user says this command-line program may also be moved.
     Allow,
+    /// As `Allow`, and even while this laptop has room for it.
+    Always,
     /// Never touch this program.
     Never,
 }
@@ -38,6 +40,29 @@ pub struct AppRecord {
     /// Completed runs and how long they took on average.
     pub runs: u32,
     pub avg_duration_s: f64,
+    /// Runs another laptop finished, and how long those took on average.
+    pub moved_runs: u32,
+    pub avg_moved_s: f64,
+    /// Moves that failed since the last one that worked.
+    pub failed_moves: u32,
+    pub last_failed_ms: i64,
+}
+
+impl AppRecord {
+    /// After two failures in a row a program is left here, for a day, then two
+    /// days, and so on, in case what stopped it has changed.
+    pub fn resting(&self, now_ms: i64) -> bool {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        self.failed_moves >= 2 && now_ms - self.last_failed_ms < DAY_MS * i64::from(self.failed_moves.min(31) - 1)
+    }
+
+    /// Whether moving it from an idle laptop is likely to save time. Unknown
+    /// programs are given a chance; that is how they become known.
+    pub fn worth_it_when_idle(&self) -> bool {
+        let short = self.runs > 0 && self.avg_duration_s < 5.0;
+        let slower = self.runs > 0 && self.moved_runs > 0 && self.avg_moved_s > self.avg_duration_s * 1.25;
+        !short && !slower
+    }
 }
 
 #[derive(Debug)]
@@ -84,7 +109,7 @@ impl AppBook {
         let name = name.to_ascii_lowercase();
         let mut guard = self.lock();
         let (apps, dirty) = &mut *guard;
-        if !apps.contains_key(&name) && memory < REMEMBER_BYTES && cpu < 50.0 {
+        if !apps.contains_key(&name) && memory < REMEMBER_BYTES && cpu < 20.0 {
             return;
         }
         let record = apps.entry(name.clone()).or_insert_with(|| AppRecord {
@@ -111,6 +136,23 @@ impl AppBook {
             app.avg_duration_s += (seconds - app.avg_duration_s) / f64::from(app.runs);
             *dirty = true;
         }
+    }
+
+    /// A move ended after `seconds`; `worked` if the other laptop finished it.
+    pub fn moved(&self, name: &str, worked: bool, seconds: f64, now_ms: i64) {
+        let name = name.to_ascii_lowercase();
+        let mut guard = self.lock();
+        let (apps, dirty) = &mut *guard;
+        let app = apps.entry(name.clone()).or_insert_with(|| AppRecord { name, last_seen_ms: now_ms, ..Default::default() });
+        if worked {
+            app.failed_moves = 0;
+            app.moved_runs += 1;
+            app.avg_moved_s += (seconds - app.avg_moved_s) / f64::from(app.moved_runs);
+        } else {
+            app.failed_moves += 1;
+            app.last_failed_ms = now_ms;
+        }
+        *dirty = true;
     }
 
     pub fn get(&self, name: &str) -> Option<AppRecord> {
@@ -195,6 +237,29 @@ mod tests {
         assert_eq!(again.rule("HEAVY.EXE"), AppRule::Never);
         assert_eq!(again.expected_memory("heavy.exe"), 900 * 1024 * 1024);
         assert_eq!(again.list().len(), 1, "light programs are not recorded");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn moves_that_fail_or_waste_time_are_learned_from() {
+        let dir = std::env::temp_dir().join(format!("mesh-apps-{}", uuid::Uuid::new_v4().simple()));
+        let book = AppBook::load(&dir);
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        book.moved("a.exe", false, 1.0, 0);
+        assert!(!book.get("a.exe").unwrap().resting(1), "one failure may be bad luck");
+        book.moved("a.exe", false, 1.0, 0);
+        assert!(book.get("a.exe").unwrap().resting(1));
+        assert!(!book.get("a.exe").unwrap().resting(DAY + 1), "tried again later");
+        book.moved("a.exe", false, 1.0, DAY);
+        assert!(book.get("a.exe").unwrap().resting(2 * DAY + 1), "and left longer each time");
+        book.moved("a.exe", true, 10.0, 3 * DAY);
+        assert!(!book.get("a.exe").unwrap().resting(3 * DAY));
+
+        let app = |here: f64, there: f64| AppRecord { runs: 1, avg_duration_s: here, moved_runs: 1, avg_moved_s: there, ..Default::default() };
+        assert!(AppRecord::default().worth_it_when_idle());
+        assert!(app(30.0, 20.0).worth_it_when_idle());
+        assert!(!app(30.0, 60.0).worth_it_when_idle());
+        assert!(!app(2.0, 1.0).worth_it_when_idle());
         std::fs::remove_dir_all(&dir).ok();
     }
 

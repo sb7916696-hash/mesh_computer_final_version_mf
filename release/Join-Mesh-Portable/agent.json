@@ -1,0 +1,77 @@
+{
+ "display_name": "Mesh helper",
+ "control_port": 9797,
+ "accept_remote_work": true,
+ "run_worker_loop": true,
+ "policy": {
+  "reserve_cpu_percent": 25.0,
+  "reserve_memory_bytes": 2147483648,
+  "reserve_vram_bytes": 536870912,
+  "reserve_storage_bytes": 5368709120,
+  "max_concurrent_tasks": 1,
+  "min_speedup": 0.15,
+  "min_battery_percent": 30.0,
+  "allow_on_battery": true,
+  "max_thermal_c": 85.0,
+  "allow_when_throttled": false
+ },
+ "donation": {
+  "enabled": true,
+  "reserve_cpu_percent": 10.0,
+  "reserve_memory_bytes": 1073741824,
+  "max_concurrent_tasks": 2,
+  "min_battery_percent": 15.0,
+  "allow_on_battery": true,
+  "max_thermal_c": 80.0,
+  "allow_when_throttled": false
+ },
+ "max_capture_bytes": 2147483648,
+ "restore_conflict": "refuse",
+ "auto_offload": {
+  "enabled": false,
+  "mode": "zero_config",
+  "watch": true,
+  "ifeo_auto": true,
+  "launch_window_ms": 3000,
+  "advanced_overrides": []
+ },
+ "reserves": {
+  "cpu_busy_threshold_percent": 85.0,
+  "reserve_memory_bytes": 10737418240,
+  "reserve_vram_bytes": 8589934592,
+  "adaptive": true
+ },
+ "decision": {
+  "gain_min_seconds": 3,
+  "gain_min_fraction": 0.2,
+  "short_task_cutoff_s": 5,
+  "freeze_budget_ms": 100,
+  "freeze_cap_ms": 250,
+  "deadman_ms": 2000
+ },
+ "contribution": {
+  "mode": "idle_only",
+  "max_cpu_percent": 70.0,
+  "max_ram_bytes": 0,
+  "max_vram_bytes": 0,
+  "allow_on_battery": false,
+  "allow_stream_sessions": false
+ },
+ "llm": {
+  "gateway_enabled": false,
+  "gateway_port": 0,
+  "warm_minutes": 10,
+  "min_split_link_mbps": 300
+ },
+ "exclusions": {
+  "extra": []
+ },
+ "cas": {
+  "quota_bytes": 21474836480,
+  "pin_models": true
+ },
+ "safety": {
+  "crash_loop_disable": true,
+  "fail_open": true
+ }
+}

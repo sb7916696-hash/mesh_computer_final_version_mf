@@ -6,12 +6,12 @@
 
 ## Downloads (Releases)
 
-Install the prebuilt packages directly from the [**Latest Release (v2.0.7)**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/tag/v2.0.7):
+Install the prebuilt packages directly from the [**Release v1.0.0 (beta)**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/tag/v1.0.0):
 
 | Platform | Package | Download | Notes |
 |---|---|---|---|
-| **Windows (x64)** | Windows All-in-One Installer | [**MeshComputeSetup-v2.0.7.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshComputeSetup-v2.0.7.exe) | Includes `mesh-desktop`, `mesh-daemon`, `mesh-agent`, CLI (`mesh`), `llama.cpp` runtime, Sunshine stream host, WebView2 bootstrapper, auto firewall/discovery setup, and bundled mobile APK. |
-| **Android (7.0+)** | All-in-One Mobile App | [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshCompute-v1.0.0.apk) | Single self-contained APK: host or join rooms, run native compute tasks persistently in the background, view live node telemetry, and stream host PC games directly inside the app. |
+| **Windows (x64)** | Windows All-in-One Installer | [**MeshComputeSetup-v1.0.0.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshComputeSetup-v1.0.0.exe) | Includes `mesh-desktop`, `mesh-daemon`, `mesh-agent`, CLI (`mesh`), `llama.cpp` runtime, Sunshine stream host, WebView2 bootstrapper, auto firewall/discovery setup, and bundled mobile APK. |
+| **Android (7.0+)** | All-in-One Mobile App | [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshCompute-v1.0.0.apk) | Single self-contained APK: host or join rooms, run native compute tasks persistently in the background, view live node telemetry, and stream host PC games directly inside the app. |
 
 ---
 
@@ -45,13 +45,13 @@ Mesh-Compute turns idle laptops, desktops, and mobile phones on the same Wi-Fi o
 ## Quick Start
 
 ### 1. Windows Host Setup
-1. Download and run [**MeshComputeSetup-v2.0.7.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshComputeSetup-v2.0.7.exe) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
+1. Download and run [**MeshComputeSetup-v1.0.0.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshComputeSetup-v1.0.0.exe) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
 2. Open **Mesh-Compute** (or **Mesh-Compute Server (No GUI)** from the Start Menu).
 3. Choose **Host a room**, select **Multiple** (every peer can send and execute) or **Single** (admin controls offloading), and note the **6-digit join code**.
 4. In **Settings → Offload thresholds**, adjust **Auto-offload above CPU load** and **Memory reserve** to control when local heavy workloads offload to peers.
 
 ### 2. Android Setup (Phone / Tablet)
-1. Download and install [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshCompute-v1.0.0.apk).
+1. Download and install [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v1.0.0/MeshCompute-v1.0.0.apk).
 2. Grant **Notifications** and **Unrestricted Background Battery** when prompted (keeps background task execution, heartbeats, and push alerts active while locked).
 3. Open **Join a room**, enter the 6-digit code shown on the host (auto-scan finds the host on your Wi-Fi or hotspot automatically), or host a room directly from your phone.
 4. Open the **Stream** tab and tap **Play** on any detected game to launch the fullscreen built-in player. Use **Map** inside the player to switch control presets, customize any button's key (`SEL=M`, `START=ESC`, etc.), or switch between Background Window and Direct Focus input.
@@ -115,4 +115,4 @@ powershell -ExecutionPolicy Bypass -File installer\prepare-redist.ps1
 
 ## License
 
-Dual-licensed under [MIT OR Apache-2.0](Cargo.toml).
+Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose. The installer also includes [other programs with their own licences](installer/licenses/THIRD-PARTY.txt).

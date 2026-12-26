@@ -459,9 +459,17 @@ export interface RemoteJob {
   device: string | null
   port: number | null
   output: string
+  /** Set while the program's window is open on the other laptop. */
+  window: string | null
 }
 
-export type AppRule = 'auto' | 'allow' | 'never'
+export type AppRule = 'auto' | 'allow' | 'always' | 'never'
+
+/** What Mesh may move without being asked. */
+export interface Moving {
+  everything: boolean
+  when_idle: boolean
+}
 
 export interface AppRecord {
   name: string
@@ -717,7 +725,7 @@ export function getMobileAgentStatus(): AgentStatus {
       reserve_memory_bytes: 1024 * 1024 * 1024,
       reserve_vram_bytes: 256 * 1024 * 1024,
       reserve_storage_bytes: 2 * 1024 * 1024 * 1024,
-      max_concurrent_tasks: 2,
+      max_concurrent_tasks: 4,
       min_speedup: 1.5,
       min_battery_percent: 20,
       allow_on_battery: true,
@@ -1027,7 +1035,7 @@ export const api = {
         display_name: typeof window !== 'undefined' ? (localStorage.getItem('mesh_display_name') || 'Device') : 'Device',
         accept_remote_work: true,
         allow_on_battery: true,
-        max_concurrent_tasks: 2,
+        max_concurrent_tasks: 4,
         resolved_data_dir: '/data/user/0/com.meshcompute.app',
         identity_path: '/data/user/0/com.meshcompute.app/identity.json',
         identity_present: true,
@@ -1085,14 +1093,19 @@ export const api = {
     program: string
     args: string[]
     port?: number
+    share?: boolean
   }): Promise<RemoteJob> => unwrap<RemoteJob>(await invoke<Reply>('agent_remote', { request })),
 
-  remoteStop: async (id: string): Promise<void> => {
-    await invoke<Reply>('agent_remote_stop', { id })
+  remoteDo: async (id: string, action: 'stop' | 'window'): Promise<void> => {
+    await invoke<Reply>('agent_remote_do', { id, action })
   },
 
   llamaSplit: async (on?: boolean): Promise<boolean> =>
     isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_llama_split', { on })).on : false,
+  moving: async (wish?: Moving): Promise<Moving> =>
+    isTauri
+      ? unwrap<Moving>(await invoke<Reply>('agent_moving', { wish }))
+      : { everything: false, when_idle: false },
   dryRun: async (on?: boolean): Promise<boolean> =>
     isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_dry_run', { on })).on : false,
   blocked: async (nodeId?: string, blocked?: boolean): Promise<string[]> =>

@@ -111,8 +111,8 @@ export default function NetworkGatewayView({
 
   const activeConsentKey =
     activeTab === 'create'
-      ? `mesh_v2_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
-      : `mesh_v2_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
+      ? `mesh_v3_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
+      : `mesh_v3_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
 
   const isConsentAccepted = (key: string): boolean => {
     void consentTick
@@ -307,7 +307,7 @@ export default function NetworkGatewayView({
   async function handleCreateRoom(e: React.FormEvent) {
     e.preventDefault()
     if (!roomName.trim()) return
-    const key = `mesh_v2_consent:host:${roomName.trim().toLowerCase()}:${deviceKey.toLowerCase()}`
+    const key = `mesh_v3_consent:host:${roomName.trim().toLowerCase()}:${deviceKey.toLowerCase()}`
     if (!isConsentAccepted(key)) {
       setConsentModalMode('create')
       return
@@ -399,7 +399,7 @@ export default function NetworkGatewayView({
       return
     }
     const scope = (coordinatorIp.trim() || invite.host || cleanCode).toLowerCase()
-    const key = `mesh_v2_consent:join:${scope}:${deviceKey.toLowerCase()}`
+    const key = `mesh_v3_consent:join:${scope}:${deviceKey.toLowerCase()}`
     if (!isConsentAccepted(key)) {
       setConsentModalMode('join')
       return
@@ -412,8 +412,8 @@ export default function NetworkGatewayView({
     if (!mode) return
     const key =
       mode === 'create'
-        ? `mesh_v2_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
-        : `mesh_v2_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
+        ? `mesh_v3_consent:host:${(roomName.trim() || 'mesh-cluster').toLowerCase()}:${deviceKey.toLowerCase()}`
+        : `mesh_v3_consent:join:${(coordinatorIp.trim() || joinCode.trim() || 'lan-auto').toLowerCase()}:${deviceKey.toLowerCase()}`
     try {
       localStorage.setItem(
         key,
@@ -470,7 +470,7 @@ export default function NetworkGatewayView({
           <aside
             className="relative flex flex-col justify-between gap-4 px-5 py-4 md:gap-8 md:px-7 md:py-8"
             style={{
-              background: 'linear-gradient(168deg, #1b2432 0%, #131a26 58%, #0e141d 100%)',
+              background: 'linear-gradient(168deg, #232a55 0%, #171c38 55%, #101328 100%)',
               color: '#e8edf6',
             }}
           >
@@ -694,7 +694,7 @@ export default function NetworkGatewayView({
                   onClick={() => setConsentModalMode('create')}
                   className="btn-quiet btn-sm shrink-0"
                 >
-                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What is observed'}
+                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What this allows'}
                 </button>
               </div>
 
@@ -926,14 +926,14 @@ export default function NetworkGatewayView({
                 style={{ borderColor: 'var(--line)' }}
               >
                 <span className="text-[11px] leading-snug" style={{ color: 'var(--ink-3)' }}>
-                  Remote tasks run in a temporary folder here, under your own account.
+                  Programs from the room run here as you. Only join people you trust.
                 </span>
                 <button
                   type="button"
                   onClick={() => setConsentModalMode('join')}
                   className="btn-quiet btn-sm shrink-0"
                 >
-                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What is observed'}
+                  {isConsentAccepted(activeConsentKey) ? 'Consent saved' : 'What this allows'}
                 </button>
               </div>
 
@@ -993,35 +993,39 @@ export default function NetworkGatewayView({
             </div>
 
             <div className="space-y-2.5 px-4 py-3.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-2)' }}>
-              <div>
-                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
-                  1. What is observed
-                </p>
-                <p className="mt-0.5">
-                  On a desktop, <span className="mono">mesh-agent</span> reads CPU, memory,
-                  GPU/VRAM, disk, battery and thermal state to decide whether this device has room
-                  to take work. A phone browser can only report its model, Android version, RAM and
-                  battery level, so everything else is sent as unknown rather than guessed.
-                </p>
-              </div>
-              <div>
-                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
-                  2. What it does with that
-                </p>
-                <p className="mt-0.5">
-                  It keeps your reserves free, runs what fits locally, and hands the rest to another
-                  device in the room. Pause and Panic are always available in the top bar.
-                </p>
-              </div>
               <div
                 className="rounded-md border px-3 py-2"
-                style={{ borderColor: 'var(--ok-line)', background: 'var(--ok-wash)', color: 'var(--ok)' }}
+                style={{ borderColor: 'var(--warn-line)', background: 'var(--warn-wash)', color: 'var(--ink)' }}
               >
-                <p className="font-semibold">3. What remote work can touch</p>
+                <p className="font-semibold">Only share a room with people you trust</p>
+                <ul className="mt-1 list-disc space-y-1 pl-4">
+                  <li>
+                    Programs from other people in the room run on this device as you. They can open
+                    your files and use your internet.
+                  </li>
+                  <li>
+                    When your programs run on another device, it can read files from this one. Saved
+                    passwords and personal folders, such as Pictures, are not shared unless the
+                    program works in them.
+                  </li>
+                </ul>
+              </div>
+              <div>
+                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
+                  What Mesh looks at
+                </p>
                 <p className="mt-0.5">
-                  Each job runs in its own temporary folder with a time limit and capped output, under
-                  your Windows account. It is not sandboxed: this build does not restrict its files or
-                  its network access. Only accept work from a host you trust.
+                  Processor, memory, graphics, disk, battery and temperature, to see whether this
+                  device has room for more work. A phone shares only its model, Android version,
+                  memory and battery.
+                </p>
+              </div>
+              <div>
+                <p className="font-semibold" style={{ color: 'var(--ink)' }}>
+                  How to stop it
+                </p>
+                <p className="mt-0.5">
+                  Pause and Panic are always in the top bar.
                 </p>
               </div>
             </div>

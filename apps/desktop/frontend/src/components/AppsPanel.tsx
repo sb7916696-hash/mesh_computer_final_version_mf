@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import { api, type AppRecord, type AppRule } from '../services/api'
+import { api, type AppRecord, type AppRule, type Moving } from '../services/api'
 import { Panel, PanelHead } from './ui'
 
 const CHOICES: { value: AppRule; label: string }[] = [
   { value: 'auto', label: 'Automatic' },
   { value: 'allow', label: 'Allow moving' },
+  { value: 'always', label: 'Always move' },
   { value: 'never', label: 'Never move' },
 ]
 
@@ -36,11 +37,13 @@ export default function AppsPanel() {
   const [split, setSplit] = useState(false)
   const [managed, setManaged] = useState<string[]>([])
   const [dry, setDry] = useState(false)
+  const [moving, setMoving] = useState<Moving | null>(null)
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
   useEffect(() => {
     api.llamaSplit().then(setSplit).catch(() => {})
     api.launchManaged().then(setManaged).catch(() => {})
     api.dryRun().then(setDry).catch(() => {})
+    api.moving().then(setMoving).catch(() => {})
   }, [])
 
   const choose = (name: string, rule: AppRule) =>
@@ -53,13 +56,31 @@ export default function AppsPanel() {
     <Panel>
       <PanelHead
         title="Apps"
-        detail="Heavy programs seen on this laptop. Allow moving applies only to command-line programs that are also installed on the other device. Programs with windows are never moved."
+        detail="What Mesh may send to another laptop. Programs do not need to be installed there. The original waits here, paused, and carries on if the move does not work. Only a program that is just starting is moved, never one already open."
       />
       <div className="space-y-2 px-4 py-4 text-[12px]">
         <p style={{ color: 'var(--ink-3)' }}>
           For AI apps, set the server address to <span className="mono">http://127.0.0.1:11500</span> (OpenAI and Ollama
           compatible). The mesh then picks the device.
         </p>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={moving?.everything ?? false}
+            disabled={!moving}
+            onChange={(e) => moving && api.moving({ ...moving, everything: e.target.checked }).then(setMoving).catch(fail)}
+          />
+          Move everything I start when this laptop is busy (off: only known kinds, such as scripts and renders)
+        </label>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={moving?.when_idle ?? false}
+            disabled={!moving}
+            onChange={(e) => moving && api.moving({ ...moving, when_idle: e.target.checked }).then(setMoving).catch(fail)}
+          />
+          Also when this laptop is not busy, if another one has time
+        </label>
         <label className="flex items-center gap-2">
           <input
             type="checkbox"

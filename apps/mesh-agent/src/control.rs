@@ -1171,8 +1171,11 @@ pub fn router(state: ControlState) -> Router {
         .route("/v1/apps", get(list_apps).post(set_app_rule))
         .route("/v1/remote", get(list_remote).post(start_remote))
         .route("/v1/remote/:id/stop", post(stop_remote))
+        .route("/v1/remote/:id/window", post(reopen_remote))
         .route("/v1/llama-split", get(get_llama_split).post(put_llama_split))
         .route("/v1/dry-run", get(get_dry_run).post(put_dry_run))
+        .route("/v1/room", get(get_room))
+        .route("/v1/moving", get(get_moving).post(put_moving))
         .route("/v1/run", post(run))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/:id/cancel", post(cancel_task))
@@ -1226,6 +1229,14 @@ async fn start_remote(
     })
 }
 
+async fn reopen_remote(axum::extract::Path(id): axum::extract::Path<String>) -> axum::http::StatusCode {
+    if crate::remote::reopen(&id) {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::NOT_FOUND
+    }
+}
+
 async fn stop_remote(axum::extract::Path(id): axum::extract::Path<String>) -> axum::http::StatusCode {
     if crate::remote::stop(&id) {
         axum::http::StatusCode::OK
@@ -1252,6 +1263,31 @@ async fn put_llama_split(
     crate::launch::set_llama_split(&state, request.on)
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(axum::Json(serde_json::json!({ "on": request.on })))
+}
+
+async fn get_room(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<Vec<serde_json::Value>> {
+    let paused = state.runtime.safety_state().observe_only;
+    axum::Json(match &state.coordinator {
+        Some(coordinator) if !paused => crate::guest::helpers(coordinator).await.unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+async fn get_moving(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<crate::moving::Moving> {
+    axum::Json(crate::moving::Moving::load(&state.config.data_dir))
+}
+
+async fn put_moving(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(wish): axum::Json<crate::moving::Moving>,
+) -> Result<axum::Json<crate::moving::Moving>, (axum::http::StatusCode, String)> {
+    wish.save(&state.config.data_dir)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(wish))
 }
 
 async fn get_dry_run(
@@ -1906,6 +1942,7 @@ impl Execution {
                     cwd: std::path::PathBuf::from(&request.cwd),
                     plan,
                     decision: decision.clone(),
+                    guest: None,
                 };
                 let report =
                     offload::execute(job, tx.clone(), cancel, runtime.outbox()).await;

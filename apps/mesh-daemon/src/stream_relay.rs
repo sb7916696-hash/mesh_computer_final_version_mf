@@ -47,6 +47,8 @@ pub enum InputEvent {
         background_input: Option<bool>,
     },
     ReleaseAll,
+    /// Ask the app to close, as its own X button would.
+    CloseWindow,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,6 +280,10 @@ impl StreamRelay {
         for ev in events {
             match ev {
                 InputEvent::ReleaseAll => self.release_all_inputs(),
+                InputEvent::CloseWindow => {
+                    #[cfg(windows)]
+                    win_impl::ask_to_close(hwnd);
+                }
                 InputEvent::SetMode {
                     background_mode,
                     background_input,
@@ -665,7 +671,9 @@ mod win_impl {
             while changed {
                 changed = false;
                 for (pid, ppid, _) in &entries {
-                    if pids.contains(ppid) && !pids.contains(pid) {
+                    // Windows reuses process numbers, so a matching parent
+                    // number alone can name a stranger's program.
+                    if pids.contains(ppid) && !pids.contains(pid) && born_after(*pid, *ppid) {
                         pids.push(*pid);
                         changed = true;
                     }
@@ -693,6 +701,27 @@ mod win_impl {
             }
         }
         pids
+    }
+
+    /// Whether `child` started no earlier than `parent`. `false` when either
+    /// cannot be asked, so nothing unproven is ever shown.
+    fn born_after(child: u32, parent: u32) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let born = |pid: u32| {
+            // SAFETY: the handle is closed before returning, and every out
+            // pointer is a live local.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                let (mut made, mut b, mut c, mut d) =
+                    (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                let asked = GetProcessTimes(process, &mut made, &mut b, &mut c, &mut d);
+                let _ = CloseHandle(process);
+                asked.ok()?;
+                Some((u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime))
+            }
+        };
+        matches!((born(child), born(parent)), (Some(c), Some(p)) if c >= p)
     }
 
     fn find_game_hwnd(
@@ -1198,7 +1227,14 @@ mod win_impl {
                     // A desktop app stays on the real screen and is read there.
                     let shown_on = |h: HWND| {
                         if tcfg.direct {
-                            monitor_of(h)
+                            // Never what somebody else has open on top of it,
+                            // and never the whole monitor because the window is
+                            // minimised or tiny.
+                            monitor_of(h).filter(|_| {
+                                !IsIconic(h).as_bool()
+                                    && window_metrics(h).is_some_and(|m| m.cw >= 200 && m.ch >= 150)
+                                    && !covered(h)
+                            })
                         } else {
                             virtual_monitor_rect().filter(|m| window_is_on(h, m))
                         }
@@ -1569,6 +1605,67 @@ mod win_impl {
         out
     }
 
+    pub fn ask_to_close(hwnd: Option<isize>) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        let Some(hwnd) = hwnd else {
+            return;
+        };
+        // SAFETY: a stale handle makes the call fail, nothing more.
+        let _ = unsafe { PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// Whether another program's window lies over this one. Its own menus and
+    /// dialogs do not count.
+    fn covered(hwnd: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GetWindowLongPtrW, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TRANSPARENT,
+        };
+        // SAFETY: window queries only; a window that closes meanwhile makes
+        // them fail, which ends or skips the step.
+        unsafe {
+            let mut mine = RECT::default();
+            if GetWindowRect(hwnd, &mut mine).is_err() {
+                return true;
+            }
+            let mut above = hwnd;
+            while let Ok(next) = GetWindow(above, GW_HWNDPREV) {
+                above = next;
+                if !IsWindowVisible(above).as_bool() || IsIconic(above).as_bool() || same_program(above, hwnd) {
+                    continue;
+                }
+                let mut hidden = 0u32;
+                let _ = DwmGetWindowAttribute(above, DWMWA_CLOAKED, std::ptr::from_mut(&mut hidden).cast(), 4);
+                // Click-through overlays draw nothing of anyone's.
+                let through = GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+                let mut rect = RECT::default();
+                if hidden != 0 || through || GetWindowRect(above, &mut rect).is_err() {
+                    continue;
+                }
+                // The invisible resize border overlaps neighbours slightly.
+                const EDGE: i32 = 12;
+                if rect.left + EDGE < mine.right
+                    && rect.right - EDGE > mine.left
+                    && rect.top + EDGE < mine.bottom
+                    && rect.bottom - EDGE > mine.top
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Whether `front` is `hwnd` or another window of the same program, such
+    /// as a menu or a save dialog, which must keep the focus.
+    unsafe fn same_program(front: HWND, hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let (mut a, mut b) = (0u32, 0u32);
+        GetWindowThreadProcessId(front, Some(&mut a));
+        GetWindowThreadProcessId(hwnd, Some(&mut b));
+        front == hwnd || (a != 0 && a == b)
+    }
+
     /// Bring the app's window to the front and translate a position inside it
     /// to a position on the screen. `None` means the event must be dropped.
     pub fn aim_at_window(ev: &InputEvent, hwnd: Option<isize>) -> Option<InputEvent> {
@@ -1583,7 +1680,7 @@ mod win_impl {
                 return None;
             }
             let front = GetForegroundWindow();
-            if front != hwnd {
+            if !same_program(front, hwnd) {
                 // Windows only lets the thread that owns the front window hand
                 // it over, so borrow that thread's input for a moment.
                 let mine = GetCurrentThreadId();
@@ -1596,7 +1693,7 @@ mod win_impl {
                 let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = AttachThreadInput(mine, theirs, false);
-                if GetForegroundWindow() != hwnd {
+                if !same_program(GetForegroundWindow(), hwnd) {
                     return None;
                 }
             }
@@ -1854,7 +1951,7 @@ mod win_impl {
                         let _ = SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
                     }
                 }
-                InputEvent::ReleaseAll | InputEvent::SetMode { .. } => {}
+                InputEvent::ReleaseAll | InputEvent::CloseWindow | InputEvent::SetMode { .. } => {}
             }
         }
     }

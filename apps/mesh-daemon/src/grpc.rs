@@ -108,6 +108,7 @@ impl WorkerService for WorkerServiceImpl {
         let resp = self
             .state
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: req.node_id.map(|n| n.value),
                 display_name: req.display_name,
                 role: Some(

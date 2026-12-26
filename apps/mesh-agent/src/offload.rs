@@ -43,6 +43,12 @@ const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 /// the CLI responsive without turning the poll into a load test.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How long an automatic job may wait for a device before the program, which is
+/// being held meanwhile, simply runs on this one.
+const PLACE_LIMIT: Duration = Duration::from_secs(8);
+/// How long the laptop hosting the room may be silent before a job is given up.
+const SILENCE_LIMIT: Duration = Duration::from_secs(90);
+
 /// Output glob used when the caller declared none. The worker uploads every
 /// file it produced, and the origin skips the ones it already has, so the
 /// default is correct even when it is broad.
@@ -142,6 +148,40 @@ pub fn prepare(
         output_globs,
         before,
     })
+}
+
+/// A plan for a program that runs from this laptop's disk: nothing is captured
+/// or uploaded, and its files are home before the task ends.
+pub fn prepare_guest(
+    request: &RunRequest,
+    prepared: &PreparedTask,
+    decision: &AdmissionDecision,
+    lease: &mesh_guest::owner::Lease,
+) -> OffloadPlan {
+    OffloadPlan {
+        submit: SubmitRequest {
+            name: request.program.clone(),
+            workload_type: "native".to_string(),
+            priority: "normal".to_string(),
+            payload: json!({
+                "program": request.program,
+                "guest": lease.ticket,
+                "window": lease.window,
+                "remote_only": true,
+                "inputs": [],
+                "outputs": [],
+            }),
+            estimated_ms: None,
+            timeout_ms: Some(request.timeout_ms.unwrap_or(MAX_TIMEOUT_MS).min(MAX_TIMEOUT_MS)),
+            requirements: Some(prepared.profile.requirements.clone()),
+            output_paths: Vec::new(),
+            admission_decision: Some(decision.clone()),
+            schedule: false,
+        },
+        inputs: Vec::new(),
+        output_globs: Vec::new(),
+        before: Vec::new(),
+    }
 }
 
 /// Coordinator-facing workload name for the prepared profile.
@@ -250,6 +290,8 @@ pub struct OffloadJob {
     pub cwd: PathBuf,
     pub plan: OffloadPlan,
     pub decision: AdmissionDecision,
+    /// Keeps this laptop's files open to the job until it ends.
+    pub guest: Option<mesh_guest::owner::Lease>,
 }
 
 /// The result of one offload, in the shape the control API and the notification
@@ -273,6 +315,7 @@ pub struct OffloadReport {
     pub notification_channel: Option<String>,
     pub stdout: Option<String>,
     pub stderr: Option<String>,
+    pub exit_code: Option<i32>,
 }
 
 impl OffloadReport {
@@ -289,6 +332,7 @@ impl OffloadReport {
             notification_channel: None,
             stdout: None,
             stderr: None,
+            exit_code: None,
         }
     }
 
@@ -328,7 +372,13 @@ pub async fn execute(
     report.latency_ms = started.elapsed().as_millis() as u64;
 
     let event = notification_for(&report, &decision, &subject, mesh_notifications::now_ms());
-    report.notification_channel = notifications::deliver_now(&outbox, &event).await;
+    if job.guest.is_some() {
+        // The program has finished; drawing the notification takes seconds
+        // and must not hold up the terminal waiting for it.
+        tokio::spawn(async move { notifications::deliver_now(&outbox, &event).await });
+    } else {
+        report.notification_channel = notifications::deliver_now(&outbox, &event).await;
+    }
 
     report
 }
@@ -426,6 +476,8 @@ async fn run(
     let mut last_state = submitted.state.clone();
     let mut cancel_sent = false;
     let mut cancel_closed = false;
+    let released = Instant::now();
+    let mut heard = Instant::now();
 
     let snapshot = loop {
         tokio::select! {
@@ -453,12 +505,23 @@ async fn run(
                 // A status read is idempotent, so a transient failure is not
                 // evidence that the work failed.
                 tracing::warn!(remote = %remote, %error, "status poll failed; retrying");
+                if heard.elapsed() > SILENCE_LIMIT {
+                    bail!("{}", mesh_types::DEVICE_LEFT);
+                }
                 continue;
             }
         };
+        heard = Instant::now();
 
         if let Some(name) = snapshot.device() {
             device = Some(name);
+        }
+        if job.task_id.starts_with("auto-")
+            && matches!(snapshot.state.as_str(), "PENDING" | "ASSIGNED")
+            && released.elapsed() > PLACE_LIMIT
+        {
+            let _ = coordinator.cancel(&remote).await;
+            bail!("no device took the job in {} s", PLACE_LIMIT.as_secs());
         }
         if snapshot.state != last_state {
             last_state = snapshot.state.clone();
@@ -475,6 +538,12 @@ async fn run(
             .await;
         }
         if snapshot.is_terminal() {
+            // A laptop that left has not cleared up, so its drive is not used
+            // again straight away.
+            let left = snapshot.error.as_deref() == Some(mesh_types::DEVICE_LEFT);
+            if let Some(lease) = job.guest.as_ref().filter(|_| snapshot.state != "CANCELLED" && !left) {
+                lease.settle();
+            }
             break snapshot;
         }
     };
@@ -491,9 +560,13 @@ async fn run(
         notification_channel: None,
         stdout: None,
         stderr: None,
+        exit_code: None,
     };
     report.stdout = result_text(&snapshot, "stdout");
     report.stderr = result_text(&snapshot, "stderr");
+    report.exit_code = snapshot.result.as_ref().and_then(|r| {
+        r.get("exit_code").or_else(|| r.get("output")?.get("exit_code"))?.as_i64().map(|c| c as i32)
+    });
 
     match snapshot.state.as_str() {
         "CANCELLED" => {

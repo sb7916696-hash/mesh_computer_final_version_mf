@@ -63,7 +63,7 @@ function formFrom(view: SettingsViewPayload): FormState {
     reserve_vram_bytes: view.reserve_vram_bytes ?? 512 * 1024 * 1024,
     accept_remote_work: view.accept_remote_work ?? true,
     allow_on_battery: view.allow_on_battery ?? true,
-    max_concurrent_tasks: view.max_concurrent_tasks ?? 2,
+    max_concurrent_tasks: view.max_concurrent_tasks ?? 4,
     display_name: view.display_name ?? '',
     network_role: view.network_role ?? 'STANDALONE',
   }
@@ -265,16 +265,6 @@ export default function SettingsView({
           }
         />
       )}
-      {error && <ErrorNote message={error} />}
-      {notice && (
-        <div
-          className="rounded-md border px-3 py-2 text-[11.5px]"
-          style={{ borderColor: 'var(--ok-line)', background: 'var(--ok-wash)', color: 'var(--ok)' }}
-        >
-          {notice}
-        </div>
-      )}
-
       {settings.loading && !settings.data ? (
         <Panel>
           <Loading label="Reading settings…" />
@@ -711,15 +701,6 @@ export default function SettingsView({
                   </Field>
                 </div>
 
-                <div className="flex items-center gap-2 border-t pt-3" style={{ borderColor: 'var(--line)' }}>
-                  <button type="submit" disabled={busy} className="btn-primary">
-                    <Icon name="check" className="h-3.5 w-3.5" />
-                    {busy ? 'Saving…' : 'Save & apply'}
-                  </button>
-                  <span className="text-[11px]" style={{ color: 'var(--ink-3)' }}>
-                    Written to disk and pushed to mesh-agent policy.
-                  </span>
-                </div>
               </div>
             </Panel>
 
@@ -791,6 +772,25 @@ export default function SettingsView({
                 </div>
               )}
             </Panel>
+          </div>
+
+          {/* Always in view, wherever the page is scrolled to. The page's own
+              padding keeps it clear of a narrow window's navigation. */}
+          <div
+            className="panel sticky -bottom-3 z-10 flex items-center gap-3 px-4 py-2.5 md:-bottom-4"
+            style={{ boxShadow: '0 -6px 20px -12px rgba(21, 26, 45, 0.35)' }}
+          >
+            <button type="submit" disabled={busy} className="btn-primary shrink-0">
+              <Icon name="check" className="h-3.5 w-3.5" />
+              {busy ? 'Saving…' : 'Save & apply'}
+            </button>
+            <span
+              role="status"
+              className="min-w-0 text-[11.5px]"
+              style={{ color: error ? 'var(--bad)' : notice ? 'var(--ok)' : 'var(--ink-3)' }}
+            >
+              {error ?? notice ?? 'Changes apply to this laptop once you save.'}
+            </span>
           </div>
         </form>
       )}

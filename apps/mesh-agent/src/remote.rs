@@ -24,6 +24,15 @@ pub struct RemoteRequest {
     pub args: Vec<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    /// Variables for the program, on top of this laptop's.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// The one device that should run it.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// A Python script to run here with its pool spread over the room.
+    #[serde(default)]
+    pub share: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +43,8 @@ pub struct RemoteJob {
     pub device: Option<String>,
     pub port: Option<u16>,
     pub output: String,
+    /// Where the program's window can be seen, while it is open.
+    pub window: Option<String>,
 }
 
 type Jobs = Mutex<HashMap<String, (RemoteJob, watch::Sender<bool>)>>;
@@ -54,6 +65,12 @@ pub fn list() -> Vec<RemoteJob> {
     let mut list: Vec<RemoteJob> = guard.values().map(|(j, _)| j.clone()).collect();
     list.sort_by(|a, b| b.id.cmp(&a.id));
     list
+}
+
+/// Show a job's window again after it was closed here.
+pub fn reopen(id: &str) -> bool {
+    let url = list().into_iter().find(|j| j.id == id).and_then(|j| j.window);
+    url.inspect(|url| crate::guest::open_window(url)).is_some()
 }
 
 pub fn stop(id: &str) -> bool {
@@ -83,6 +100,10 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
         .clone()
         .ok_or_else(|| anyhow::anyhow!("join or create a room first"))?;
 
+    if request.share {
+        return share(&folder, &request);
+    }
+
     // Bind first: a taken port must fail now, not after the files have gone.
     let listener = match request.port {
         Some(port) => Some(
@@ -94,9 +115,16 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
     };
 
     let now = chrono::Utc::now().timestamp_millis();
-    let id = format!("remote-{now}");
+    // Several may be started in the same millisecond.
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let id = format!("remote-{now}-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let run = RunRequest {
-        program: program_name(&folder, &request.program),
+        program: match std::path::Path::new(request.program.trim()) {
+            full if full.is_absolute() => {
+                full.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            }
+            _ => program_name(&folder, &request.program),
+        },
         args: request.args.clone(),
         cwd: folder.to_string_lossy().to_string(),
         timeout_ms: Some(24 * 60 * 60 * 1000),
@@ -106,9 +134,64 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
     // The user asked for another laptop, so local headroom does not decide.
     decision.outcome = AdmissionOutcome::Offload;
     decision.reason = "asked to run on another laptop".into();
-    let mut plan = offload::prepare(&state.config, &id, &run, &prepared, &decision)?;
+    // A laptop with an old version takes these one at a time.
+    for _ in 0..60 {
+        if !crate::guest::busy() || crate::guest::room(&coordinator).await.any {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    // From this laptop's disk when a peer can: any program, nothing copied.
+    let from_disk = match crate::guest::find_program(request.program.trim(), &folder) {
+        Some(exe) if crate::guest::peer_ready(&coordinator).await => {
+            let started = mesh_guest::Command {
+                window: !crate::app_rules::is_console_program(&exe) && exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+                exe: exe.to_string_lossy().into(),
+                args: request.args.clone(),
+                cwd: folder.to_string_lossy().into(),
+                held: 0,
+                env: std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                    .filter(|(k, _)| !request.env.contains_key(k))
+                    .chain(request.env.clone())
+                    .collect(),
+            };
+            crate::guest::admit(&state.identity.node_id, started).await
+        }
+        _ => None,
+    };
+    let (lease, live) = from_disk.unzip();
+    if let Some(mut live) = live {
+        let id = id.clone();
+        tokio::spawn(async move {
+            while let Some(output) = live.recv().await {
+                let b = match output {
+                    mesh_guest::owner::Output::Out(b) | mesh_guest::owner::Output::Err(b) => b,
+                    mesh_guest::owner::Output::Window(url) => {
+                        crate::guest::open_window(&url);
+                        update(&id, |j| j.window = Some(url));
+                        continue;
+                    }
+                    // Started from the app, where there is nowhere to type.
+                    mesh_guest::owner::Output::Ask(answer) => {
+                        let _ = answer.send(Default::default()).await;
+                        continue;
+                    }
+                    mesh_guest::owner::Output::PortTaken => continue,
+                };
+                update(&id, |j| append(&mut j.output, &b));
+            }
+        });
+    }
+    let mut plan = match &lease {
+        Some(lease) => offload::prepare_guest(&run, &prepared, &decision, lease),
+        None => offload::prepare(&state.config, &id, &run, &prepared, &decision)?,
+    };
 
     plan.submit.payload["remote_only"] = true.into();
+    if let Some(node) = &request.node {
+        plan.submit.payload["node"] = node.as_str().into();
+    }
 
     let job = RemoteJob {
         id: id.clone(),
@@ -117,6 +200,7 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
         device: None,
         port: request.port,
         output: String::new(),
+        window: None,
     };
     let (cancel, cancel_rx) = watch::channel(false);
     jobs()
@@ -131,6 +215,7 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
         cwd: folder,
         plan,
         decision,
+        guest: lease,
     };
     let outbox = state.runtime.outbox();
     let base = coordinator.base().to_string();
@@ -161,6 +246,11 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
                             }
                         }
                     }
+                    // The files are still on their way until the report comes.
+                    let state = match state.as_str() {
+                        "completed" | "failed" => "finishing".to_string(),
+                        _ => state,
+                    };
                     update(&job_id, |j| j.state = state);
                 }
             }
@@ -171,8 +261,10 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
             proxy.abort();
         }
         update(&id, |j| {
+            j.window = None;
             j.state = report.state.to_string();
-            j.output = [report.stdout.as_deref(), report.stderr.as_deref()]
+            let error = report.error.as_deref().filter(|_| !report.succeeded());
+            j.output = [report.stdout.as_deref(), report.stderr.as_deref(), error]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -180,6 +272,81 @@ pub async fn start(state: ControlState, request: RemoteRequest) -> anyhow::Resul
         });
     });
     Ok(job)
+}
+
+/// Run a Python script here through `mesh.py`, which shares its work.
+fn share(folder: &std::path::Path, request: &RemoteRequest) -> anyhow::Result<RemoteJob> {
+    use tokio::io::AsyncReadExt as _;
+    let mut words = std::iter::once(request.program.trim()).chain(request.args.iter().map(String::as_str)).peekable();
+    // "python work.py" and "work.py" mean the same here.
+    words.next_if(|w| matches!(w.to_ascii_lowercase().as_str(), "python" | "python.exe" | "python3" | "py"));
+    let script = words.next().map(|w| folder.join(w)).filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "py"));
+    let script = script.ok_or_else(|| anyhow::anyhow!("only a Python script (.py) in that folder can be shared"))?;
+    let sharer = std::env::current_exe()?.with_file_name("python").join("mesh.py");
+    anyhow::ensure!(sharer.is_file(), "{} is missing; install Mesh again", sharer.display());
+    let python = crate::guest::find_program("python", folder).unwrap_or_else(|| "python".into());
+    let mut child = tokio::process::Command::new(python)
+        .arg("-u")
+        .arg(sharer)
+        .arg(&script)
+        .args(words)
+        .current_dir(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(0x0800_0000) // no console window
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot start Python: {e}"))?;
+
+    let id = format!("remote-{}-s", chrono::Utc::now().timestamp_millis());
+    let job = RemoteJob {
+        id: id.clone(),
+        command: format!("{} {}", request.program, request.args.join(" ")),
+        state: "running".into(),
+        device: Some("all laptops".into()),
+        port: None,
+        output: String::new(),
+        window: None,
+    };
+    let (cancel, mut cancelled) = watch::channel(false);
+    jobs().lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), (job.clone(), cancel));
+    let show = |mut from: Box<dyn tokio::io::AsyncRead + Send + Unpin>| {
+        let id = id.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 8 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer).await {
+                update(&id, |j| append(&mut j.output, &buffer[..read]));
+            }
+        })
+    };
+    let out = child.stdout.take().map(|o| show(Box::new(o)));
+    let err = child.stderr.take().map(|e| show(Box::new(e)));
+    tokio::spawn(async move {
+        let state = tokio::select! {
+            status = child.wait() => match status {
+                Ok(status) if status.success() => "completed",
+                _ => "failed",
+            },
+            _ = cancelled.changed() => {
+                let _ = child.kill().await;
+                "cancelled"
+            }
+        };
+        for reader in [out, err].into_iter().flatten() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader).await;
+        }
+        update(&id, |j| j.state = state.into());
+    });
+    Ok(job)
+}
+
+/// Add output, keeping only the last of it.
+fn append(output: &mut String, bytes: &[u8]) {
+    output.push_str(&String::from_utf8_lossy(bytes));
+    let excess = output.len().saturating_sub(64 * 1024);
+    let cut = (excess..=output.len()).find(|i| output.is_char_boundary(*i)).unwrap_or(0);
+    output.drain(..cut);
 }
 
 /// The address of the device named `name`.

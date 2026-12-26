@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+    PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -41,8 +42,152 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
+use windows::Win32::System::Threading::{
+    GetProcessTimes, TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+};
 
 use crate::to_wide_null;
+
+/// A process suspended with no dead-man timer, while its work runs elsewhere.
+///
+/// The caller must end or release it, and must release it if whoever asked for
+/// the hold goes away.
+pub struct HeldProcess {
+    pid: u32,
+    handle: isize,
+    /// What it had already started, suspended with it: a compiler's inner
+    /// stage left running would do the work, and write the files, twice.
+    started: Vec<HeldProcess>,
+}
+
+/// Every process with its parent, leaving out the terminal's own.
+fn parents() -> Vec<(u32, u32)> {
+    let mut found = Vec::new();
+    // SAFETY: the entry's size is set as the call requires, and the snapshot
+    // is closed once.
+    unsafe {
+        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(all, &mut entry).is_ok();
+        while more {
+            let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if !name.eq_ignore_ascii_case("conhost.exe") {
+                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            more = Process32NextW(all, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(all);
+    }
+    found
+}
+
+/// Suspend `pid` and what it started, until [`HeldProcess::release`] or
+/// [`HeldProcess::end`].
+pub fn hold_process(pid: u32) -> Result<HeldProcess, GovernorError> {
+    let mut held = hold_one(pid)?;
+    // Suspended first, it can start nothing more; its children still could
+    // before their turn, so look again until there are no new ones.
+    let mut family = vec![(pid, held.born())];
+    for _ in 0..8 {
+        let mut found = false;
+        for (child, parent) in parents() {
+            let Some(after) = family.iter().find(|(p, _)| *p == parent).map(|(_, born)| *born) else {
+                continue;
+            };
+            if family.iter().any(|(p, _)| *p == child) {
+                continue;
+            }
+            let Ok(one) = hold_one(child) else {
+                continue;
+            };
+            // A number can be used again, so an older process is not its child.
+            let born = one.born();
+            if born < after {
+                one.release();
+                continue;
+            }
+            family.push((child, born));
+            held.started.push(one);
+            found = true;
+        }
+        if !found {
+            break;
+        }
+    }
+    Ok(held)
+}
+
+fn hold_one(pid: u32) -> Result<HeldProcess, GovernorError> {
+    let rights = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: plain call; the handle is closed below or when the value drops.
+    let handle = unsafe { OpenProcess(rights, false, pid) }
+        .map_err(|e| GovernorError::ProcessControl {
+            op: "OpenProcess",
+            pid,
+            msg: format!("{e}"),
+        })?;
+    let held = HeldProcess {
+        pid,
+        handle: handle.0 as isize,
+        started: Vec::new(),
+    };
+    if !try_nt_suspend_process(pid, true) {
+        return Err(GovernorError::ProcessControl {
+            op: "NtSuspendProcess",
+            pid,
+            msg: "refused".to_string(),
+        });
+    }
+    Ok(held)
+}
+
+impl HeldProcess {
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.handle as *mut c_void)
+    }
+
+    /// When it was started, in Windows' own units.
+    fn born(&self) -> u64 {
+        let mut times = [windows::Win32::Foundation::FILETIME::default(); 4];
+        let [born, ended, kernel, user] = &mut times;
+        // SAFETY: the handle carries PROCESS_QUERY_LIMITED_INFORMATION.
+        let _ = unsafe { GetProcessTimes(self.raw(), born, ended, kernel, user) };
+        u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)
+    }
+
+    /// Let the program run on this machine.
+    pub fn release(&self) {
+        for child in &self.started {
+            child.release();
+        }
+        let _ = try_nt_suspend_process(self.pid, false);
+    }
+
+    /// End the program with the exit code its work produced elsewhere.
+    pub fn end(&self, code: u32) {
+        for child in &self.started {
+            child.end(code);
+        }
+        // SAFETY: the handle carries PROCESS_TERMINATE and lives as long as `self`.
+        let _ = unsafe { TerminateProcess(self.raw(), code) };
+    }
+
+    /// Block until the program is gone.
+    pub fn wait(&self) {
+        // SAFETY: the handle carries PROCESS_SYNCHRONIZE and lives as long as `self`.
+        let _ = unsafe { WaitForSingleObject(self.raw(), INFINITE) };
+    }
+}
+
+impl Drop for HeldProcess {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and closed once.
+        let _ = unsafe { CloseHandle(self.raw()) };
+    }
+}
 
 /// Maximum allowed freeze duration before automatic dead-man thaw (2 seconds per §6.6).
 pub const DEADMAN_MAX: Duration = Duration::from_secs(2);
@@ -972,6 +1117,27 @@ mod tests {
             .args(["/C", "ping -n 10 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn cmd child")
+    }
+
+    #[test]
+    fn what_a_held_program_started_is_held_and_ended_with_it() {
+        let mut child = spawn_sleep_child();
+        let started = |parent: u32| {
+            for _ in 0..50 {
+                if let Some((pid, _)) = parents().into_iter().find(|(_, p)| *p == parent) {
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("it started nothing");
+        };
+        let inner = started(child.id());
+        let held = hold_process(child.id()).expect("hold");
+        assert_eq!(held.started.iter().map(|h| h.pid).collect::<Vec<_>>(), [inner]);
+        held.end(7);
+        assert_eq!(child.wait().expect("wait").code(), Some(7));
+        held.started[0].wait();
+        assert!(!parents().iter().any(|(pid, _)| *pid == inner));
     }
 
     #[test]

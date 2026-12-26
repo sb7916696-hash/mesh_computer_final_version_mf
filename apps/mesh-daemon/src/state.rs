@@ -6,7 +6,7 @@
 //! real registrations, tasks are real rows in SQLite, and scheduling decisions
 //! use the pure algorithm crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -312,6 +312,16 @@ pub struct TaskEntry {
     pub output_paths: Vec<String>,
 }
 
+/// The task list is readable by the whole room; the token that opens the
+/// owner's files is only for the device running the job.
+fn without_token(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(guest) = payload.get_mut("guest").and_then(Value::as_object_mut) {
+        guest.remove("token");
+    }
+    payload
+}
+
 impl TaskEntry {
     fn view(&self) -> TaskView {
         TaskView {
@@ -332,7 +342,7 @@ impl TaskEntry {
             submitted_by: self.submitter_node_id.clone(),
             submitted_by_name: self.submitter_node_name.clone(),
             estimated_ms: self.estimated_ms,
-            payload: self.payload.clone(),
+            payload: without_token(&self.payload),
             result: self.result.clone(),
             error: self.error.clone(),
             attempts: self.attempts,
@@ -419,6 +429,9 @@ pub struct RegisterNodeRequest {
     pub capabilities: Option<NodeCapabilities>,
     #[serde(default)]
     pub public_key: Option<String>,
+    /// New each time Mesh starts there. Older versions do not send it.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -584,6 +597,8 @@ pub struct AppState {
     /// When each device joined the current room. A device sees only tasks
     /// created at or after its own join time.
     pub joined_at: RwLock<HashMap<String, i64>>,
+    /// The last known start of Mesh on each device.
+    sessions: Mutex<HashMap<String, String>>,
     /// Games that can be streamed from this host, plus the live session.
     pub stream: crate::stream::StreamManager,
 }
@@ -772,6 +787,7 @@ impl AppState {
             dissolved_at_ms: std::sync::atomic::AtomicI64::new(dissolved_at_ms),
             ledger_epoch_ms: std::sync::atomic::AtomicI64::new(ledger_epoch_ms),
             joined_at: RwLock::new(joined_at),
+            sessions: Mutex::default(),
             stream: crate::stream::StreamManager::new_with_autoscan(&stream_data_dir),
         });
 
@@ -1014,6 +1030,13 @@ impl AppState {
 
         persist_node(&self.store.lock().unwrap(), &cluster_id, &entry)?;
         self.nodes.write().unwrap().insert(node_id.clone(), entry);
+        // Mesh was started again there, so what it was running is gone.
+        if let Some(session) = req.session.clone() {
+            let before = self.sessions.lock().unwrap().insert(node_id.clone(), session.clone());
+            if before.is_some_and(|before| before != session) {
+                self.fail_abandoned(Some(&node_id));
+            }
+        }
         self.refresh_cluster_counts();
 
         tracing::info!(node = %node_id, name = %req.display_name, "node registered");
@@ -1108,6 +1131,7 @@ impl AppState {
         if removed {
             self.refresh_cluster_counts();
             tracing::info!(node = %node_id, "node removed from coordinator");
+            self.fail_abandoned(Some(node_id));
         }
         removed
     }
@@ -1489,6 +1513,9 @@ impl AppState {
             candidates.retain(|c| self.node_is_on_this_host(&c.node_id.0));
         }
         let route = crate::router::route_job(&task.workload_type, &task.payload);
+        if let Some(node) = task.payload["node"].as_str() {
+            candidates.retain(|c| c.node_id.0 == node);
+        }
         let had_workers = !candidates.is_empty();
         candidates.retain(|c| crate::router::device_has_tool(&c.capabilities.runtimes, &route));
         if candidates.is_empty() {
@@ -1736,6 +1763,45 @@ impl AppState {
             );
         }
         requeued.len()
+    }
+
+    /// End the running tasks of a device that has gone: `left`, or any that is
+    /// removed or offline. Nobody else would ever report them, and the program
+    /// they were moved from waits for the answer.
+    pub fn fail_abandoned(&self, left: Option<&str>) -> usize {
+        let present: HashSet<String> = self
+            .nodes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|n| n.status != "offline")
+            .map(|n| n.node_id.clone())
+            .chain([self.local_node_id.clone()])
+            .collect();
+        let abandoned: Vec<(String, String)> = self
+            .tasks
+            .read()
+            .unwrap()
+            .values()
+            .filter(|t| t.state == "RUNNING")
+            .filter_map(|t| Some((t.task_id.clone(), t.assigned_node_id.clone()?)))
+            .filter(|(_, node)| left == Some(node.as_str()) || !present.contains(node))
+            .collect();
+        abandoned
+            .into_iter()
+            .filter(|(task_id, node_id)| {
+                tracing::warn!(task = %task_id, node = %node_id, "the device running this task is gone");
+                self.complete_task(CompleteTaskRequest {
+                    node_id: node_id.clone(),
+                    task_id: task_id.clone(),
+                    success: false,
+                    result: None,
+                    error: Some(mesh_types::DEVICE_LEFT.into()),
+                    duration_ms: None,
+                    fencing_token: None,
+                })
+            })
+            .count()
     }
 
     /// Try to place every pending task. Called periodically.
@@ -2550,6 +2616,7 @@ impl AppState {
         }
 
         let resp = self.register_node(RegisterNodeRequest {
+            session: None,
             node_id: req.node_id.filter(|s| !s.trim().is_empty()),
             display_name: device_name.to_string(),
             role: Some("WORKER".into()),
@@ -3319,6 +3386,7 @@ mod tests {
         let s = state();
         let joined = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: Some("node-worker".into()),
                 display_name: "worker".into(),
                 role: Some("WORKER".into()),
@@ -3335,6 +3403,7 @@ mod tests {
 
         // The dropped worker's retry cannot rebuild it.
         let retry = s.register_node(RegisterNodeRequest {
+            session: None,
             node_id: Some("node-worker".into()),
             display_name: "worker".into(),
             role: Some("WORKER".into()),
@@ -3560,6 +3629,7 @@ mod tests {
         let s = state();
         let resp = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "worker-a".into(),
                 role: Some("WORKER".into()),
@@ -3927,6 +3997,56 @@ mod tests {
         assert_eq!(s.get_task(&resp.task_id).unwrap().state, "COMPLETED");
     }
 
+    /// The program the work came from is paused until it hears something.
+    #[test]
+    fn running_work_ends_when_its_device_leaves() {
+        let s = state();
+        let join = |session: &str| {
+            s.register_node(RegisterNodeRequest {
+                session: Some(session.into()),
+                node_id: Some("node-helper".into()),
+                display_name: "helper".into(),
+                role: Some("HYBRID".into()),
+                capabilities: None,
+                public_key: None,
+            })
+            .unwrap();
+        };
+        let run = |name: &str| {
+            let id = s.submit_task(submit(name)).unwrap().task_id;
+            let mut tasks = s.tasks.write().unwrap();
+            let task = tasks.get_mut(&id).unwrap();
+            task.state = "RUNNING".into();
+            task.assigned_node_id = Some("node-helper".into());
+            id
+        };
+        let ended = |id: &str| {
+            let task = s.get_task(id).unwrap();
+            task.state == "FAILED" && task.error.as_deref() == Some(mesh_types::DEVICE_LEFT)
+        };
+        join("one");
+        let quit = run("quit");
+        assert_eq!(s.fail_abandoned(None), 0, "it is still there");
+        s.remove_node("node-helper");
+        assert!(ended(&quit));
+
+        join("one");
+        let restart = run("restart");
+        join("one");
+        assert!(!ended(&restart), "it only joined again after Wi-Fi came back");
+        join("two");
+        assert!(ended(&restart));
+
+        let crash = run("crash");
+        s.nodes.write().unwrap().get_mut("node-helper").unwrap().last_seen_ms -= 50_000;
+        s.reap_nodes(25_000, 75_000);
+        assert_eq!(s.fail_abandoned(None), 0, "Wi-Fi may come back");
+        s.nodes.write().unwrap().get_mut("node-helper").unwrap().last_seen_ms -= 50_000;
+        s.reap_nodes(25_000, 75_000);
+        assert_eq!(s.fail_abandoned(None), 1);
+        assert!(ended(&crash));
+    }
+
     #[test]
     fn completion_from_a_non_owner_is_refused() {
         let s = state();
@@ -3974,6 +4094,7 @@ mod tests {
         .unwrap();
         let worker = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "remote".into(),
                 role: Some("WORKER".into()),
@@ -4237,6 +4358,7 @@ mod tests {
             .unwrap();
             let worker = s
                 .register_node(RegisterNodeRequest {
+                    session: None,
                     node_id: None,
                     display_name: "origin-rig".into(),
                     role: Some("WORKER".into()),
@@ -4358,6 +4480,7 @@ mod tests {
 
         let worker = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "late-joiner".into(),
                 role: Some("WORKER".into()),
@@ -4401,6 +4524,7 @@ mod tests {
         let s = state();
         let first = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "reconnecting".into(),
                 role: Some("WORKER".into()),
@@ -4413,6 +4537,7 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(5));
         s.register_node(RegisterNodeRequest {
+            session: None,
             node_id: Some(first.clone()),
             display_name: "reconnecting".into(),
             role: Some("WORKER".into()),

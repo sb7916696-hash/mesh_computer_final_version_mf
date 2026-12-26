@@ -122,6 +122,11 @@ pub fn route_job(workload: &str, payload: &Value) -> Route {
             .and_then(known_tool)
             .or_else(|| text("command").and_then(|c| c.split_whitespace().next().and_then(known_tool)))
     };
+    // The program comes from the owner's disk, so only the ability to show
+    // that disk is needed here, not the program.
+    if payload.get("guest").is_some() {
+        return Route { kind: JobKind::Batch, needs_tool: Some("guest") };
+    }
     let (kind, needs_tool) = match workload.to_ascii_lowercase().as_str() {
         "llm" | "distributed_llm" | "distributed-llm" | "model_serving" => (JobKind::Model, None),
         "spark" => (JobKind::Framework, Some("spark-submit")),
@@ -138,6 +143,10 @@ pub fn route_job(workload: &str, payload: &Value) -> Route {
     Route { kind, needs_tool }
 }
 
+/// Reported by a device that is online but not taking work now, for example
+/// because its battery is low. Without it, a job given to it waits for ever.
+pub const RESTING: &str = "resting";
+
 /// The runtime label a device reports for each installed tool.
 pub fn tool_label(tool: &str) -> String {
     format!("tool:{tool}")
@@ -148,6 +157,9 @@ pub fn tool_label(tool: &str) -> String {
 /// A device that reports no tool labels at all runs an older build, so nothing
 /// is known about it and it is not excluded.
 pub fn device_has_tool(runtimes: &[String], route: &Route) -> bool {
+    if runtimes.iter().any(|r| r == RESTING) {
+        return false;
+    }
     let Some(tool) = route.needs_tool else {
         return true;
     };
@@ -190,8 +202,13 @@ pub fn installed_tool_labels() -> &'static [String] {
     FOUND.get_or_init(|| {
         TOOLS
             .iter()
+            .copied()
             .filter(|tool| find_tool(tool))
-            .map(|tool| tool_label(tool))
+            // Not a tool on disk: the ability to run other laptops' programs.
+            .chain(mesh_guest::available().then_some("guest"))
+            // Up to 2.12, two of one laptop's jobs at a time took each other's drive.
+            .chain(mesh_guest::available().then_some("guest-many"))
+            .map(tool_label)
             .collect()
     })
 }
@@ -210,6 +227,8 @@ mod tests {
         assert_eq!(route_job("distributed_llm", &json!({})).kind, JobKind::Model);
         assert_eq!(route_job("spark", &json!({})).needs_tool, Some("spark-submit"));
         assert_eq!(route_job("native", &json!({"program": "cmd"})).needs_tool, None);
+        let guest = json!({"program": "blender.exe", "guest": {}});
+        assert_eq!(route_job("native", &guest).needs_tool, Some("guest"));
     }
 
     #[test]
@@ -226,6 +245,9 @@ mod tests {
         assert!(device_has_tool(&labels(&["native", "tool:ffmpeg"]), &route));
         assert!(!device_has_tool(&labels(&["native", "tool:python"]), &route));
         assert!(device_has_tool(&[], &route));
+        assert!(!device_has_tool(&labels(&["native", "tool:ffmpeg", RESTING]), &route));
+        let any = route_job("native", &json!({"program": "cmd"}));
+        assert!(!device_has_tool(&labels(&["native", RESTING]), &any));
         // An older build says nothing about tools.
         assert!(device_has_tool(&labels(&["native"]), &route));
     }

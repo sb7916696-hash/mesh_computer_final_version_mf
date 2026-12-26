@@ -42,7 +42,7 @@ pub const DEFAULT_RESERVE_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_RESERVE_VRAM_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_ACCEPT_REMOTE_WORK: bool = true;
 pub const DEFAULT_ALLOW_ON_BATTERY: bool = true;
-pub const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 2;
+pub const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 4;
 
 fn default_true_bool() -> bool {
     true
@@ -497,6 +497,30 @@ fn write_agent_json_settings(data_dir: &Path, settings: &Settings, override_name
     }
 }
 
+/// Stop this laptop's agent, so that it takes and moves no more work. Programs
+/// running here for another laptop end with it. The agent's own tree is left
+/// alone: a program of this laptop's that is paused for a move carries on when
+/// the agent goes, but only if the helper holding it survives.
+fn stop_local_agent() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for args in [
+            &["/F", "/IM", "mesh-guest.exe", "/T"][..],
+            &["/F", "/IM", "mesh-agent.exe"][..],
+        ] {
+            let _ = std::process::Command::new("taskkill.exe")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill").args(["-f", "mesh-agent"]).output();
+    }
+}
+
 async fn restart_local_agent(settings: &Settings) {
     let data_dir = resolve_data_dir(settings);
     write_agent_json_settings(&data_dir, settings, None);
@@ -510,18 +534,7 @@ async fn restart_local_agent(settings: &Settings) {
         return;
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill.exe")
-            .args(["/F", "/IM", "mesh-agent.exe", "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("pkill").args(["-f", "mesh-agent"]).output();
-    }
+    stop_local_agent();
 
     tokio::time::sleep(Duration::from_millis(350)).await;
 
@@ -541,6 +554,7 @@ async fn restart_local_agent(settings: &Settings) {
         cmd.arg("--allow-on-battery");
     }
     cmd.current_dir(&exe_dir);
+    attach_service_log(&mut cmd, &data_dir.join("agent.log"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -663,15 +677,23 @@ async fn agent_remote(state: State<'_, DesktopState>, request: Option<Value>) ->
     Ok(agent_call(&state, "/v1/remote", request).await)
 }
 
+/// `action` is `stop`, or `window` to show the program's window again.
 #[tauri::command]
-async fn agent_remote_stop(state: State<'_, DesktopState>, id: String) -> Result<Reply, String> {
+async fn agent_remote_do(state: State<'_, DesktopState>, id: String, action: String) -> Result<Reply, String> {
     let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    Ok(agent_call(&state, &format!("/v1/remote/{safe}/stop"), Some(json!({}))).await)
+    let action = if action == "window" { "window" } else { "stop" };
+    Ok(agent_call(&state, &format!("/v1/remote/{safe}/{action}"), Some(json!({}))).await)
 }
 
 #[tauri::command]
 async fn agent_llama_split(state: State<'_, DesktopState>, on: Option<bool>) -> Result<Reply, String> {
     Ok(agent_call(&state, "/v1/llama-split", on.map(|on| json!({ "on": on }))).await)
+}
+
+/// What may be moved: read it, or set both switches.
+#[tauri::command]
+async fn agent_moving(state: State<'_, DesktopState>, wish: Option<Value>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/moving", wish).await)
 }
 
 #[tauri::command]
@@ -2134,6 +2156,10 @@ pub async fn quit_application(_app: &tauri::AppHandle, state: &DesktopState) {
             .await;
         }
     }
+
+    // Quit means quit: without this the agent stays online and this laptop
+    // goes on running other laptops' programs.
+    stop_local_agent();
 }
 
 pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
@@ -2799,12 +2825,13 @@ pub fn run() {
             agent_policy_set,
             agent_apps,
             agent_llama_split,
+            agent_moving,
             agent_dry_run,
             blocked_devices,
             launch_managed,
             set_launch_managed,
             agent_remote,
-            agent_remote_stop,
+            agent_remote_do,
             agent_app_rule,
             agent_decide,
             agent_decisions,

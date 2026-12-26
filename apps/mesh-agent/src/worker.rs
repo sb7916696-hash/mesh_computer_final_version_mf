@@ -6,6 +6,7 @@
 //! someone else's renders.
 
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use mesh_types::{DonationPolicy, NodeCapabilities};
@@ -61,6 +62,10 @@ pub fn donation_gate(
     Ok(())
 }
 
+/// True while this device is online but not taking work. The coordinator is
+/// told, so that nothing is given to it.
+pub static RESTING: AtomicBool = AtomicBool::new(false);
+
 pub async fn start(
     config: Arc<AgentConfig>,
     identity: Arc<Identity>,
@@ -77,10 +82,14 @@ pub async fn start(
     }
 
     let mut last_reason: Option<String> = None;
+    RESTING.store(true, Ordering::Relaxed);
     loop {
         let snapshot = capabilities.read().await.clone();
         match donation_gate(&config.donation, &snapshot) {
-            Ok(()) => break,
+            Ok(()) => {
+                RESTING.store(false, Ordering::Relaxed);
+                break;
+            }
             Err(reason) => {
                 // This is why a machine that looks online in the dashboard can
                 // accept no work: it is registered, but this gate stops it from
@@ -112,6 +121,7 @@ pub async fn start(
     agent.node_id = Some(identity.node_id.clone());
     agent.heartbeat_ms = HEARTBEAT_MS;
     agent.poll_ms = POLL_MS;
+    agent.max_jobs = config.donation.max_concurrent_tasks as usize;
 
     tracing::info!(
         node = %identity.node_id,

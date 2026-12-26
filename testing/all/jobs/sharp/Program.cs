@@ -1,0 +1,1 @@
+int c=0;System.Threading.Tasks.Parallel.For(2,30000000,n=>{for(int d=2;d*d<=n;d++)if(n%d==0)return;System.Threading.Interlocked.Increment(ref c);});System.Console.WriteLine($"primes {c}");System.Console.WriteLine($"ran on {System.Environment.MachineName}");

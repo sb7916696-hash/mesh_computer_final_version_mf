@@ -3,7 +3,7 @@
 ; Supported OS: Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 (x64)
 
 #define MyAppName "Mesh-Compute"
-#define MyAppVersion "2.8.0"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "Mesh-Compute Project"
 #define MyAppURL "https://github.com/mesh-compute/mesh-compute"
 #define MyAppExeName "mesh-desktop.exe"
@@ -22,7 +22,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir={#SourceDir}\installer\dist
-OutputBaseFilename=MeshComputeSetup-v2.8.0
+OutputBaseFilename=MeshComputeSetup-v{#MyAppVersion}
 SetupIconFile={#SourceDir}\apps\desktop\src-tauri\icons\icon.ico
 Compression=lzma2/fast
 LZMAUseSeparateProcess=no
@@ -43,6 +43,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add Mesh-Compute CLI to System PATH (recommended)"; GroupDescription: "System Integration:"; Flags: checkedonce
+Name: "quietfirewall"; Description: "Stop Windows asking about every program that opens a port. It still blocks them. Applies to all programs on this laptop"; GroupDescription: "System Integration:"; Flags: unchecked
 Name: "virtualdisplay"; Description: "Add a virtual display, so streamed games run off your screen (installs a display driver)"; GroupDescription: "Game streaming:"
 Name: "installmoonlight"; Description: "Install the Moonlight player on this PC (lets this desktop play games from other Mesh-Compute hosts)"; GroupDescription: "Players:"; Flags: checkedonce
 
@@ -52,7 +53,8 @@ Name: "{commonappdata}\MeshCompute"; Permissions: users-full
 Name: "{commonappdata}\MeshCompute\data"; Permissions: users-full
 Name: "{commonappdata}\MeshCompute\logs"; Permissions: users-full
 Name: "{commonappdata}\MeshCompute\workspaces"; Permissions: users-full
-Name: "{app}\config"; Permissions: users-full
+; Holds scripts that run as administrator, so only administrators may change it.
+Name: "{app}\config"
 Name: "{app}\workloads"; Permissions: users-full
 ; Sunshine writes its own config (credentials, apps.json, sunshine.conf) into
 ; `config` beside its executable. It runs as the logged-in user, not as admin,
@@ -72,6 +74,7 @@ Source: "{#SourceDir}\target\release\mesh-daemon.exe"; DestDir: "{app}"; Flags: 
 Source: "{#SourceDir}\target\release\mesh-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\target\release\mesh.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\target\release\mesh-launch.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\target\release\mesh-guest.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Redistributable WebView2 Runtime Bootstrapper (Available for Windows 7 / 8 if needed)
 Source: "{#SourceDir}\installer\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{app}\redist"; DestName: "WebView2Setup.exe"; Flags: ignoreversion
@@ -106,6 +109,12 @@ Source: "{#SourceDir}\installer\redist\android\*"; DestDir: "{app}\mobile"; Flag
 ; the Players task above.
 Source: "{#SourceDir}\installer\redist\windows\MoonlightSetup-6.2.0.exe"; DestDir: "{app}\redist"; DestName: "MoonlightSetup.exe"; Flags: ignoreversion
 
+; Licences of the programs included here
+Source: "{#SourceDir}\installer\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+
+; Shares one Python job between the laptops
+Source: "{#SourceDir}\python\mesh.py"; DestDir: "{app}\python"; Flags: ignoreversion
+
 ; Workloads and Test Suite
 Source: "{#SourceDir}\workloads\*"; DestDir: "{app}\workloads"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -135,6 +144,10 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mesh-de
     ValueType: string; ValueName: ""; ValueData: "{app}\mesh-desktop.exe"; Flags: uninsdeletekey
 
 [Run]
+; Older versions let everyone change this folder. Before anything in it is run.
+Filename: "{sys}\icacls.exe"; Parameters: """{app}\config"" /reset /T /C /Q"; Flags: runhidden waituntilterminated
+; Lets this laptop run other laptops' programs. Built into Windows; left on at uninstall because other apps may use it.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart"""; StatusMsg: "Switching on Windows Projected File System..."; Flags: runhidden waituntilterminated
 ; Install the WebView2 runtime if the machine does not already have it. Without
 ; it, mesh-desktop starts but renders a blank window. This must run before the
 ; app launch below, and it is skipped when the runtime is already present.
@@ -148,7 +161,7 @@ Filename: "{app}\redist\WebView2Setup.exe"; Parameters: "/silent /install"; \
 ; sunshine.exe), and the app/llama.cpp binaries. Doing it here means the first
 ; launch from the Start menu is already reachable; the app re-checks at start-up
 ; and re-asks if anything is missing.
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"""; StatusMsg: "Configuring Windows Firewall rules, LAN discovery ports, and app permissions..."; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\config\register-permissions.ps1"" -InstallDir ""{app}"" -Questions {code:Questions}"; StatusMsg: "Configuring Windows Firewall rules, LAN discovery ports, and app permissions..."; Flags: runhidden waituntilterminated
 ; The virtual display: the driver needs admin, its layout belongs to the user.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\config\virtual-display.ps1"" -Action install -InstallDir ""{app}"""; StatusMsg: "Installing the virtual display driver..."; Flags: runhidden waituntilterminated; Tasks: virtualdisplay
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\config\virtual-display.ps1"" -Action configure -InstallDir ""{app}"""; StatusMsg: "Placing the virtual display..."; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: virtualdisplay
@@ -242,6 +255,11 @@ begin
   end;
 end;
 
+function Questions(Param: String): String;
+begin
+  if WizardIsTaskSelected('quietfirewall') then Result := 'off' else Result := 'on';
+end;
+
 // Clean up background daemon/agent processes, firewall rules and Mesh's own IFEO
 // entries on uninstall.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -252,11 +270,12 @@ begin
     Exec('taskkill.exe', '/F /IM mesh-daemon.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/F /IM mesh-agent.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/F /IM mesh-launch.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/F /IM mesh-guest.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/F /IM mesh-desktop.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // Stop only the Sunshine copy this installer placed. A Sunshine the user
     // installed elsewhere (or is running by hand) is not ours to kill.
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Get-Process sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + ExpandConstant('{app}') + '\sunshine\sunshine.exe'' } | Stop-Process -Force"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{app}\config\register-permissions.ps1') + '" -Uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ExpandConstant('{app}\config\register-permissions.ps1') + '" -Uninstall -InstallDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\config\virtual-display.ps1') + '" -Action remove -InstallDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RemoveManagedIfeoKeys;
   end;

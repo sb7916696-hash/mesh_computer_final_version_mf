@@ -291,7 +291,8 @@ export default function App() {
     !isWorkerRole
   // Workers see work, not host configuration. Settings is the host's
   // console: ports, data directory, reset. A worker only needs to leave.
-  const navItems = isAdmin && api.isDesktop ? NAV : NAV.filter((item) => item.to !== '/settings')
+  // Each laptop's own settings: what it may send, and what it keeps for itself.
+  const navItems = api.isDesktop ? NAV : NAV.filter((item) => item.to !== '/settings')
   const streamLiveSession = streamSummary.data?.session ?? null
   const streamIsLive =
     streamLiveSession?.state === 'active' || streamLiveSession?.state === 'game_only'
@@ -406,14 +407,11 @@ export default function App() {
       className="relative flex h-full w-full overflow-hidden"
       style={{ background: 'var(--canvas)', color: 'var(--ink)' }}
     >
-      <aside
-        className="hidden h-full w-[218px] shrink-0 flex-col border-r md:flex"
-        style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
-      >
-        <div className="flex items-center gap-2 px-4 pb-3 pt-4">
-          <Logo className="h-7 w-7" />
+      <aside className="sidebar hidden h-full w-[232px] shrink-0 flex-col md:flex">
+        <div className="flex items-center gap-2.5 px-4 pb-4 pt-5">
+          <Logo className="h-8 w-8" />
           <div className="min-w-0">
-            <p className="text-[13px] font-semibold leading-none">Mesh-Compute</p>
+            <p className="text-[14px] font-semibold leading-none">Mesh-Compute</p>
             <p className="mt-1 text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
               {isAdmin ? 'Host console' : 'Worker console'}
             </p>
@@ -421,7 +419,10 @@ export default function App() {
         </div>
 
         {/* Room identity. Deliberately plain: name, role, counts, join code. */}
-        <div className="mx-3 rounded-md border px-3 py-2.5" style={{ borderColor: 'var(--line)' }}>
+        <div
+          className="mx-3 rounded-xl border px-3 py-3"
+          style={{ borderColor: 'var(--line)', background: 'var(--hover)' }}
+        >
           <div className="flex items-start justify-between gap-2">
             <p className="min-w-0 truncate text-[12.5px] font-semibold" title={roomName}>
               {roomName}
@@ -467,7 +468,7 @@ export default function App() {
           )}
         </div>
 
-        <nav className="mt-3 space-y-0.5 px-3">
+        <nav className="mt-4 space-y-1 px-3">
           {navItems.map((item) => {
             const showStreamBadge = item.to === '/stream' && (streamIsLive || streamGameCount > 0)
             return (
@@ -525,11 +526,11 @@ export default function App() {
 
       <div className="flex h-full min-w-0 flex-1 flex-col">
         <header
-          className="flex h-[52px] shrink-0 items-center gap-2 border-b px-3 md:gap-3 md:px-5"
+          className="flex h-[60px] shrink-0 items-center gap-2 border-b px-3 md:gap-3 md:px-6"
           style={{ background: 'var(--surface)', borderColor: 'var(--line)' }}
         >
           <div className="min-w-0">
-            <h1 className="text-[13.5px] font-semibold leading-none tracking-tight">{title}</h1>
+            <h1 className="text-[17px] font-semibold leading-none tracking-tight">{title}</h1>
             <p className="mt-1 truncate text-[10.5px]" style={{ color: 'var(--ink-3)' }}>
               {roomName}
               {cluster.data?.cluster_id ? (
@@ -708,7 +709,7 @@ export default function App() {
           </Notice>
         )}
 
-        <main ref={scroller} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-20 md:px-5 md:pb-4">
+        <main ref={scroller} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-20 md:px-6 md:py-5">
           <Routes>
             <Route path="/" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
             <Route path="/overview" element={<OverviewView nodeId={agentNodeId} isAdmin={isAdmin} />} />
@@ -718,7 +719,7 @@ export default function App() {
             <Route
               path="/settings"
               element={
-                !isAdmin ? (
+                !api.isDesktop ? (
                   <Navigate to="/" replace />
                 ) : (
                 <SettingsView

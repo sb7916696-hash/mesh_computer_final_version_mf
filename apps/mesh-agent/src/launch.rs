@@ -17,7 +17,7 @@ use mesh_algorithms::offload_plan::{self, Device, Limits, Profile, Target};
 
 use crate::app_rules::AppRule;
 use crate::control::{evaluate_decision, ControlState};
-use crate::{auto_offload, offload};
+use crate::{auto_offload, guest, offload};
 
 pub const PIPE: &str = r"\\.\pipe\mesh-agent";
 /// Exit code meaning "no device could take it, run it here after all".
@@ -83,7 +83,7 @@ async fn answer(state: ControlState, mut pipe: tokio::net::windows::named_pipe::
     let Ok(request) = receive(&mut pipe).await else {
         return;
     };
-    let Some(job) = plan(&state, &request).await else {
+    let Some((job, mut live)) = plan(&state, &request).await else {
         let _ = send(&mut pipe, &decision("local")).await;
         // Keep the pipe until the shim has read the answer.
         let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read_u8()).await;
@@ -100,11 +100,66 @@ async fn answer(state: ControlState, mut pipe: tokio::net::windows::named_pipe::
     }
     let (tx, mut rx) = mpsc::channel::<axum::body::Bytes>(32);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let (_cancel, cancel_rx) = watch::channel(false);
+    let (cancel, cancel_rx) = watch::channel(false);
+    let (mut from_shim, mut pipe) = tokio::io::split(pipe);
+    // The shim's end closes when the user presses Ctrl+C
+    // or shuts the terminal, and then the job must stop on the peer too.
+    let asking = std::sync::Arc::<std::sync::Mutex<Option<mpsc::Sender<axum::body::Bytes>>>>::default();
+    let answers = asking.clone();
+    let watch_shim = tokio::spawn(async move {
+        // Only what was typed, when the program asked for it.
+        while let Ok(typed) = receive(&mut from_shim).await {
+            let to = answers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let (Some(to), Ok(bytes)) = (to, serde_json::from_value::<Vec<u8>>(typed)) {
+                let _ = to.send(bytes.into()).await;
+            }
+        }
+        let _ = cancel.send(true);
+        // `offload` treats a dropped sender as a cancel as well, so hold it.
+        std::future::pending::<()>().await;
+    });
     let sent = job.cwd.join(OUTSIDE);
-    let report = offload::execute(job, tx, cancel_rx, state.runtime.outbox()).await;
+    let was_live = live.is_some();
+    let mut printed = false;
+    let name = job.plan.submit.name.clone();
+    let running = tokio::spawn(offload::execute(job, tx, cancel_rx, state.runtime.outbox()));
+    // Closes when the job ends, because the job holds the other half.
+    while let Some(output) = match &mut live {
+        Some(live) => live.recv().await,
+        None => None,
+    } {
+        let (kind, bytes) = match output {
+            mesh_guest::owner::Output::Out(bytes) => ("stdout", bytes),
+            mesh_guest::owner::Output::Err(bytes) => ("stderr", bytes),
+            mesh_guest::owner::Output::Window(url) => {
+                guest::open_window(&url);
+                continue;
+            }
+            mesh_guest::owner::Output::Ask(answer) => {
+                *asking.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+                printed = true;
+                if send(&mut pipe, &json!({ "type": "ask" })).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            // Decided before it started, so there is no paused original.
+            mesh_guest::owner::Output::PortTaken => continue,
+        };
+        printed = true;
+        if send(&mut pipe, &json!({ "type": kind, "data": &bytes[..] })).await.is_err() {
+            break;
+        }
+    }
+    let Ok(mut report) = running.await else {
+        return;
+    };
     let _ = std::fs::remove_dir_all(sent);
     let _ = drain.await;
+    if was_live {
+        // Already shown as it happened.
+        (report.stdout, report.stderr) = (None, None);
+    }
     for (kind, text) in [("stdout", &report.stdout), ("stderr", &report.stderr)] {
         for chunk in text.as_deref().unwrap_or_default().as_bytes().chunks(32 * 1024) {
             let _ = send(&mut pipe, &json!({ "type": kind, "data": chunk })).await;
@@ -112,18 +167,53 @@ async fn answer(state: ControlState, mut pipe: tokio::net::windows::named_pipe::
     }
     let never_ran = !report.succeeded()
         && (report.device.is_none()
-            || report.stderr.as_deref().is_some_and(|e| e.contains("cannot start")));
-    let code = match (report.succeeded(), never_ran) {
+            || [&report.stderr, &report.error]
+                .into_iter()
+                .flatten()
+                .any(|e| e.contains("cannot start") || e.contains("cannot reach the laptop")));
+    if report.device.is_some() && report.state != "cancelled" {
+        let seconds = report.latency_ms as f64 / 1000.0;
+        state.apps.moved(&name, !never_ran, seconds, chrono::Utc::now().timestamp_millis());
+    }
+    let code = match (report.succeeded(), never_ran && !printed) {
         (true, _) => 0,
         (_, true) => RUN_LOCAL,
-        _ => 1,
+        _ => report.exit_code.filter(|c| *c != 0).unwrap_or(1),
     };
     let _ = send(&mut pipe, &json!({ "type": "exit", "code": code })).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), pipe.read_u8()).await;
+    // Give the shim a moment to read the last words before the pipe closes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    watch_shim.abort();
+}
+
+/// An AI assistant's own commands stay with its session, and a helper that
+/// Mesh, an editor or a browser started for itself (the screen capture is an
+/// FFmpeg) stays with the program that started it. Returns that, and whether a
+/// person started this one.
+fn origin(request: &Value) -> (bool, bool) {
+    let Some(pid) = request["launcher_pid"].as_u64() else {
+        return (false, false);
+    };
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::new()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_exe(sysinfo::UpdateKind::Always),
+    );
+    let pid = sysinfo::Pid::from_u32(pid as u32);
+    let started_by = sys.process(pid).and_then(|p| p.parent()).and_then(|p| sys.process(p));
+    let stays = auto_offload::under_an_ai_tool(&sys, pid)
+        || started_by.is_some_and(|p| auto_offload::is_protected_parent(&p.name().to_string_lossy()));
+    (stays, crate::moving::by_person(&sys, pid))
 }
 
 /// The offload to run, or `None` to run the program here.
-async fn plan(state: &ControlState, request: &Value) -> Option<offload::OffloadJob> {
+async fn plan(
+    state: &ControlState,
+    request: &Value,
+) -> Option<(offload::OffloadJob, Option<mpsc::Receiver<mesh_guest::owner::Output>>)> {
     let exe = PathBuf::from(request["exe_path"].as_str()?);
     let exe_name = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
     let cwd = PathBuf::from(request["cwd"].as_str()?);
@@ -136,28 +226,48 @@ async fn plan(state: &ControlState, request: &Value) -> Option<offload::OffloadJ
     );
     let rule = state.apps.rule(&exe_name);
     let coordinator = state.coordinator.clone()?;
+    let (belongs_to_another, by_hand) = origin(request);
+    let wish = crate::moving::Moving::load(&state.config.data_dir);
+    let broad = wish.everything && by_hand && crate::moving::anything(&exe, &command[1..]);
+    let chosen = matches!(rule, AppRule::Allow | AppRule::Always);
     if rule == AppRule::Never
+        || request["env"].get(mesh_guest::GUEST_MARK).is_some()
         || !state.config.auto_offload.enabled
         || state.runtime.safety_state().observe_only
         || !state.runtime.registered()
-        || auto_offload::is_internal_runtime_context(&command, Some(Path::new(&cwd)))
+        || (!broad && auto_offload::is_internal_runtime_context(&command, Some(Path::new(&cwd))))
+        || auto_offload::is_packaged(&exe)
+        || belongs_to_another
+        || auto_offload::shares_itself(&command[1..], Some(&cwd))
     {
         return None;
     }
+    // A graphics card another laptop has decides it, however idle this one is.
+    let needs_gpu = auto_offload::wants_gpu(&exe_name, &command[1..], Some(&cwd))
+        && guest::room(&coordinator).await.gpu;
     let capabilities = state.runtime.capabilities().await;
     let policy = state.policy.read().await.clone();
     let expected = state.apps.expected_memory(&exe_name);
     let available = capabilities.memory.available_bytes;
     // Once a program's cost is known, compare finishing here with finishing
     // on each peer. Until then only an already overloaded laptop moves it.
-    let known = state.apps.get(&exe_name).filter(|a| a.runs > 0);
+    let app = state.apps.get(&exe_name).unwrap_or_default();
+    let now = chrono::Utc::now().timestamp_millis();
+    if !chosen && app.resting(now) {
+        return None;
+    }
+    // Before it starts nothing says how long it will take, so for speed alone
+    // only a program known to be long goes.
+    let eager = rule == AppRule::Always
+        || (wish.when_idle && by_hand && app.runs > 0 && app.worth_it_when_idle() && guest::room(&coordinator).await.free);
+    let known = Some(&app).filter(|a| a.runs > 0);
     let busy = available <= policy.reserve_memory_bytes
         || expected > available.saturating_sub(policy.reserve_memory_bytes)
         || auto_offload::is_cpu_under_pressure(
             capabilities.cpu.utilization_percent,
             policy.reserve_cpu_percent,
         );
-    if let Some(app) = known {
+    if let Some(app) = known.filter(|_| !needs_gpu && !eager) {
         let url = format!("{}/api/v1/nodes", coordinator.base().trim_end_matches('/'));
         let nodes: Value = reqwest::get(url).await.ok()?.json().await.ok()?;
         let here = Device {
@@ -187,32 +297,99 @@ async fn plan(state: &ControlState, request: &Value) -> Option<offload::OffloadJ
         if plan.target == Target::Local {
             return None;
         }
-    } else if !busy {
+    } else if !busy && !needs_gpu && !eager {
         return None;
     }
     if state.config.data_dir.join("dry_run").is_file() {
         tracing::info!(program = %exe_name, "dry run: would have moved this to another device");
         return None;
     }
+    let room = guest::room(&coordinator).await;
+    if !room.any {
+        return None;
+    }
+    let args = command[1..].to_vec();
+    let may_move = auto_offload::is_offload_candidate(&exe_name, &args)
+        || broad
+        || chosen
+        || guest::learned_candidate(&exe, &args, app.runs, app.avg_duration_s);
+    if may_move && room.guest {
+        let env = request["env"].as_object().into_iter().flatten();
+        let started = mesh_guest::Command {
+            exe: exe.to_string_lossy().into(),
+            args,
+            cwd: cwd.to_string_lossy().into(),
+            env: env.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
+            window: !crate::app_rules::is_console_program(&exe),
+            held: 0,
+        };
+        return guest_job(state, coordinator, exe_name, started, expected, needs_gpu).await;
+    }
+    if !crate::app_rules::is_console_program(&exe) {
+        return None;
+    }
     let extra = bring_outside_files(&cwd, &mut command);
     let mut run =
-        auto_offload::run_request(&exe, &command, Some(&cwd), expected, rule == AppRule::Allow)?;
+        auto_offload::run_request(&exe, &command, Some(&cwd), expected, chosen && !auto_offload::talks_to_a_partner(&command[1..]))?;
     run.inputs.extend(extra);
-    let now = chrono::Utc::now().timestamp_millis();
+    run.gpu_required = needs_gpu.then_some(true);
     let id = format!("launch-{}", uuid::Uuid::new_v4().simple());
-    let (prepared, decided, ..) = evaluate_decision(state, &id, &run, now, false).await;
+    let (prepared, mut decided, ..) = evaluate_decision(state, &id, &run, now, false).await;
+    if needs_gpu || eager {
+        decided.outcome = AdmissionOutcome::Offload;
+    }
     if decided.outcome != AdmissionOutcome::Offload {
         return None;
     }
     let plan = offload::prepare(&state.config, &id, &run, &prepared, &decided).ok()?;
-    Some(offload::OffloadJob {
+    let job = offload::OffloadJob {
         coordinator,
         config: state.config.clone(),
         task_id: id,
         cwd,
         plan,
         decision: decided,
-    })
+        guest: None,
+    };
+    Some((job, None))
+}
+
+/// A job for a program that runs from this laptop's disk.
+pub(crate) async fn guest_job(
+    state: &ControlState,
+    coordinator: crate::coordinator::Coordinator,
+    name: String,
+    started: mesh_guest::Command,
+    expected_memory: u64,
+    needs_gpu: bool,
+) -> Option<(offload::OffloadJob, Option<mpsc::Receiver<mesh_guest::owner::Output>>)> {
+    let run = crate::control::RunRequest {
+        gpu_required: needs_gpu.then_some(true),
+        program: name,
+        args: started.args.clone(),
+        cwd: started.cwd.clone(),
+        memory_bytes: Some(expected_memory.max(256 * 1024 * 1024)),
+        cpu_millis: Some(1_000),
+        ..Default::default()
+    };
+    let id = format!("launch-{}", uuid::Uuid::new_v4().simple());
+    let now = chrono::Utc::now().timestamp_millis();
+    let (prepared, mut decided, ..) = evaluate_decision(state, &id, &run, now, false).await;
+    // The caller has already decided to move it, with better knowledge.
+    decided.outcome = AdmissionOutcome::Offload;
+    let cwd = PathBuf::from(&started.cwd);
+    let (lease, output) = guest::admit(&state.identity.node_id, started).await?;
+    let plan = offload::prepare_guest(&run, &prepared, &decided, &lease);
+    let job = offload::OffloadJob {
+        coordinator,
+        config: state.config.clone(),
+        task_id: id,
+        cwd,
+        plan,
+        decision: decided,
+        guest: Some(lease),
+    };
+    Some((job, Some(output)))
 }
 
 fn peers(nodes: &Value, own: &str) -> Vec<Device> {
@@ -257,6 +434,132 @@ fn bring_outside_files(cwd: &Path, command: &mut [String]) -> Vec<String> {
         }
     }
     added
+}
+
+/// The local copy of a moved program, kept suspended by `mesh-launch` until the
+/// result is known. Dropping this lets the program run here, and so does this
+/// process dying, because the helper's pipe closes.
+pub(crate) struct Hold {
+    helper: tokio::process::Child,
+    says: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Hold {
+    pub(crate) async fn take(pid: u32) -> Option<Hold> {
+        use tokio::io::AsyncBufReadExt as _;
+        let path = std::env::current_exe().ok()?.with_file_name("mesh-launch.exe");
+        let mut helper = tokio::process::Command::new(path)
+            .args(["--hold", &pid.to_string()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .creation_flags(0x0000_0008) // no console of its own
+            .spawn()
+            .ok()?;
+        let mut says = tokio::io::BufReader::new(helper.stdout.take()?).lines();
+        let first = tokio::time::timeout(Duration::from_secs(2), says.next_line()).await;
+        matches!(first, Ok(Ok(Some(line))) if line == "held").then_some(Hold { helper, says })
+    }
+
+    /// End the program with the exit code its work produced elsewhere.
+    pub(crate) async fn end(mut self, code: i32) {
+        if let Some(mut stdin) = self.helper.stdin.take() {
+            let _ = stdin.write_all(format!("end {}\n", code as u32).as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.helper.wait()).await;
+    }
+}
+
+/// Resolves when a held program is closed or killed by someone else.
+pub(crate) async fn gone(hold: &mut Option<Hold>) {
+    if let Some(hold) = hold {
+        if matches!(hold.says.next_line().await, Ok(Some(line)) if line == "gone") {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Print a moved program's output where it was going to go: the file it was
+/// redirected to, or the terminal it was started from. The program is not
+/// printing there, so `mesh-launch` does it.
+pub(crate) async fn show_in_terminal(
+    terminal: Option<u32>,
+    live: Option<mpsc::Receiver<mesh_guest::owner::Output>>,
+    typed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Some(mut live) = live else {
+        return;
+    };
+    let terminal = terminal.unwrap_or_default();
+    let printer = std::env::current_exe().map(|p| p.with_file_name("mesh-launch.exe"));
+    let mut printer = printer.ok().and_then(|path| {
+        tokio::process::Command::new(path)
+            .args(["--console", &terminal.to_string()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(0x0000_0008) // no console of its own
+            .spawn()
+            .ok()
+    });
+    let spent = typed.clone();
+    // What the person types comes back on the helper's own output.
+    let asking = std::sync::Arc::<std::sync::Mutex<Option<mpsc::Sender<axum::body::Bytes>>>>::default();
+    if let Some(mut from) = printer.as_mut().and_then(|p| p.stdout.take()) {
+        let asking = asking.clone();
+        tokio::spawn(async move {
+            let mut head = [0u8; 5];
+            while from.read_exact(&mut head).await.is_ok() {
+                let mut text = vec![0u8; u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize];
+                if from.read_exact(&mut text).await.is_err() {
+                    break;
+                }
+                if head[0] != 0 {
+                    typed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if head[0] == 2 {
+                    continue; // only a notice, not an answer
+                }
+                let to = asking.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(to) = to {
+                    let _ = to.send(text.into()).await;
+                }
+            }
+        });
+    }
+    // Keep receiving even with nowhere to print, or the program would stall.
+    while let Some(output) = live.recv().await {
+        let (stream, bytes) = match output {
+            mesh_guest::owner::Output::Out(bytes) => (1u8, bytes),
+            mesh_guest::owner::Output::Err(bytes) => (2u8, bytes),
+            mesh_guest::owner::Output::Window(url) => {
+                guest::open_window(&url);
+                continue;
+            }
+            mesh_guest::owner::Output::Ask(answer) => {
+                if printer.is_none() {
+                    let _ = answer.send(Default::default()).await;
+                }
+                *asking.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+                (3u8, Default::default())
+            }
+            mesh_guest::owner::Output::PortTaken => {
+                spent.store(true, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+        };
+        if let Some(stdin) = printer.as_mut().and_then(|p| p.stdin.as_mut()) {
+            let mut head = [stream, 0, 0, 0, 0];
+            head[1..].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            let _ = stdin.write_all(&head).await;
+            let _ = stdin.write_all(&bytes).await;
+        }
+    }
+    if let Some(mut printer) = printer {
+        drop(printer.stdin.take());
+        let _ = tokio::time::timeout(Duration::from_secs(3), printer.wait()).await;
+    }
 }
 
 // --- llama.cpp room split ----------------------------------------------------

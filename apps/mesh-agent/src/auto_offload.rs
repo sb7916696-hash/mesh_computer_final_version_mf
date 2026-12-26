@@ -38,6 +38,9 @@ use crate::control::{
 use crate::offload;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Rounds the processor must be busy for, on average, so that a short burst
+/// moves nothing.
+const LOAD_READINGS: usize = 3;
 /// Minimum resident memory (64 MiB) before a newly launched process is evaluated
 /// for automatic offload/relief, unless system is already under memory pressure.
 const HEAVY_RSS_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,8 +63,6 @@ const SELF_PROTECTED_EXES: &[&str] = &[
     "powershell.exe",
     "pwsh.exe",
     "cmd.exe",
-    "cargo.exe",
-    "rustc.exe",
     "taskkill.exe",
     "tasklist.exe",
     "netsh.exe",
@@ -98,11 +99,234 @@ const SELF_PROTECTED_EXES: &[&str] = &[
     "adb.exe",
     "winget.exe",
     "explorer.exe",
+    // Other shells. Moved, a `cd` to a folder the other laptop lacks fails and
+    // the commands after it run wherever the shell happens to be.
+    "bash.exe",
+    "sh.exe",
+    "zsh.exe",
+    "fish.exe",
+    "nu.exe",
+    "wsl.exe",
+    "opencode.exe",
+    "opencode-cli.exe",
+    "opencode-desktop.exe",
+    "freecode.exe",
+    "agy.exe",
 ];
+
+/// AI coding assistants, by program name without `.exe`.
+const AI_TOOLS: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "opencode-cli",
+    "opencode-desktop",
+    "freecode",
+    "agy",
+    "aider",
+    "gemini",
+    "goose",
+    "cursor",
+    "antigravity",
+    "antigravity ide",
+    "language_server",
+];
+
+/// The same assistants when they run as a script inside `node`.
+const AI_PACKAGES: &[&str] = &["claude-code", r"@openai\codex", "gemini-cli", "opencode-ai"];
+
+fn is_ai_tool(name: &str, args: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    AI_TOOLS.contains(&name)
+        || (name == "node"
+            && args.iter().any(|arg| {
+                let arg = arg.to_ascii_lowercase().replace('/', "\\");
+                AI_PACKAGES.iter().any(|package| arg.contains(package))
+            }))
+}
+
+/// Whether an AI assistant is anywhere above this process. Everything it starts,
+/// a shell and then the script in that shell, belongs to its session: it uses
+/// this laptop's paths and waits for the result here.
+pub(crate) fn under_an_ai_tool(sys: &sysinfo::System, pid: sysinfo::Pid) -> bool {
+    let Some(mut child) = sys.process(pid) else {
+        return false;
+    };
+    // Bounded, so a reused process number cannot make this loop.
+    for _ in 0..16 {
+        let Some(parent) = child.parent().and_then(|p| sys.process(p)) else {
+            return false;
+        };
+        // A parent younger than its child is another program with the old number.
+        if parent.start_time() > child.start_time() {
+            return false;
+        }
+        let args: Vec<String> = parent.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if is_ai_tool(&parent.name().to_string_lossy(), &args) {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Python libraries that do their work on a graphics card when there is one.
+const GPU_LIBRARIES: &[&str] = &[
+    "torch",
+    "tensorflow",
+    "jax",
+    "diffusers",
+    "transformers",
+    "cupy",
+    "ultralytics",
+];
+
+/// Whether what this program starts belongs to it.
+pub(crate) fn is_protected_parent(name: &str) -> bool {
+    PROTECTED_PARENTS.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// Installed as a Windows package, such as the `python` launcher. No other
+/// laptop can start it; the program it starts here is the one to move.
+pub(crate) fn is_packaged(exe: &Path) -> bool {
+    exe.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")
+}
+
+/// Whether this command is the kind that runs far faster on a graphics card.
+pub(crate) fn wants_gpu(exe_name: &str, args: &[String], cwd: Option<&Path>) -> bool {
+    let name = exe_name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let has = |wanted: &[&str]| args.iter().any(|a| wanted.contains(&a.as_str()));
+    match name {
+        "blender" => {
+            has(&["-b", "--background"]) && has(&["-f", "-a", "--render-frame", "--render-anim"])
+        }
+        "ffmpeg" => args.iter().any(|a| a.contains("nvenc") || a.contains("cuda")),
+        "llama-completion" => has(&["-ngl", "--n-gpu-layers", "--gpu-layers"]),
+        "python" | "pythonw" | "python3" => args
+            .iter()
+            .find(|a| a.to_ascii_lowercase().ends_with(".py"))
+            .and_then(|script| {
+                let script = Path::new(script);
+                let path = if script.is_absolute() {
+                    script.to_path_buf()
+                } else {
+                    cwd?.join(script)
+                };
+                std::fs::metadata(&path).ok().filter(|m| m.len() < 1 << 20)?;
+                std::fs::read_to_string(path).ok()
+            })
+            .is_some_and(|text| imports_a_gpu_library(&text)),
+        _ => false,
+    }
+}
+
+/// Whether this is a Python program that shares its own work with the room
+/// (`mesh.py`). Moving it too would only put it further from its pieces.
+pub(crate) fn shares_itself(args: &[String], cwd: Option<&Path>) -> bool {
+    let Some(script) = args.iter().find(|a| a.to_ascii_lowercase().ends_with(".py")) else {
+        return false;
+    };
+    let path = cwd.map_or_else(|| PathBuf::from(script), |cwd| cwd.join(script));
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("mesh.py"))
+        || std::fs::metadata(&path).is_ok_and(|m| m.len() < 1 << 20)
+            && std::fs::read_to_string(path).is_ok_and(|text| imports_any(&text, &["mesh"]))
+}
+
+fn imports_a_gpu_library(script: &str) -> bool {
+    imports_any(script, GPU_LIBRARIES)
+}
+
+fn imports_any(script: &str, wanted: &[&str]) -> bool {
+    script.lines().map(str::trim).any(|line| {
+        let Some(rest) = line.strip_prefix("import ").or_else(|| line.strip_prefix("from ")) else {
+            return false;
+        };
+        let rest = rest.split(" import ").next().unwrap_or(rest);
+        rest.split(',').any(|module| {
+            let root = module.trim().split(['.', ' ']).next().unwrap_or_default();
+            wanted.contains(&root)
+        })
+    })
+}
+
+/// Messages that mean the other device could not run the program at all.
+const MOVE_FAILED: &[&str] = &[
+    "cannot start",
+    "cannot reach the laptop",
+    "No module named",
+    "Cannot find module",
+];
+
+/// Messages that mean the program looked for something on the laptop it was
+/// started on, such as a database, and did not find it on the other one.
+///
+/// General words on purpose: any program in any language may be moved, and
+/// their messages cannot all be known. A wrong guess only runs it once more.
+const NEEDS_THIS_LAPTOP: &[&str] = &[
+    "10061",
+    "econnrefused",
+    "refused",
+    "certificate",
+    "not found",
+    "no such file",
+    "no such module",
+    "no module named",
+    "cannot find",
+    "can't find",
+    "can not find",
+    "could not find",
+    "couldn't find",
+    "could not be found",
+    "cannot open",
+    "could not open",
+    "could not load",
+    "failed to load",
+    "unable to locate",
+    "unable to find",
+    "not recognized",
+    "not installed",
+    "not registered",
+    "does not exist",
+    "doesn't exist",
+    "permission denied",
+    "access is denied",
+    "is missing",
+    "no license",
+    "winerror",
+];
+
+/// A large file did not come over the network in time. What did arrive is
+/// kept over there, so the same command may well work next time.
+const TOO_SLOW: &[&str] = &["winerror 1359", "internal error occurred", "network name is no longer"];
+
+/// How Windows ends a program it could not even start: a missing or wrong DLL.
+const COULD_NOT_LOAD: &[i32] = &[0xC000_0135_u32 as i32, 0xC000_007B_u32 as i32, 0xC000_0142_u32 as i32, 0xC000_0139_u32 as i32];
+
+/// Whether `pid` was started, directly or not, by one of `moved`.
+fn started_by(sys: &System, pid: sysinfo::Pid, moved: &HashSet<u32>) -> bool {
+    let mut at = pid;
+    for _ in 0..16 {
+        let Some(parent) = sys.process(at).and_then(|p| p.parent()) else {
+            return false;
+        };
+        if moved.contains(&parent.as_u32()) {
+            return true;
+        }
+        at = parent;
+    }
+    false
+}
 
 const PROTECTED_PARENTS: &[&str] = &[
     // Already decided at launch; never stopped afterwards.
     "mesh-launch.exe",
+    // Helpers Mesh started for itself, such as the screen capture.
+    "mesh-agent.exe",
+    "mesh-daemon.exe",
+    "mesh-guest.exe",
+    "mesh-desktop.exe",
     "antigravity.exe",
     "language_server.exe",
     "code.exe",
@@ -181,6 +405,11 @@ pub fn talks_to_a_partner(args: &[String]) -> bool {
     })
 }
 
+/// As above, but a server counts as movable: its port is opened here too.
+pub(crate) fn holds_a_pipe(args: &[String]) -> bool {
+    args.iter().map(|a| a.to_ascii_lowercase()).any(|a| a == "--stdio" || a.contains("stream-json") || a.contains("mcp"))
+}
+
 /// Returns `true` if `exe_name` is a protected/host/IDE/OS utility process
 /// that the background watcher must never freeze or terminate.
 pub fn is_protected_host_exe(exe_name: &str) -> bool {
@@ -234,7 +463,8 @@ pub fn extract_restartable_run_request(
     run_request(exe_path, cmd_args, cwd, rss_bytes, false)
 }
 
-/// As above; `allowed` means the user has said this program may be moved.
+/// As above; `allowed` means the caller found that this program may be moved,
+/// though it is not one of the known kinds.
 pub(crate) fn run_request(
     exe_path: &Path,
     cmd_args: &[String],
@@ -274,10 +504,7 @@ pub(crate) fn run_request(
         Vec::new()
     };
 
-    // "Allow" widens the list to any command-line program, but never to one
-    // with windows (unsaved work) or a live partner on this machine.
-    let user_allowed = allowed && !talks_to_a_partner(&args) && is_console_program(exe_path);
-    if !user_allowed && !is_offload_candidate(&exe_name, &args) {
+    if !allowed && !is_offload_candidate(&exe_name, &args) {
         return None;
     }
 
@@ -420,6 +647,13 @@ fn relative_to(path: &Path, root: &Path) -> Option<String> {
     }
 }
 
+/// Whether a program with this name as parent was typed or opened by a person.
+pub(crate) fn started_by_person(parent: &str) -> bool {
+    ["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "nu.exe", "explorer.exe", "windowsterminal.exe"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(parent))
+}
+
 /// Returns `true` when measured CPU utilization reaches or exceeds the
 /// configured CPU offload ceiling (`100 - reserve_cpu_percent`).
 pub fn is_cpu_under_pressure(utilization_percent: f32, reserve_cpu_percent: f32) -> bool {
@@ -458,7 +692,8 @@ pub fn spawn(
             .with_cpu()
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_cmd(UpdateKind::OnlyIfNotSet)
-            .with_cwd(UpdateKind::OnlyIfNotSet);
+            .with_cwd(UpdateKind::OnlyIfNotSet)
+            .with_environ(UpdateKind::OnlyIfNotSet);
 
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
@@ -469,8 +704,18 @@ pub fn spawn(
         let mut first_seen_ms: HashMap<u32, i64> = HashMap::new();
         // Jobs brought back here after a peer could not start them.
         let exempt: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();
+        // Moved whole, with whatever they start.
+        let mut moved: HashSet<u32> = HashSet::new();
+        // Commands that did not work elsewhere, though their program may.
+        let here_only: Arc<std::sync::Mutex<HashSet<Vec<String>>>> = Arc::default();
+        // The processor's last few readings. What the rest of the app uses comes too
+        // seldom to notice a program before it is too late to move it.
+        let mut load = std::collections::VecDeque::from([0f32; LOAD_READINGS]);
+        sys.refresh_cpu_usage();
         let mut saved_ms = 0i64;
         let mut started: HashMap<u32, (String, i64)> = HashMap::new();
+        // How far the user lets it go, read again on every round.
+        let mut wish;
 
         loop {
             tokio::select! {
@@ -491,8 +736,12 @@ pub fn spawn(
                 continue;
             }
 
+            sys.refresh_cpu_usage();
+            load.pop_front();
+            load.push_back(sys.global_cpu_usage());
             sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
             let now_ms = chrono::Utc::now().timestamp_millis();
+            wish = crate::moving::Moving::load(&state.config.data_dir);
 
             if now_ms - saved_ms >= 15_000 {
                 saved_ms = now_ms;
@@ -512,18 +761,22 @@ pub fn spawn(
             });
             seen_pids.retain(|pid| live_pids.contains(pid));
             relieved_pids.retain(|pid| live_pids.contains(pid));
+            moved.retain(|pid| live_pids.contains(pid));
             first_seen_ms.retain(|pid, _| live_pids.contains(pid));
 
             let caps = state.runtime.capabilities().await;
             let policy = state.policy.read().await.clone();
             let avail_mem = caps.memory.available_bytes;
             let under_mem_pressure = avail_mem <= policy.reserve_memory_bytes;
+            let recent = load.iter().sum::<f32>() / load.len() as f32;
             let under_cpu_pressure =
-                is_cpu_under_pressure(caps.cpu.utilization_percent, policy.reserve_cpu_percent);
+                is_cpu_under_pressure(caps.cpu.utilization_percent.max(recent), policy.reserve_cpu_percent);
             let system_struggling = under_mem_pressure || under_cpu_pressure;
 
             // Collect candidate PIDs to evaluate (newly launched or heavy un-relieved).
-            let mut candidates: Vec<(u32, PathBuf, Vec<String>, Option<PathBuf>, u64)> = Vec::new();
+            // `broad`: only because the user chose "everything". `eager`: to be moved
+            // even though this laptop has room.
+            let mut candidates: Vec<(u32, PathBuf, Vec<String>, Option<PathBuf>, u64, bool, bool)> = Vec::new();
             for (pid_obj, proc_info) in sys.processes() {
                 let pid = pid_obj.as_u32();
                 if pid == 0 || pid == 4 || pid == self_pid {
@@ -541,6 +794,9 @@ pub fn spawn(
                         }
                     }
                 }
+                if under_an_ai_tool(&sys, *pid_obj) {
+                    continue;
+                }
                 let Some(exe_path) = proc_info.exe() else {
                     continue;
                 };
@@ -556,13 +812,37 @@ pub fn spawn(
                     .iter()
                     .map(|s| s.to_string_lossy().to_string())
                     .collect();
-                if is_internal_runtime_context(&cmd_check, proc_info.cwd()) {
+                // Another laptop's program, running here for it.
+                let guest = mesh_guest::in_store(exe_path)
+                    || proc_info.cwd().is_some_and(mesh_guest::in_store)
+                    || proc_info.environ().iter().any(|v| {
+                        v.to_str().is_some_and(|v| v.starts_with(mesh_guest::GUEST_MARK))
+                    });
+                let arguments = cmd_check.get(1..).unwrap_or_default();
+                let by_hand = crate::moving::by_person(&sys, *pid_obj);
+                let broad = wish.everything && by_hand && crate::moving::anything(exe_path, arguments);
+                if guest
+                    || is_packaged(exe_path)
+                    || (!broad && is_internal_runtime_context(&cmd_check, proc_info.cwd()))
+                {
                     continue;
                 }
 
                 let is_new = seen_pids.insert(pid);
+                if is_new && shares_itself(arguments, proc_info.cwd()) {
+                    relieved_pids.insert(pid);
+                }
                 if is_new {
                     first_seen_ms.insert(pid, now_ms);
+                }
+
+                // Learned from even when nothing will be done about it: a busy
+                // laptop is exactly the one that needs to know next time.
+                let rss = proc_info.memory();
+                let proc_cpu = proc_info.cpu_usage();
+                state.apps.observe(&exe_name, rss, proc_cpu, now_ms);
+                if is_new {
+                    started.insert(pid, (exe_name.clone(), now_ms));
                 }
 
                 if relieved_pids.contains(&pid) {
@@ -576,12 +856,6 @@ pub fn spawn(
                     continue;
                 }
 
-                let rss = proc_info.memory();
-                let proc_cpu = proc_info.cpu_usage();
-                state.apps.observe(&exe_name, rss, proc_cpu, now_ms);
-                if is_new {
-                    started.insert(pid, (exe_name.clone(), now_ms));
-                }
                 // What it used last time counts, because at launch it is small.
                 let expected = rss.max(state.apps.expected_memory(&exe_name));
                 let in_launch_window = first_seen_ms
@@ -591,9 +865,27 @@ pub fn spawn(
                 // Evaluate newly launched processes OR already-running heavy/active processes
                 // whenever the host has crossed its CPU/RAM threshold.
                 let is_heavy_or_active = rss >= HEAVY_RSS_BYTES || proc_cpu >= 10.0;
+                // GPU work is small when it starts, and moves even from an idle laptop.
+                let for_gpu = is_new
+                    && wants_gpu(&exe_name, arguments, proc_info.cwd());
+                // Given a second first: most commands are over by then, and
+                // starting one elsewhere takes longer than it would.
+                let settled = first_seen_ms.get(&pid).is_some_and(|t| now_ms - *t >= 1_000);
+                let rule = state.apps.rule(&exe_name);
+                let app = state.apps.get(&exe_name).unwrap_or_default();
+                let eager = in_launch_window
+                    && settled
+                    && (rule == AppRule::Always
+                        || (wish.when_idle
+                            && by_hand
+                            && (broad || is_offload_candidate(&exe_name, arguments))
+                            && app.worth_it_when_idle()
+                            && !app.resting(now_ms)));
                 if ((is_new || in_launch_window)
                     && (system_struggling || expected >= HEAVY_RSS_BYTES))
                     || (system_struggling && is_heavy_or_active)
+                    || for_gpu
+                    || eager
                 {
                     let cmd: Vec<String> = proc_info
                         .cmd()
@@ -601,11 +893,21 @@ pub fn spawn(
                         .map(|s| s.to_string_lossy().to_string())
                         .collect();
                     let cwd = proc_info.cwd().map(|p| p.to_path_buf());
-                    candidates.push((pid, exe_path.to_path_buf(), cmd, cwd, rss));
+                    candidates.push((pid, exe_path.to_path_buf(), cmd, cwd, rss, broad, eager));
                 }
             }
 
-            for (pid, exe_path, cmd, cwd, rss) in candidates {
+            // Whoever started the others first: they go with it.
+            let depth = |pid: u32| {
+                std::iter::successors(sys.process(sysinfo::Pid::from_u32(pid)), |p| sys.process(p.parent()?)).take(16).count()
+            };
+            candidates.sort_by_key(|c| depth(c.0));
+
+            for (pid, exe_path, cmd, cwd, rss, broad, eager) in candidates {
+                if started_by(&sys, sysinfo::Pid::from_u32(pid), &moved) {
+                    relieved_pids.insert(pid);
+                    continue;
+                }
                 let exe_name = exe_path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -618,6 +920,8 @@ pub fn spawn(
                 let mut input = ClassifyInput::for_exe(&exe_name).with_args(args);
                 input.exe_path = Some(exe_path.to_string_lossy().to_string());
                 input.try_populate_pe_from_disk();
+                // The user's own word that this windowed program may move.
+                input.user_marked_streamable = matches!(state.apps.rule(&exe_name), AppRule::Allow | AppRule::Always);
                 let class_res = classify(&input);
 
                 // Never touch Class D (OS, security, anti-cheat, protected).
@@ -630,7 +934,13 @@ pub fn spawn(
                 // Only act if system is struggling or process exceeds headroom.
                 let headroom = avail_mem.saturating_sub(policy.reserve_memory_bytes);
                 let expected = rss.max(state.apps.expected_memory(&exe_name));
-                if !system_struggling && expected <= headroom {
+                let needs_gpu = wants_gpu(&exe_name, cmd.get(1..).unwrap_or_default(), cwd.as_deref())
+                    && match &state.coordinator {
+                        Some(c) => crate::guest::room(c).await.gpu,
+                        None => false,
+                    };
+                let fits_here = !system_struggling && expected <= headroom;
+                if fits_here && !needs_gpu && !eager {
                     continue;
                 }
 
@@ -658,29 +968,156 @@ pub fn spawn(
                 let just_launched = first_seen_ms.get(&pid).is_some_and(|t| {
                     now_ms - *t <= config.auto_offload.launch_window_ms as i64
                 });
-                let can_restart_remote = placeable
+                let app = state.apps.get(&exe_name).unwrap_or_default();
+                // Only what a person started. A step another program started,
+                // such as a compiler's inner stage, fails that program if moved.
+                let by_hand = sys
+                    .process(sysinfo::Pid::from_u32(pid))
+                    .and_then(|p| p.parent())
+                    .and_then(|p| sys.process(p))
+                    .is_some_and(|p| started_by_person(&p.name().to_string_lossy()));
+                let learned = by_hand && crate::guest::learned_candidate(
+                    &exe_path,
+                    cmd.get(1..).unwrap_or_default(),
+                    app.runs,
+                    app.avg_duration_s,
+                );
+                // A program with a window moves when the user said it may, or
+                // in "everything" mode when it is heavy. Games are streamed.
+                let allowed = matches!(state.apps.rule(&exe_name), AppRule::Allow | AppRule::Always);
+                let window = !is_console_program(&exe_path);
+                let heavy_window = broad
+                    && window
+                    && system_struggling
+                    && class_res.class != TaskClass::C
+                    && crate::moving::heavy_window(&exe_path, &app);
+                let resting = !allowed && app.resting(now_ms);
+                let command: Vec<String> = cmd.iter().cloned().chain(cwd.iter().map(|c| c.to_string_lossy().into())).collect();
+                let needed_here = here_only.lock().is_ok_and(|set| set.contains(&command));
+                let partner = talks_to_a_partner(cmd.get(1..).unwrap_or_default());
+                let can_restart_remote = (allowed || heavy_window || ((placeable || learned || broad) && !window))
+                    && !resting
+                    && !needed_here
                     && just_launched
                     && state.coordinator.is_some()
                     && state.runtime.registered();
 
-                if can_restart_remote {
-                    let allowed = state.apps.rule(&exe_name) == AppRule::Allow;
-                    if let Some(req) =
-                        run_request(&exe_path, &cmd, cwd.as_deref(), expected, allowed)
+                // With nobody to take it, stopping it would only lose time.
+                let mut widened = learned;
+                let has_peer = match &state.coordinator {
+                    Some(c) if can_restart_remote => {
+                        let room = crate::guest::room(c).await;
+                        // Unlisted programs and servers need the drive method.
+                        widened |= room.guest && (broad || allowed) || (allowed && !partner);
+                        // Only the drive method can show a window.
+                        (if window { room.guest } else { room.any })
+                            // For speed alone, only to a laptop with time for it.
+                            && (!fits_here || needs_gpu || room.free)
+                    }
+                    _ => false,
+                };
+                // Why the program stays here, kept with the decision.
+                let mut stayed = if !just_launched {
+                    "noticed too long after it started".to_string()
+                } else if resting {
+                    format!("it did not work on another laptop {} times", app.failed_moves)
+                } else if needed_here {
+                    "this command did not work on another laptop".to_string()
+                } else if state.coordinator.is_none() || !state.runtime.registered() {
+                    "the room could not be reached".to_string()
+                } else if !can_restart_remote {
+                    "not a kind of program Mesh moves".to_string()
+                } else {
+                    "no other laptop can take it".to_string()
+                };
+                if can_restart_remote && has_peer {
+                    stayed = format!("its command cannot be run elsewhere ({} words)", cmd.len());
+                    if let Some(mut req) =
+                        run_request(&exe_path, &cmd, cwd.as_deref(), expected, widened)
                     {
-                        let (prepared, decision, _v2, _strategy, log_entry) =
+                        if needs_gpu {
+                            req.gpu_required = Some(true);
+                        }
+                        let (prepared, mut decision, _v2, _strategy, log_entry) =
                             evaluate_decision(&state, &task_id, &req, now_ms, false).await;
+                        // Also what keeps the scheduler from handing it back here.
+                        if needs_gpu {
+                            decision.outcome = AdmissionOutcome::Offload;
+                            decision.reason = "needs a graphics card that another device has".into();
+                        }
+                        if eager && decision.outcome != AdmissionOutcome::Offload {
+                            decision.outcome = AdmissionOutcome::Offload;
+                            decision.reason = "you chose to use the other laptops even when this one is idle".into();
+                        }
+                        // An unlisted kind has no plan of its own to be judged by.
+                        if broad && !fits_here {
+                            decision.outcome = AdmissionOutcome::Offload;
+                        }
+                        stayed.clone_from(&decision.reason);
 
-                        if decision.outcome == AdmissionOutcome::Offload {
-                            if let (Some(coordinator), Ok(plan)) = (
-                                state.coordinator.clone(),
-                                offload::prepare(&state.config, &task_id, &req, &prepared, &decision),
-                            ) {
-                                // Terminate local process before dispatching remotely.
-                                let killed = sys
-                                    .process(sysinfo::Pid::from_u32(pid))
-                                    .is_some_and(|p| p.kill());
-                                if killed {
+                        if decision.outcome == AdmissionOutcome::Offload || (window && (allowed || heavy_window)) {
+                            // From this laptop's own disk when a peer can do that:
+                            // nothing to install there, nothing left out.
+                            let from_disk = match state.coordinator.clone() {
+                                Some(c) if crate::guest::peer_ready(&c).await => {
+                                    let env = sys.process(sysinfo::Pid::from_u32(pid)).map(|p| p.environ());
+                                    // A virtual environment's python starts the
+                                    // base python, which alone finds none of the
+                                    // environment's packages.
+                                    let launcher = env
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .filter_map(|v| v.to_str()?.split_once('='))
+                                        .find(|(k, _)| *k == "__PYVENV_LAUNCHER__")
+                                        .map(|(_, v)| v.to_string())
+                                        .filter(|v| !v.is_empty() && exe_name.to_ascii_lowercase().starts_with("python"));
+                                    let started = mesh_guest::Command {
+                                        window: !is_console_program(&exe_path),
+                                        held: pid,
+                                        exe: launcher.unwrap_or_else(|| exe_path.to_string_lossy().into()),
+                                        args: req.args.clone(),
+                                        cwd: req.cwd.clone(),
+                                        env: env
+                                            .unwrap_or_default()
+                                            .iter()
+                                            .filter_map(|v| v.to_str()?.split_once('='))
+                                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                                            .collect(),
+                                    };
+                                    crate::guest::admit(&state.identity.node_id, started).await
+                                }
+                                _ => None,
+                            };
+                            let (lease, live) = from_disk.unzip();
+                            let plan = match &lease {
+                                Some(lease) => Ok(offload::prepare_guest(&req, &prepared, &decision, lease)),
+                                None => offload::prepare(&state.config, &task_id, &req, &prepared, &decision),
+                            };
+                            if let Err(error) = &plan {
+                                stayed = format!("the job could not be prepared: {error}");
+                            }
+                            if let (Some(coordinator), Ok(plan)) = (state.coordinator.clone(), plan) {
+                                // A console program is held, not stopped: it ends with the
+                                // result's exit code, or runs on after all. A window cannot
+                                // be held without looking hung, so that one is stopped.
+                                let mut hold = match window {
+                                    false => crate::launch::Hold::take(pid).await,
+                                    true => None,
+                                };
+                                stayed = "it could not be paused for the move".to_string();
+                                let taken = hold.is_some()
+                                    || (window
+                                        && sys
+                                            .process(sysinfo::Pid::from_u32(pid))
+                                            .is_some_and(|p| p.kill()));
+                                if taken {
+                                    // Held or stopped early, so its short life
+                                    // says nothing about how long it runs.
+                                    started.remove(&pid);
+                                    moved.insert(pid);
+                                    if hold.is_some() {
+                                        let _ = trim_working_set(pid);
+                                    }
                                     drop(freeze_guard);
                                     state.runtime.record_decision(log_entry);
                                     tracing::info!(
@@ -696,7 +1133,26 @@ pub fn spawn(
                                         cwd: PathBuf::from(&req.cwd),
                                         plan,
                                         decision,
+                                        guest: lease,
                                     };
+                                    let parent = sys
+                                        .process(sysinfo::Pid::from_u32(pid))
+                                        .and_then(|p| p.parent())
+                                        .map(|p| p.as_u32());
+                                    // A held program still has its own terminal to print in.
+                                    let terminal = if hold.is_some() { Some(pid) } else { parent };
+                                    // Set once the program has been given something typed.
+                                    let typed = Arc::<std::sync::atomic::AtomicBool>::default();
+                                    let printer = tokio::spawn(crate::launch::show_in_terminal(
+                                        terminal,
+                                        live,
+                                        typed.clone(),
+                                    ));
+                                    let apps = state.apps.clone();
+                                    let name = exe_name.clone();
+                                    // Not yet seen working elsewhere, so a failure there
+                                    // may be the other laptop's and not the program's.
+                                    let unproven = broad && !placeable && app.moved_runs == 0;
                                     let outbox = state.runtime.outbox();
                                     let start_event = mesh_notifications::NotificationEvent {
                                         event_id: mesh_notifications::NotificationEvent::stable_id(
@@ -733,12 +1189,12 @@ pub fn spawn(
                                     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
                                     let (cancel_tx, cancel_rx) = watch::channel(false);
                                     let exempt = Arc::clone(&exempt);
+                                    let here_only = Arc::clone(&here_only);
                                     let local_exe = exe_path.clone();
                                     let local_args: Vec<String> =
                                         cmd.iter().skip(1).cloned().collect();
                                     let local_cwd = PathBuf::from(&req.cwd);
                                     tokio::spawn(async move {
-                                        let _keep_cancel = cancel_tx;
                                         // The remote worker streams chunks back; keep
                                         // draining so the pipe never blocks, but keep
                                         // the final report's stdout/stderr too. Those
@@ -748,8 +1204,20 @@ pub fn spawn(
                                         let drain = tokio::spawn(async move {
                                             while rx.recv().await.is_some() {}
                                         });
-                                        let report =
-                                            offload::execute(job, tx, cancel_rx, outbox).await;
+                                        let run = offload::execute(job, tx, cancel_rx, outbox);
+                                        tokio::pin!(run);
+                                        let mut closed = false;
+                                        let report = loop {
+                                            tokio::select! {
+                                                report = &mut run => break report,
+                                                () = crate::launch::gone(&mut hold) => {
+                                                    // The person closed it: stop the work too.
+                                                    closed = true;
+                                                    hold = None;
+                                                    let _ = cancel_tx.send(true);
+                                                }
+                                            }
+                                        };
                                         let _ = drain.await;
                                         tracing::info!(
                                             task = %report.remote_task_id,
@@ -757,15 +1225,59 @@ pub fn spawn(
                                             device = ?report.device,
                                             "auto-offloaded external process finished"
                                         );
-                                        // The original was stopped, so a job that
-                                        // never ran anywhere must still happen.
-                                        let never_ran = !report.succeeded()
+                                        // Unless the other device gave a real answer,
+                                        // the program still has to run here.
+                                        let failed = !closed && !report.succeeded() && report.state != "cancelled";
+                                        let says = |list: &[&str]| {
+                                            [&report.stderr, &report.error, &report.stdout]
+                                                .into_iter()
+                                                .flatten()
+                                                .any(|e| list.iter().any(|m| e.contains(m) || e.to_lowercase().contains(m)))
+                                        };
+                                        let needs_this_laptop = failed
+                                            && (says(NEEDS_THIS_LAPTOP) || report.exit_code.is_some_and(|c| COULD_NOT_LOAD.contains(&c)));
+                                        let run_here = failed
+                                            // What was typed is gone; it cannot be read again.
+                                            && !typed.load(std::sync::atomic::Ordering::SeqCst)
                                             && (report.device.is_none()
-                                                || report
-                                                    .stderr
-                                                    .as_deref()
-                                                    .is_some_and(|e| e.contains("cannot start")));
-                                        if never_ran {
+                                                || unproven
+                                                || matches!(report.exit_code, None | Some(0))
+                                                || needs_this_laptop
+                                                || says(MOVE_FAILED));
+                                        // One script's trouble says little about the next
+                                        // one, so for programs known to move it is the
+                                        // command that stays, not the program.
+                                        let for_command = run_here && report.device.is_some() && (placeable || needs_this_laptop);
+                                        // The other laptop's doing, not the program's.
+                                        let left = failed && says(&[mesh_types::DEVICE_LEFT]);
+                                        if for_command && !left && !says(TOO_SLOW) {
+                                            if let Ok(mut set) = here_only.lock() {
+                                                set.insert(command);
+                                            }
+                                        }
+                                        if !for_command && !left && !closed && report.device.is_some() && report.state != "cancelled" {
+                                            let seconds = report.latency_ms as f64 / 1000.0;
+                                            apps.moved(&name, !run_here, seconds, chrono::Utc::now().timestamp_millis());
+                                        }
+                                        let held = hold.take();
+                                        let respawn = run_here && window && held.is_none();
+                                        match held {
+                                            // Dropping the hold lets it run.
+                                            Some(_held) if run_here => tracing::warn!(
+                                                task = %report.remote_task_id,
+                                                "the move did not work; running it here"
+                                            ),
+                                            Some(held) => {
+                                                // The last output first: its terminal closes with it.
+                                                let _ = tokio::time::timeout(Duration::from_secs(5), printer).await;
+                                                let code = report
+                                                    .exit_code
+                                                    .unwrap_or(i32::from(!report.succeeded()));
+                                                held.end(code).await;
+                                            }
+                                            None => {}
+                                        }
+                                        if respawn {
                                             match std::process::Command::new(&local_exe)
                                                 .args(&local_args)
                                                 .current_dir(&local_cwd)
@@ -818,6 +1330,11 @@ pub fn spawn(
                 if let Some(guard) = freeze_guard {
                     let _ = guard.thaw();
                 }
+                // It was only to be moved for speed; it is no trouble here.
+                if fits_here {
+                    tracing::info!(pid, exe = %exe_name, %stayed, "not moved");
+                    continue;
+                }
                 let _ = set_process_priority(pid, ReliefPriority::BelowNormal);
                 let _ = set_process_eco_qos(pid, true);
                 if under_mem_pressure {
@@ -825,9 +1342,10 @@ pub fn spawn(
                 }
 
                 let reason = format!(
-                    "Applied local relief (EcoQoS + BelowNormal) to `{exe_name}` (pid {pid}, rss {} MiB) under system pressure",
+                    "Applied local relief (EcoQoS + BelowNormal) to `{exe_name}` (pid {pid}, rss {} MiB) under system pressure; not moved: {stayed}",
                     rss / (1024 * 1024)
                 );
+                tracing::info!(pid, exe = %exe_name, %stayed, "not moved");
                 let wl = match class_res.class {
                     TaskClass::B => WorkloadType::Llm,
                     TaskClass::C => WorkloadType::RemoteSession,
@@ -1005,6 +1523,45 @@ mod tests {
         );
         std::fs::remove_file(&outside).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_a_persons_own_programs_are_learned_and_moved() {
+        assert!(started_by_person("PowerShell.exe"));
+        assert!(!started_by_person("g++.exe"));
+    }
+
+    #[test]
+    fn windows_packaged_launchers_are_left_alone() {
+        assert!(is_packaged(Path::new(
+            r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.PythonManager_1\python.exe"
+        )));
+        assert!(!is_packaged(Path::new(
+            r"C:\Users\me\AppData\Local\Python\pythoncore-3.14-64\python.exe"
+        )));
+    }
+
+    #[test]
+    fn graphics_card_work_is_recognised() {
+        assert!(imports_a_gpu_library("import os, torch\n"));
+        assert!(imports_a_gpu_library("    from tensorflow.keras import layers\n"));
+        assert!(!imports_a_gpu_library("import torchless\nfrom os import path\n"));
+        assert!(wants_gpu("ffmpeg.exe", &["-c:v".into(), "h264_nvenc".into()], None));
+        assert!(!wants_gpu("ffmpeg.exe", &["-c:v".into(), "libx264".into()], None));
+        assert!(wants_gpu("blender.exe", &["-b".into(), "a.blend".into(), "-a".into()], None));
+    }
+
+    #[test]
+    fn shells_and_ai_tools_stay_on_this_laptop() {
+        assert!(is_protected_host_exe("bash.exe"));
+        assert!(is_protected_host_exe("opencode-cli.exe"));
+        assert!(is_ai_tool("Claude.exe", &[]));
+        assert!(is_ai_tool(
+            "node.exe",
+            &["node".into(), "C:/npm/node_modules/@anthropic-ai/claude-code/cli.js".into()],
+        ));
+        assert!(!is_ai_tool("node.exe", &["node".into(), "build.js".into()]));
+        assert!(!is_ai_tool("powershell.exe", &[]));
     }
 
     #[test]
