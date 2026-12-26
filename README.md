@@ -1,27 +1,58 @@
 # Mesh-Compute
 
-**Mesh-Compute** is a decentralized local-network distributed compute fabric and on-demand streaming platform that connects Windows PCs and Android devices over LAN or Wi-Fi into a single coordinated cluster — with zero cloud dependency.
+**Mesh-Compute lets the laptops around you share their power.** When your laptop is busy, the programs you start run on another laptop on the same Wi-Fi, and the output and files come back to yours. You start programs the way you always do. There is no cloud and no account.
 
 ---
 
-## Downloads (Releases)
+## Purpose
 
-Install the prebuilt packages directly from the [**Latest Release (v2.0.7)**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/tag/v2.0.7):
+One laptop is often overloaded while another sits idle next to it. Mesh-Compute puts the idle one to work, without copying projects across or installing the same tools twice. It is for students, developers and small teams who have more than one Windows laptop and want heavy work to finish without freezing the one they are using.
 
-| Platform | Package | Download | Notes |
-|---|---|---|---|
-| **Windows (x64)** | Windows All-in-One Installer | [**MeshComputeSetup-v2.0.7.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshComputeSetup-v2.0.7.exe) | Includes `mesh-desktop`, `mesh-daemon`, `mesh-agent`, CLI (`mesh`), `llama.cpp` runtime, Sunshine stream host, WebView2 bootstrapper, auto firewall/discovery setup, and bundled mobile APK. |
-| **Android (7.0+)** | All-in-One Mobile App | [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshCompute-v1.0.0.apk) | Single self-contained APK: host or join rooms, run native compute tasks persistently in the background, view live node telemetry, and stream host PC games directly inside the app. |
+### What it can do
+
+- **Move the programs you start** when your laptop is busy: Python, Node.js, Java, C, C++, Rust, .NET, video and audio conversion, model training on the processor, website builds, your own `.exe`, and other console programs.
+- **Run them without installing them there.** The other laptop uses the program and files straight from your disk.
+- **Bring back** the output, the files and the exit code.
+- **Recover from trouble.** If Wi-Fi drops or the other laptop leaves, the job finishes on your laptop.
+- **Work in both directions.** Any laptop in the room can send work and receive it.
+- **Stream games** and split large language models between devices.
+
+In our test, 66 of 69 kinds of task ran on the other laptop with a correct result. See [the full list](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/testing/RESULTS.md).
+
+### What it can't do
+
+- **Move a program that is already running.** Mesh decides when a program starts.
+- **Join laptops into one bigger computer.** An ordinary program runs on one laptop at a time. A game is not made faster; it runs on one device and is streamed to another.
+- **Make short jobs faster.** Sending a job takes a few seconds, and longer the first time a program is used.
+- **Move everything.** PowerShell and Bash scripts, installers, drivers, Git and package tools stay on your laptop, and so do jobs that use a service running on it. Programs started by a script can still move.
+- **Work over the internet.** The devices must be on the same Wi-Fi or hotspot, and the other laptops must join again if the one that made the room changes network.
+- **Run on macOS or Linux.** Mesh supports Windows laptops. An Android companion app is being tested.
+
+### Not tested yet
+
+This is a beta. Training on a graphics card, and PHP, Ruby, Go and R, have not been tested. Game streaming and model splitting were not retested for 1.0.0.
+
+> **Only share a room with people you trust.** While your program runs on another laptop, that laptop can read files on yours, except known places for passwords and keys and personal folders the program does not work in. Programs from other people run under your Windows account and can open your files. See [SECURITY.md](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/SECURITY.md).
 
 ---
 
-## What Mesh-Compute Does
+## Download
+
+The source code of 1.0.0 is on the [`release-v1.0.0` branch](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/tree/release-v1.0.0).
+
+Get the Windows installer (`MeshComputeSetup`) from the [**Releases page**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases). Install the same version on every laptop. The installer is not signed, so Windows may warn you: choose **More info**, then **Run anyway**.
+
+The Android app is still being tested and will be released later.
+
+---
+
+## How It Works
 
 Mesh-Compute turns idle laptops, desktops, and mobile phones on the same Wi-Fi or hotspot into a cooperative execution mesh. Whenever a device nears its configured CPU or memory limits—or when distributed jobs or streams are requested—eligible work moves seamlessly across peers and returns outputs to the originating device.
 
 ### Supported Offload Workloads
 
-- **Automatic Heavy Process Offloading (`mesh-agent`)**: Monitors local CPU and RAM headroom thresholds in real time, intercepts eligible heavy compute/batch workloads (Python scripts, Node batches, Cargo/Rust compiles, shell/compute binaries) when local headroom is exceeded, dispatches them to the best peer, and returns outputs and artifacts back to the sender.
+- **Automatic Heavy Process Offloading (`mesh-agent`)**: Monitors local CPU and RAM headroom thresholds in real time, intercepts eligible heavy compute/batch workloads (Python scripts, Node batches, Cargo/Rust compiles, compute binaries) when local headroom is exceeded, dispatches them to the best peer, and returns outputs and artifacts back to the sender.
 - **Distributed 3D Rendering & Media Processing**: Offloads heavy **Blender** scene renders and **FFmpeg** video transcoding/encoding tasks across higher-headroom machines on the LAN.
 - **Local LLM Serving & Multi-Node Layer Splitting (`llama.cpp` + `ggml-rpc`)**: Runs an OpenAI & Ollama-compatible local gateway (`127.0.0.1:11434`) that routes or splits large `.gguf` models across GPUs and RAM on connected peers.
 - **Background Cloud-Style Game Streaming**: Launches installed host games (Steam/Epic/standalone `.exe`) silently in background window mode (`PrintWindow` + targeted window input) and streams video + WASAPI audio directly into the Android app with an adaptive 16-button dual-stick PPSSPP-style overlay and per-game key customization.
@@ -45,16 +76,15 @@ Mesh-Compute turns idle laptops, desktops, and mobile phones on the same Wi-Fi o
 ## Quick Start
 
 ### 1. Windows Host Setup
-1. Download and run [**MeshComputeSetup-v2.0.7.exe**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshComputeSetup-v2.0.7.exe) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
+1. Download and run the installer from the [Releases page](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases) as Administrator (automatically configures inbound/outbound Windows Firewall rules for TCP `8080-8099`, UDP `50000`, UDP `5353`, `50051`, `50052-50064`, `11434`, and streaming ports across Private & Public profiles).
 2. Open **Mesh-Compute** (or **Mesh-Compute Server (No GUI)** from the Start Menu).
 3. Choose **Host a room**, select **Multiple** (every peer can send and execute) or **Single** (admin controls offloading), and note the **6-digit join code**.
 4. In **Settings → Offload thresholds**, adjust **Auto-offload above CPU load** and **Memory reserve** to control when local heavy workloads offload to peers.
 
-### 2. Android Setup (Phone / Tablet)
-1. Download and install [**MeshCompute-v1.0.0.apk**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases/download/v2.0.7/MeshCompute-v1.0.0.apk).
-2. Grant **Notifications** and **Unrestricted Background Battery** when prompted (keeps background task execution, heartbeats, and push alerts active while locked).
-3. Open **Join a room**, enter the 6-digit code shown on the host (auto-scan finds the host on your Wi-Fi or hotspot automatically), or host a room directly from your phone.
-4. Open the **Stream** tab and tap **Play** on any detected game to launch the fullscreen built-in player. Use **Map** inside the player to switch control presets, customize any button's key (`SEL=M`, `START=ESC`, etc.), or switch between Background Window and Direct Focus input.
+### 2. Add another laptop
+1. Install the same version there and open **Mesh-Compute**.
+2. Choose **Join a room** and enter the 6-digit code from the first laptop. Both must be on the same Wi-Fi or hotspot.
+3. Start your programs as usual. When your laptop is busy, they run on the other one.
 
 ---
 
@@ -71,7 +101,7 @@ mesh-compute/
 │   ├── mesh-daemon/        # Coordinator API, task scheduler, LLM gateway, stream relay
 │   ├── mesh-agent/         # Host telemetry, headroom guardrails, auto-offload supervisor
 │   ├── mesh-cli/           # CLI tools (mesh)
-│   ├── mesh-launch/        # Elevation & process launcher helper
+│   ├── mesh-launch/        # Holds a program while its copy runs elsewhere
 │   ├── desktop/            # Tauri host wrapper & React frontend
 │   └── android-build/      # All-in-one Android APK project & build script
 ├── crates/                 # Shared Rust workspace libraries (algorithms, classifier, security, etc.)
@@ -104,7 +134,7 @@ npm run build
 powershell -ExecutionPolicy Bypass -File apps\android-build\build-apk.ps1
 
 # 3. Build Release Rust binaries
-cargo build --release -p mesh-daemon -p mesh-agent -p mesh-desktop -p mesh-cli -p mesh-launch
+cargo build --release -p mesh-daemon -p mesh-agent -p mesh-desktop -p mesh-cli -p mesh-launch -p mesh-guest
 
 # 4. Package Windows Installer
 powershell -ExecutionPolicy Bypass -File installer\prepare-redist.ps1
@@ -115,4 +145,4 @@ powershell -ExecutionPolicy Bypass -File installer\prepare-redist.ps1
 
 ## License
 
-Dual-licensed under [MIT OR Apache-2.0](Cargo.toml).
+Licensed under either [MIT](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/LICENSE-MIT) or [Apache 2.0](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/LICENSE-APACHE), as you choose. The installer also includes [other programs with their own licences](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/installer/licenses/THIRD-PARTY.txt).
