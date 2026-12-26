@@ -1,6 +1,38 @@
 # Mesh-Compute
 
-**Mesh-Compute** is a decentralized local-network distributed compute fabric and on-demand streaming platform that connects Windows PCs and Android devices over LAN or Wi-Fi into a single coordinated cluster — with zero cloud dependency.
+**Mesh-Compute lets the laptops around you share their power.** When your laptop is busy, the programs you start run on another laptop on the same Wi-Fi, and the output and files come back to yours. You start programs the way you always do. There is no cloud and no account.
+
+---
+
+## Purpose
+
+One laptop is often overloaded while another sits idle next to it. Mesh-Compute puts the idle one to work, without copying projects across or installing the same tools twice. It is for students, developers and small teams who have more than one Windows laptop and want heavy work to finish without freezing the one they are using.
+
+### What it can do
+
+- **Move the programs you start** when your laptop is busy: Python, Node.js, Java, C, C++, Rust, .NET, video and audio conversion, model training on the processor, website builds, your own `.exe`, and other console programs.
+- **Run them without installing them there.** The other laptop uses the program and files straight from your disk.
+- **Bring back** the output, the files and the exit code.
+- **Recover from trouble.** If Wi-Fi drops or the other laptop leaves, the job finishes on your laptop.
+- **Work in both directions.** Any laptop in the room can send work and receive it.
+- **Stream games** and split large language models between devices.
+
+In our test, 66 of 69 kinds of task ran on the other laptop with a correct result. See [the full list](testing/RESULTS.md).
+
+### What it can't do
+
+- **Move a program that is already running.** Mesh decides when a program starts.
+- **Join laptops into one bigger computer.** An ordinary program runs on one laptop at a time. A game is not made faster; it runs on one device and is streamed to another.
+- **Make short jobs faster.** Sending a job takes a few seconds, and longer the first time a program is used.
+- **Move everything.** PowerShell and Bash scripts, installers, drivers, Git and package tools stay on your laptop, and so do jobs that use a service running on it. Programs started by a script can still move.
+- **Work over the internet.** The devices must be on the same Wi-Fi or hotspot, and the other laptops must join again if the one that made the room changes network.
+- **Run on macOS or Linux.** Mesh supports Windows laptops, with Android phones as companions.
+
+### Not tested yet
+
+This is a beta. Training on a graphics card, and PHP, Ruby, Go and R, have not been tested. Game streaming, model splitting and the Android app were not retested for 1.0.0.
+
+> **Only share a room with people you trust.** While your program runs on another laptop, that laptop can read files on yours, except known places for passwords and keys and personal folders the program does not work in. Programs from other people run under your Windows account and can open your files. See [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -15,13 +47,13 @@ Install the prebuilt packages directly from the [**Release v1.0.0 (beta)**](http
 
 ---
 
-## What Mesh-Compute Does
+## How It Works
 
 Mesh-Compute turns idle laptops, desktops, and mobile phones on the same Wi-Fi or hotspot into a cooperative execution mesh. Whenever a device nears its configured CPU or memory limits—or when distributed jobs or streams are requested—eligible work moves seamlessly across peers and returns outputs to the originating device.
 
 ### Supported Offload Workloads
 
-- **Automatic Heavy Process Offloading (`mesh-agent`)**: Monitors local CPU and RAM headroom thresholds in real time, intercepts eligible heavy compute/batch workloads (Python scripts, Node batches, Cargo/Rust compiles, shell/compute binaries) when local headroom is exceeded, dispatches them to the best peer, and returns outputs and artifacts back to the sender.
+- **Automatic Heavy Process Offloading (`mesh-agent`)**: Monitors local CPU and RAM headroom thresholds in real time, intercepts eligible heavy compute/batch workloads (Python scripts, Node batches, Cargo/Rust compiles, compute binaries) when local headroom is exceeded, dispatches them to the best peer, and returns outputs and artifacts back to the sender.
 - **Distributed 3D Rendering & Media Processing**: Offloads heavy **Blender** scene renders and **FFmpeg** video transcoding/encoding tasks across higher-headroom machines on the LAN.
 - **Local LLM Serving & Multi-Node Layer Splitting (`llama.cpp` + `ggml-rpc`)**: Runs an OpenAI & Ollama-compatible local gateway (`127.0.0.1:11434`) that routes or splits large `.gguf` models across GPUs and RAM on connected peers.
 - **Background Cloud-Style Game Streaming**: Launches installed host games (Steam/Epic/standalone `.exe`) silently in background window mode (`PrintWindow` + targeted window input) and streams video + WASAPI audio directly into the Android app with an adaptive 16-button dual-stick PPSSPP-style overlay and per-game key customization.
@@ -71,7 +103,7 @@ mesh-compute/
 │   ├── mesh-daemon/        # Coordinator API, task scheduler, LLM gateway, stream relay
 │   ├── mesh-agent/         # Host telemetry, headroom guardrails, auto-offload supervisor
 │   ├── mesh-cli/           # CLI tools (mesh)
-│   ├── mesh-launch/        # Elevation & process launcher helper
+│   ├── mesh-launch/        # Holds a program while its copy runs elsewhere
 │   ├── desktop/            # Tauri host wrapper & React frontend
 │   └── android-build/      # All-in-one Android APK project & build script
 ├── crates/                 # Shared Rust workspace libraries (algorithms, classifier, security, etc.)
@@ -104,7 +136,7 @@ npm run build
 powershell -ExecutionPolicy Bypass -File apps\android-build\build-apk.ps1
 
 # 3. Build Release Rust binaries
-cargo build --release -p mesh-daemon -p mesh-agent -p mesh-desktop -p mesh-cli -p mesh-launch
+cargo build --release -p mesh-daemon -p mesh-agent -p mesh-desktop -p mesh-cli -p mesh-launch -p mesh-guest
 
 # 4. Package Windows Installer
 powershell -ExecutionPolicy Bypass -File installer\prepare-redist.ps1
