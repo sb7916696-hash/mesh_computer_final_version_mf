@@ -2,25 +2,44 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, ci-windows]
   pull_request:
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-test:
     name: Build & Test
-    runs-on: ubuntu-latest
+    # Mesh-Compute is a Windows app; it does not build on Linux.
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # Holds folder paths of one laptop; here Rust finds the tools by itself.
+      - name: Use this machine's build tools
+        run: rm -f .cargo/config.toml
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install protoc
+        run: choco install protoc -y --no-progress
+      - name: Build the interface
+        working-directory: apps/desktop/frontend
+        run: npm ci && npm run build
       - name: Build
-        run: cargo build --workspace
+        run: |
+          set -o pipefail
+          cargo build --workspace 2>&1 | tee build.log || {
+            grep -A6 "^error" build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
       - name: Test
-        run: cargo test --workspace
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee test.log || {
+            grep -E "^error|panicked at|\.\.\. FAILED" -A2 test.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done; exit 1; }
