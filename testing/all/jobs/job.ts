@@ -1,0 +1,1 @@
+import { hostname } from 'node:os'; interface Answer { primes: number } let c: number = 0; for (let n = 2; n < 12e6; n++) { let p = true; for (let d = 2; d * d <= n; d++) if (n % d === 0) { p = false; break } if (p) c++ } const answer: Answer = { primes: c }; console.log('primes', answer.primes, '\nran on', hostname())

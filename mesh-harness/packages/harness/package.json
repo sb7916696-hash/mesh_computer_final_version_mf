@@ -1,0 +1,33 @@
+{
+  "name": "@harness-studio/harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "thevel": "dist/cli.js",
+    "harness": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@harness-studio/providers": "*",
+    "@harness-studio/shared": "*",
+    "@napi-rs/keyring": "^2.1.2",
+    "better-sqlite3": "^13.0.3",
+    "fast-glob": "^3.3.3",
+    "jpeg-js": "^0.4.4",
+    "zod": "^4.1.13"
+  },
+  "optionalDependencies": {
+    "@jitsi/robotjs": "0.6.24",
+    "@nut-tree-fork/libnut-win32": "2.7.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "typescript": "^5.9.3"
+  }
+}

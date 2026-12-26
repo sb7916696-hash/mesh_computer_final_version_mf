@@ -1,0 +1,455 @@
+{
+ "source": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+ "fetched": "2026-11-08",
+ "version": "1.0.0",
+ "agents": [
+  {
+   "id": "agoragentic-acp",
+   "name": "Agoragentic",
+   "npx": {
+    "package": "agoragentic-mcp",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "amp-acp",
+   "name": "Amp",
+   "binary": {
+    "cmd": "amp-acp.exe",
+    "args": []
+   }
+  },
+  {
+   "id": "antigravity-acp",
+   "name": "Google Antigravity",
+   "binary": {
+    "cmd": "./agy_acp_server.exe",
+    "args": []
+   }
+  },
+  {
+   "id": "auggie",
+   "name": "Auggie CLI",
+   "npx": {
+    "package": "@augmentcode/auggie",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "autohand",
+   "name": "Autohand Code",
+   "binary": {
+    "cmd": "./autohand.exe",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "bob",
+   "name": "Bob",
+   "npx": {
+    "package": "@ibm/bob",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "claude-acp",
+   "name": "Claude Agent",
+   "npx": {
+    "package": "@agentclientprotocol/claude-agent-acp",
+    "args": []
+   }
+  },
+  {
+   "id": "cline",
+   "name": "Cline",
+   "npx": {
+    "package": "cline",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "codebuddy-code",
+   "name": "Codebuddy Code",
+   "npx": {
+    "package": "@tencent-ai/codebuddy-code",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "codex-acp",
+   "name": "Codex",
+   "npx": {
+    "package": "@agentclientprotocol/codex-acp",
+    "args": []
+   }
+  },
+  {
+   "id": "cortex-code",
+   "name": "Cortex Code",
+   "binary": {
+    "cmd": "./coco-1.0.73+180523.e6179a031de9-windows-amd64/cortex.exe",
+    "args": [
+     "acp",
+     "serve"
+    ]
+   }
+  },
+  {
+   "id": "corust-agent",
+   "name": "Corust Agent",
+   "binary": {
+    "cmd": "./corust-agent-acp.exe",
+    "args": []
+   }
+  },
+  {
+   "id": "crow-cli",
+   "name": "crow-cli",
+   "binary": {
+    "cmd": "./crow-cli.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "binary": {
+    "cmd": "./dist-package\\cursor-agent.cmd",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "deepagents",
+   "name": "DeepAgents",
+   "npx": {
+    "package": "deepagents-acp",
+    "args": []
+   }
+  },
+  {
+   "id": "devin",
+   "name": "Devin",
+   "binary": {
+    "cmd": "./bin\\devin.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "dimcode",
+   "name": "DimCode",
+   "npx": {
+    "package": "dimcode",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "dirac",
+   "name": "Dirac",
+   "npx": {
+    "package": "dirac-cli",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "factory-droid",
+   "name": "Factory Droid",
+   "npx": {
+    "package": "droid",
+    "args": [
+     "exec",
+     "--output-format",
+     "acp-daemon"
+    ]
+   }
+  },
+  {
+   "id": "fast-agent",
+   "name": "fast-agent",
+   "uvx": {
+    "package": "fast-agent-acp",
+    "args": [
+     "-x"
+    ]
+   }
+  },
+  {
+   "id": "gemini",
+   "name": "Gemini CLI",
+   "npx": {
+    "package": "@google/gemini-cli",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "github-copilot-cli",
+   "name": "GitHub Copilot",
+   "npx": {
+    "package": "@github/copilot",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "glm-acp-agent",
+   "name": "GLM Agent",
+   "npx": {
+    "package": "glm-acp-agent",
+    "args": []
+   }
+  },
+  {
+   "id": "goose",
+   "name": "goose",
+   "binary": {
+    "cmd": "./goose-package\\goose.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "grok-build",
+   "name": "Grok Build",
+   "npx": {
+    "package": "@xai-official/grok",
+    "args": [
+     "agent",
+     "stdio"
+    ]
+   }
+  },
+  {
+   "id": "harn",
+   "name": "Harn",
+   "binary": {
+    "cmd": "harn.exe",
+    "args": [
+     "serve",
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "junie",
+   "name": "Junie",
+   "binary": {
+    "cmd": "./junie/junie.exe",
+    "args": [
+     "--acp=true"
+    ]
+   }
+  },
+  {
+   "id": "kilo",
+   "name": "Kilo",
+   "npx": {
+    "package": "@kilocode/cli",
+    "args": [
+     "acp"
+    ]
+   },
+   "binary": {
+    "cmd": "./kilo.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "kimchi",
+   "name": "Kimchi",
+   "binary": {
+    "cmd": "./bin/kimchi.exe",
+    "args": [
+     "--mode",
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "kimi",
+   "name": "Kimi CLI (Legacy)",
+   "binary": {
+    "cmd": "./kimi.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "kimi-code",
+   "name": "Kimi Code",
+   "npx": {
+    "package": "@moonshot-ai/kimi-code",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro CLI",
+   "binary": {
+    "cmd": "./kirocli/bin/kiro-cli",
+    "args": [
+     "acp",
+     "--agent-engine=v3"
+    ]
+   }
+  },
+  {
+   "id": "minimax-code",
+   "name": "MiniMax Code",
+   "npx": {
+    "package": "@minimax-ai/code",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "minion-code",
+   "name": "Minion Code",
+   "uvx": {
+    "package": "minion-code",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "mistral-vibe",
+   "name": "Mistral Vibe",
+   "binary": {
+    "cmd": "./vibe-acp.exe",
+    "args": []
+   }
+  },
+  {
+   "id": "nova",
+   "name": "Nova",
+   "npx": {
+    "package": "@compass-ai/nova",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "binary": {
+    "cmd": "./opencode.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "opencode-v2",
+   "name": "OpenCode V2",
+   "binary": {
+    "cmd": "./opencode.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "pi-acp",
+   "name": "pi ACP",
+   "npx": {
+    "package": "pi-acp",
+    "args": []
+   }
+  },
+  {
+   "id": "poolside",
+   "name": "Poolside",
+   "binary": {
+    "cmd": "./pool-windows-amd64.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "qoder",
+   "name": "Qoder CLI",
+   "npx": {
+    "package": "@qoder-ai/qodercli",
+    "args": [
+     "--acp"
+    ]
+   }
+  },
+  {
+   "id": "qwen-code",
+   "name": "Qwen Code",
+   "npx": {
+    "package": "@qwen-code/qwen-code",
+    "args": [
+     "--acp",
+     "--experimental-skills"
+    ]
+   }
+  },
+  {
+   "id": "sigit",
+   "name": "siGit Code",
+   "npx": {
+    "package": "@smbcloud/sigit",
+    "args": []
+   },
+   "binary": {
+    "cmd": "./sigit-win-amd64.exe",
+    "args": []
+   }
+  },
+  {
+   "id": "stakpak",
+   "name": "Stakpak",
+   "binary": {
+    "cmd": "./stakpak.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  },
+  {
+   "id": "vtcode",
+   "name": "VT Code",
+   "binary": {
+    "cmd": "vtcode.exe",
+    "args": [
+     "acp"
+    ]
+   }
+  }
+ ]
+}

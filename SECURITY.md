@@ -24,4 +24,6 @@ Out of scope: third-party sidecars (Ollama, Prima.cpp, etc.), OS-level vulnerabi
 
 ## Security Defaults
 
-Mesh-Compute ships secure defaults: authenticated workers required, user consent required, untrusted execution disabled. Do not disable these in production without review.
+Only devices with the room code can join, and people must accept a warning first.
+
+A room is for people who trust each other. Programs from other devices in the room run under your own Windows account and are not sandboxed: they can open your files and use your network. While one of your programs runs on another device, that device can read this one's files, except Windows' own, known places for passwords and keys, and personal folders the program does not work in.

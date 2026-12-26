@@ -178,9 +178,9 @@ export default function OverviewView({
           </div>
           <div style={{ borderColor: 'var(--line)' }}>
             <Figure
-              label="Offloaded out"
+              label="Running elsewhere"
               value={offloaded.filter((t) => !['completed', 'failed', 'cancelled'].includes(t.state.toLowerCase())).length}
-              hint="work this device sent elsewhere"
+              hint="this device's work on other devices"
             />
           </div>
           <div style={{ borderColor: 'var(--line)' }}>
@@ -204,7 +204,7 @@ export default function OverviewView({
                     ? 'panic safe mode is engaged'
                     : device?.safety?.observe_only || device?.safety?.paused
                       ? 'paused: observe-only'
-                      : 'the donation gate is open'
+                      : 'ready to run work for other devices'
               }
             />
           </div>

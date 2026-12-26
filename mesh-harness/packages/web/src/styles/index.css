@@ -1,0 +1,431 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens — one place, two themes (spec 16 §Aesthetics).
+ * Components never hard-code colours; they reference the semantic utilities
+ * generated from these variables (`bg-surface`, `text-muted`, `border-line`).
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --hs-canvas: #09090b;
+  --hs-surface: #111113;
+  --hs-surface-2: #18181b;
+  --hs-surface-3: #212124;
+  --hs-line: #27272a;
+  --hs-line-strong: #3f3f46;
+  --hs-fg: #e4e4e7;
+  --hs-muted: #a1a1aa;
+  --hs-faint: #8e8e97;
+  --hs-accent: #60a5fa;
+  --hs-accent-fg: #0b1220;
+  --hs-ok: #4ade80;
+  --hs-warn: #fbbf24;
+  --hs-danger: #f87171;
+  --hs-add-bg: #052e1a;
+  --hs-add-fg: #86efac;
+  --hs-del-bg: #3b0a12;
+  --hs-del-fg: #fca5a5;
+  --hs-code-bg: #0d0d10;
+  --hs-overlay: rgb(0 0 0 / 0.6);
+  --hs-shadow: 0 18px 48px rgb(0 0 0 / 0.55);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --hs-canvas: #fafafa;
+  --hs-surface: #ffffff;
+  --hs-surface-2: #f4f4f5;
+  --hs-surface-3: #ececee;
+  --hs-line: #e4e4e7;
+  --hs-line-strong: #d4d4d8;
+  --hs-fg: #18181b;
+  --hs-muted: #52525b;
+  --hs-faint: #63636b;
+  --hs-accent: #2563eb;
+  --hs-accent-fg: #ffffff;
+  --hs-ok: #15803d;
+  --hs-warn: #b45309;
+  --hs-danger: #b91c1c;
+  --hs-add-bg: #e8f7ee;
+  --hs-add-fg: #166534;
+  --hs-del-bg: #fdecee;
+  --hs-del-fg: #9f1239;
+  --hs-code-bg: #f7f7f8;
+  --hs-overlay: rgb(24 24 27 / 0.35);
+  --hs-shadow: 0 18px 48px rgb(24 24 27 / 0.18);
+}
+
+@theme inline {
+  --color-canvas: var(--hs-canvas);
+  --color-surface: var(--hs-surface);
+  --color-surface-2: var(--hs-surface-2);
+  --color-surface-3: var(--hs-surface-3);
+  --color-line: var(--hs-line);
+  --color-line-strong: var(--hs-line-strong);
+  --color-fg: var(--hs-fg);
+  --color-muted: var(--hs-muted);
+  --color-faint: var(--hs-faint);
+  --color-accent: var(--hs-accent);
+  --color-accent-fg: var(--hs-accent-fg);
+  --color-ok: var(--hs-ok);
+  --color-warn: var(--hs-warn);
+  --color-danger: var(--hs-danger);
+  --color-add-bg: var(--hs-add-bg);
+  --color-add-fg: var(--hs-add-fg);
+  --color-del-bg: var(--hs-del-bg);
+  --color-del-fg: var(--hs-del-fg);
+  --color-code-bg: var(--hs-code-bg);
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  --radius-sm: 3px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--hs-canvas);
+  color: var(--hs-fg);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--hs-accent) 35%, transparent);
+}
+
+/* Compact OpenCode-style scrollbars. */
+.hs-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hs-line-strong) transparent;
+}
+.hs-scroll::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+.hs-scroll::-webkit-scrollbar-thumb {
+  background: var(--hs-line-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.hs-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Dense tool-card body text. */
+.hs-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+
+.hs-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Streaming caret — the only ambient animation besides spinners/pulses. */
+.hs-caret::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 13px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--hs-accent);
+  animation: hs-blink 1.05s steps(2, start) infinite;
+}
+
+@keyframes hs-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+@keyframes hs-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.hs-pulse {
+  animation: hs-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes hs-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.hs-spin {
+  animation: hs-spin 0.9s linear infinite;
+}
+
+/* Task animations: one small, purposeful motion per kind of work. */
+.vel-ring-track {
+  opacity: 0.22;
+}
+.vel-ring-arc {
+  transform-origin: 12px 12px;
+  animation: hs-spin 1.1s linear infinite;
+}
+.vel-ring-core {
+  fill: currentColor;
+  stroke: none;
+  transform-origin: 12px 12px;
+  animation: vel-breathe 1.6s ease-in-out infinite;
+}
+@keyframes vel-breathe {
+  0%,
+  100% {
+    transform: scale(0.65);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+}
+
+/* The quill's nib tracks the leading edge of the ink. */
+.vel-quill {
+  transform-origin: 3.5px 19.5px;
+  animation: vel-quill-write 1.8s ease-in-out infinite;
+}
+@keyframes vel-quill-write {
+  0% {
+    transform: translate(0, 0) rotate(-3deg);
+  }
+  20% {
+    transform: translate(2.6px, -0.7px) rotate(5deg);
+  }
+  40% {
+    transform: translate(5.2px, 0) rotate(-4deg);
+  }
+  60% {
+    transform: translate(7.8px, -0.7px) rotate(5deg);
+  }
+  80% {
+    transform: translate(10.4px, 0) rotate(-3deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(12px, -0.4px) rotate(0deg);
+    opacity: 0.6;
+  }
+}
+.vel-ink {
+  stroke-dasharray: 100;
+  animation: vel-ink-draw 1.8s ease-in-out infinite;
+  opacity: 0.75;
+}
+@keyframes vel-ink-draw {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.vel-pencil {
+  transform-origin: 5px 18.5px;
+  animation: vel-pencil-mark 1.5s ease-in-out infinite;
+}
+@keyframes vel-pencil-mark {
+  0%,
+  100% {
+    transform: translateX(0) rotate(0deg);
+  }
+  50% {
+    transform: translateX(8px) rotate(-5deg);
+  }
+}
+
+.vel-scan {
+  animation: vel-scan-sweep 1.6s ease-in-out infinite alternate;
+  opacity: 0.85;
+}
+@keyframes vel-scan-sweep {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(8px);
+  }
+}
+.vel-page-line {
+  animation: vel-line-fade 1.6s ease-in-out infinite;
+}
+@keyframes vel-line-fade {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.vel-lens {
+  animation: vel-lens-search 2s ease-in-out infinite;
+}
+@keyframes vel-lens-search {
+  0%,
+  100% {
+    transform: translate(0, 0);
+  }
+  25% {
+    transform: translate(3px, 0);
+  }
+  50% {
+    transform: translate(3px, 3px);
+  }
+  75% {
+    transform: translate(0, 3px);
+  }
+}
+
+.vel-cursor {
+  fill: currentColor;
+  stroke: none;
+  animation: hs-blink 1s steps(2, start) infinite;
+}
+
+.vel-meridian {
+  transform-origin: 12px 12px;
+  animation: vel-meridian-turn 1.8s linear infinite;
+}
+@keyframes vel-meridian-turn {
+  from {
+    transform: scaleX(2.2);
+  }
+  50% {
+    transform: scaleX(0.1);
+  }
+  to {
+    transform: scaleX(2.2);
+  }
+}
+
+.vel-orbit {
+  transform-origin: 12px 12px;
+  animation: hs-spin 1.8s linear infinite;
+}
+.vel-solid {
+  fill: currentColor;
+  stroke: none;
+}
+
+.vel-tick {
+  stroke-dasharray: 100;
+  animation: vel-tick-draw 1.8s ease-out infinite;
+}
+@keyframes vel-tick-draw {
+  from {
+    stroke-dashoffset: 100;
+  }
+  55%,
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.vel-hourglass {
+  transform-origin: 12px 12px;
+  animation: vel-hourglass-flip 2.4s ease-in-out infinite;
+}
+@keyframes vel-hourglass-flip {
+  0%,
+  70% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(180deg);
+  }
+}
+
+.vel-squeeze-top {
+  animation: vel-squeeze-down 1.4s ease-in-out infinite;
+}
+.vel-squeeze-bottom {
+  animation: vel-squeeze-up 1.4s ease-in-out infinite;
+}
+@keyframes vel-squeeze-down {
+  50% {
+    transform: translateY(4px);
+  }
+}
+@keyframes vel-squeeze-up {
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.vel-delay-1 {
+  animation-delay: 0.2s;
+}
+.vel-delay-2 {
+  animation-delay: 0.4s;
+}
+
+.vel-shimmer {
+  color: var(--hs-muted);
+  background: linear-gradient(
+    90deg,
+    var(--hs-muted) 0%,
+    var(--hs-muted) 40%,
+    var(--hs-fg) 50%,
+    var(--hs-muted) 60%,
+    var(--hs-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: vel-shimmer-sweep 2.2s linear infinite;
+}
+@keyframes vel-shimmer-sweep {
+  from {
+    background-position: 110% 0;
+  }
+  to {
+    background-position: -110% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vel-shimmer {
+    -webkit-text-fill-color: currentColor;
+    background: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+  .hs-caret::after {
+    display: none;
+  }
+}

@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Mesh-Compute resident agent - LaunchAgent (per-user, GUI session).
+
+  Template. packaging/macos/install-agent.sh substitutes its placeholder
+  tokens into ~/Library/LaunchAgents/com.mesh.agent.plist. launchd does NOT
+  expand "~", so every path here must be absolute; that is why the tokens
+  exist instead of a literal tilde.
+
+  Why a LaunchAgent: the agent shows OS notifications, and only a process in
+  the user's Aqua session can do that. A LaunchDaemon would run as root with no
+  GUI session and no notifications.
+
+  KeepAlive/SuccessfulExit=false restarts the agent only after an unsuccessful
+  exit. A clean exit (SIGINT, operator stop) stays stopped, so `launchctl bootout`
+  is not fought by launchd. ThrottleInterval keeps a crash loop from spinning.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mesh.agent</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__MESH_BINARY__</string>
+        <string>--data-dir</string>
+        <string>__MESH_DATA_DIR__</string>
+        <string>--coordinator</string>
+        <string>__MESH_COORDINATOR__</string>
+        <string>--control-port</string>
+        <string>9797</string>
+        <string>__MESH_EXTRA_ARG__</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__MESH_DATA_DIR__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+
+    <key>StandardOutPath</key>
+    <string>__MESH_LOG__</string>
+
+    <key>StandardErrorPath</key>
+    <string>__MESH_LOG__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>mesh_agent=info</string>
+    </dict>
+</dict>
+</plist>

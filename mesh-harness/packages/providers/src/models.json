@@ -1,0 +1,15 @@
+{
+  "$comment": "The models available before any key is added: Anthropic's current line-up, from its public documentation, 2026-10. Prices are USD per 1M tokens. Every other provider's models come live from that provider once its key is added, and a key for Anthropic replaces this list with the account's own.",
+  "entries": [
+    { "provider": "anthropic", "id": "claude-opus-5-5", "displayName": "Claude Opus 5.5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 4, "outputCostPerMTok": 20 },
+    { "provider": "anthropic", "id": "claude-fable-5-1", "displayName": "Claude Fable 5.1", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 10, "outputCostPerMTok": 50 },
+    { "provider": "anthropic", "id": "claude-sonnet-5-5", "displayName": "Claude Sonnet 5.5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 2, "outputCostPerMTok": 10 },
+    { "provider": "anthropic", "id": "claude-haiku-5-5", "displayName": "Claude Haiku 5.5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 0.1, "outputCostPerMTok": 0.5 },
+    { "provider": "anthropic", "id": "claude-fable-5", "displayName": "Claude Fable 5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 10, "outputCostPerMTok": 50 },
+    { "provider": "anthropic", "id": "claude-opus-5", "displayName": "Claude Opus 5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 5, "outputCostPerMTok": 25 },
+    { "provider": "anthropic", "id": "claude-opus-4-8", "displayName": "Claude Opus 4.8", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 5, "outputCostPerMTok": 25 },
+    { "provider": "anthropic", "id": "claude-sonnet-5", "displayName": "Claude Sonnet 5", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 2, "outputCostPerMTok": 10 },
+    { "provider": "anthropic", "id": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6", "contextWindow": 1000000, "maxOutputTokens": 128000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 3, "outputCostPerMTok": 15 },
+    { "provider": "anthropic", "id": "claude-haiku-4-5", "displayName": "Claude Haiku 4.5", "contextWindow": 200000, "maxOutputTokens": 64000, "supportsVision": true, "supportsTools": true, "supportsThinking": true, "inputCostPerMTok": 1, "outputCostPerMTok": 5 }
+  ]
+}

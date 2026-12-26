@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mesh-types = { path = "../../crates/mesh-types" }
+mesh-winplat = { path = "../../crates/mesh-winplat" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

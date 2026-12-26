@@ -55,7 +55,7 @@ use windows::Win32::System::Threading::{
 pub const DEFAULT_AGENT_PIPE: &str = r"\\.\pipe\mesh-agent";
 
 /// Hard deadline for agent connection and launch decision before failing open.
-pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_millis(150);
+pub const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum JSON control frame size (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -110,6 +110,8 @@ pub enum RemoteStreamFrame {
     Stdout { data: Vec<u8> },
     Stderr { data: Vec<u8> },
     Exit { code: i32 },
+    /// The program is waiting for typing.
+    Ask,
 }
 
 /// Launcher runtime configuration.
@@ -188,9 +190,16 @@ pub fn run_target(
                 })
             }
             DecisionAction::Remote => {
+                // Tell the agent we are still waiting; without this it must not
+                // run the job, or one that gave up would run it twice.
+                write_pipe_frame(&pipe_handle, &true, Some(Duration::from_secs(5)))?;
                 let mut stdout = std::io::stdout().lock();
                 let mut stderr = std::io::stderr().lock();
-                let code = stream_remote_execution(pipe_handle, &mut stdout, &mut stderr)?;
+                let mut code = stream_remote_execution(pipe_handle, &mut stdout, &mut stderr)?;
+                // No device could start it, so it must still happen here.
+                if code == -999 {
+                    code = spawn_bypass_ifeo(target_exe, &command_line, Some(&cwd), None)?;
+                }
                 Ok(LaunchOutcome {
                     mode: LaunchMode::RemoteForwarded,
                     exit_code: code,
@@ -223,9 +232,30 @@ pub fn stream_remote_execution<O: Write, E: Write>(
     stdout_sink: &mut O,
     stderr_sink: &mut E,
 ) -> Result<i32, LaunchError> {
+    let pipe = std::sync::Arc::new(pipe);
+    let mut ask = None;
     loop {
         let frame: RemoteStreamFrame = read_pipe_frame(&pipe, None)?;
         match frame {
+            RemoteStreamFrame::Ask => {
+                // On its own thread, so output is still shown while it waits.
+                let ask = ask.get_or_insert_with(|| {
+                    let (ask, asked) = std::sync::mpsc::channel::<()>();
+                    let pipe = pipe.clone();
+                    std::thread::spawn(move || {
+                        while asked.recv().is_ok() {
+                            let mut text = vec![0u8; 32 * 1024];
+                            let read = std::io::Read::read(&mut std::io::stdin(), &mut text).unwrap_or(0);
+                            text.truncate(read);
+                            if write_pipe_frame(&pipe, &text, None).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    ask
+                });
+                let _ = ask.send(());
+            }
             RemoteStreamFrame::Stdout { data } => {
                 stdout_sink.write_all(&data)?;
                 stdout_sink.flush()?;
@@ -241,6 +271,10 @@ pub fn stream_remote_execution<O: Write, E: Write>(
 
 /// RAII wrapper for a Win32 `HANDLE`.
 pub struct PipeHandle(HANDLE);
+// SAFETY: a pipe handle may be used from any thread, and every read and write
+// here brings its own OVERLAPPED.
+unsafe impl Send for PipeHandle {}
+unsafe impl Sync for PipeHandle {}
 
 impl PipeHandle {
     pub fn raw(&self) -> HANDLE {
@@ -722,14 +756,12 @@ fn quote_windows_arg(arg: &str) -> String {
     quoted
 }
 
+/// The caller's whole environment: a program moved to another laptop must see
+/// the same settings. It goes to this laptop's agent only.
 fn collect_minimal_env() -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    for key in ["PATH", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "TEMP"] {
-        if let Ok(val) = std::env::var(key) {
-            env.insert(key.to_string(), val);
-        }
-    }
-    env
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -856,7 +888,7 @@ mod tests {
         let start = Instant::now();
         let cfg = LauncherConfig {
             pipe_name,
-            decision_timeout: DEFAULT_DECISION_TIMEOUT,
+            decision_timeout: Duration::from_millis(150),
         };
         let outcome = run_target(
             &cmd_exe_path(),

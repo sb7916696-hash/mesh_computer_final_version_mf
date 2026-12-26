@@ -206,6 +206,7 @@ impl Coordinator {
             "display_name": display_name,
             "role": "HYBRID",
             "public_key": "",
+            "session": session(),
             "capabilities": capabilities,
         });
         let response = self
@@ -476,8 +477,37 @@ fn error_message(body: &[u8]) -> String {
 }
 
 
+/// This start of Mesh, so that the room can tell a restart, which loses the
+/// jobs running here, from Wi-Fi that was away for a moment.
+fn session() -> &'static str {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
 /// How often the supervisor proves the node is still alive.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What this machine offers for models: the `llm` runtime, and the llama.cpp
+/// RPC device another node places layers on.
+///
+/// Every heartbeat replaces the capabilities the coordinator holds, so leaving
+/// these out erased them five seconds after they were first reported and no
+/// layer split could ever find a second device.
+fn with_model_offer(mut caps: NodeCapabilities) -> NodeCapabilities {
+    if !caps.runtimes.iter().any(|r| r.eq_ignore_ascii_case("llm")) {
+        caps.runtimes.push("llm".to_string());
+    }
+    if crate::worker::RESTING.load(Ordering::Relaxed) {
+        caps.runtimes.push(mesh_daemon::router::RESTING.to_string());
+    }
+    caps.rpc_endpoint = mesh_daemon::rpc_device::endpoint();
+    for label in mesh_daemon::router::installed_tool_labels() {
+        if !caps.runtimes.contains(label) {
+            caps.runtimes.push(label.clone());
+        }
+    }
+    caps
+}
 
 /// Keep this node registered for as long as the agent runs.
 ///
@@ -492,6 +522,9 @@ pub async fn supervise(
     registered: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Starting the device waits for its socket, so keep it off the runtime.
+    let _ = tokio::task::spawn_blocking(mesh_daemon::rpc_device::start).await;
+
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes immediately; registration happens before it.
@@ -500,7 +533,7 @@ pub async fn supervise(
 
     loop {
         // --- registration ------------------------------------------------
-        let caps = capabilities.read().await.clone();
+        let caps = with_model_offer(capabilities.read().await.clone());
         match coordinator.register(&display_name, &caps).await {
             Ok(response) => {
                 registered.store(true, Ordering::Relaxed);
@@ -533,28 +566,8 @@ pub async fn supervise(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                let caps = capabilities.read().await.clone();
-                match coordinator.heartbeat(&caps).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        registered.store(false, Ordering::Relaxed);
-                        tracing::warn!(node = %node_id, "coordinator lost our registration; re-registering");
-                        let caps = capabilities.read().await.clone();
-                        match coordinator.register(&display_name, &caps).await {
-                            Ok(_) => {
-                                registered.store(true, Ordering::Relaxed);
-                                tracing::info!(node = %node_id, "re-registered with coordinator");
-                            }
-                            Err(e) => {
-                                tracing::warn!(node = %node_id, "re-registration failed: {e}")
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        registered.store(false, Ordering::Relaxed);
-                        tracing::warn!(node = %node_id, "heartbeat failed: {e}");
-                    }
-                }
+                let caps = with_model_offer(capabilities.read().await.clone());
+                beat(&coordinator, &display_name, &caps, &registered).await;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -566,9 +579,61 @@ pub async fn supervise(
     }
 }
 
+/// One heartbeat, and what it says about our place in the room.
+async fn beat(coordinator: &Coordinator, display_name: &str, caps: &NodeCapabilities, registered: &AtomicBool) {
+    let node_id = &coordinator.node_id;
+    match coordinator.heartbeat(caps).await {
+        // Also after a failed one: the room keeps our place while Wi-Fi is away
+        // for a moment, and nothing would leave this laptop otherwise.
+        Ok(true) => registered.store(true, Ordering::Relaxed),
+        Ok(false) => {
+            registered.store(false, Ordering::Relaxed);
+            tracing::warn!(node = %node_id, "coordinator lost our registration; re-registering");
+            match coordinator.register(display_name, caps).await {
+                Ok(_) => {
+                    registered.store(true, Ordering::Relaxed);
+                    tracing::info!(node = %node_id, "re-registered with coordinator");
+                }
+                Err(e) => tracing::warn!(node = %node_id, "re-registration failed: {e}"),
+            }
+        }
+        Err(e) => {
+            registered.store(false, Ordering::Relaxed);
+            tracing::warn!(node = %node_id, "heartbeat failed: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A laptop that joined could send nothing more after Wi-Fi dropped once.
+    #[tokio::test]
+    async fn a_dropped_heartbeat_is_forgotten_when_the_next_arrives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let room = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coordinator = Coordinator::new(format!("http://{}", room.local_addr().unwrap()), "node-1");
+        let registered = AtomicBool::new(true);
+        let caps = NodeCapabilities::default();
+
+        drop(room);
+        beat(&coordinator, "me", &caps, &registered).await;
+        assert!(!registered.load(Ordering::Relaxed));
+
+        let room = tokio::net::TcpListener::bind(coordinator.base().trim_start_matches("http://")).await.unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = room.accept().await.unwrap();
+            let mut asked = vec![0u8; 64 * 1024];
+            let _ = stream.read(&mut asked).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                .await
+                .unwrap();
+        });
+        beat(&coordinator, "me", &caps, &registered).await;
+        assert!(registered.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn base_url_is_normalized_once() {

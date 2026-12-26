@@ -17,7 +17,7 @@ One laptop is often overloaded while another sits idle next to it. Mesh-Compute 
 - **Work in both directions.** Any laptop in the room can send work and receive it.
 - **Stream games** and split large language models between devices.
 
-In our test, 66 of 69 kinds of task ran on the other laptop with a correct result. See [the full list](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/testing/RESULTS.md).
+In our test, 66 of 69 kinds of task ran on the other laptop with a correct result. See [the full list](testing/RESULTS.md).
 
 ### What it can't do
 
@@ -32,13 +32,11 @@ In our test, 66 of 69 kinds of task ran on the other laptop with a correct resul
 
 This is a beta. Training on a graphics card, and PHP, Ruby, Go and R, have not been tested. Game streaming and model splitting were not retested for 1.0.0.
 
-> **Only share a room with people you trust.** While your program runs on another laptop, that laptop can read files on yours, except known places for passwords and keys and personal folders the program does not work in. Programs from other people run under your Windows account and can open your files. See [SECURITY.md](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/SECURITY.md).
+> **Only share a room with people you trust.** While your program runs on another laptop, that laptop can read files on yours, except known places for passwords and keys and personal folders the program does not work in. Programs from other people run under your Windows account and can open your files. See [SECURITY.md](SECURITY.md).
 
 ---
 
 ## Download
-
-The source code of 1.0.0 is on the [`release-v1.0.0` branch](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/tree/release-v1.0.0).
 
 Get the Windows installer (`MeshComputeSetup`) from the [**Releases page**](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/releases). Install the same version on every laptop. The installer is not signed, so Windows may warn you: choose **More info**, then **Run anyway**.
 
@@ -145,4 +143,4 @@ powershell -ExecutionPolicy Bypass -File installer\prepare-redist.ps1
 
 ## License
 
-Licensed under either [MIT](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/LICENSE-MIT) or [Apache 2.0](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/LICENSE-APACHE), as you choose. The installer also includes [other programs with their own licences](https://github.com/sb7916696-hash/mesh_computer_final_version_mf/blob/release-v1.0.0/installer/licenses/THIRD-PARTY.txt).
+Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose. The installer also includes [other programs with their own licences](installer/licenses/THIRD-PARTY.txt).

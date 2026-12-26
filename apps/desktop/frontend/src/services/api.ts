@@ -391,6 +391,18 @@ export interface SettingsView extends Settings {
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 export function getBrowserCoordinator(): string {
+  // Opened as a website from a mesh server: that server is the coordinator,
+  // whatever an earlier screen saved, so
+  // a phone or second laptop needs no address typed in.
+  if (
+    !isTauri &&
+    typeof window !== 'undefined' &&
+    !window.MeshAndroid &&
+    window.location.protocol.startsWith('http') &&
+    (import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD === true
+  ) {
+    return window.location.origin
+  }
   if (typeof window !== 'undefined' && window.localStorage) {
     const saved = localStorage.getItem('mesh_coordinator_url')
     if (saved && saved.trim()) return saved.trim()
@@ -438,6 +450,35 @@ export function isUnreachable(error: unknown): boolean {
 /** True when a loopback service answered but rejected the control token. */
 export function isUnauthorized(error: unknown): boolean {
   return error instanceof ApiError && error.unauthorized
+}
+
+export interface RemoteJob {
+  id: string
+  command: string
+  state: string
+  device: string | null
+  port: number | null
+  output: string
+  /** Set while the program's window is open on the other laptop. */
+  window: string | null
+}
+
+export type AppRule = 'auto' | 'allow' | 'always' | 'never'
+
+/** What Mesh may move without being asked. */
+export interface Moving {
+  everything: boolean
+  when_idle: boolean
+}
+
+export interface AppRecord {
+  name: string
+  rule: AppRule
+  peak_memory_bytes: number
+  peak_cpu_percent: number
+  runs: number
+  avg_duration_s: number
+  last_seen_ms: number
 }
 
 async function agentCommand<T>(name: string): Promise<T> {
@@ -684,7 +725,7 @@ export function getMobileAgentStatus(): AgentStatus {
       reserve_memory_bytes: 1024 * 1024 * 1024,
       reserve_vram_bytes: 256 * 1024 * 1024,
       reserve_storage_bytes: 2 * 1024 * 1024 * 1024,
-      max_concurrent_tasks: 2,
+      max_concurrent_tasks: 4,
       min_speedup: 1.5,
       min_battery_percent: 20,
       allow_on_battery: true,
@@ -964,6 +1005,20 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, message: string)
 export const api = {
   isDesktop: isTauri,
 
+  openPlayer: (game: string) => invoke<void>('open_player', { game }),
+  closePlayer: () => invoke<void>('close_player'),
+
+  /** Where the player's video comes from, and the ID its seat is held under.
+   *  Both must match what `streamPlay` used, or the host has no seat for us:
+   *  the picture stays black and every click is dropped. */
+  playerTarget: async (): Promise<{ base: string; nodeId: string }> => {
+    if (!isTauri) {
+      return { base: getBrowserCoordinator(), nodeId: localStorage.getItem('mesh_node_id') ?? '' }
+    }
+    const [settings, identity] = await Promise.all([api.settings(), api.agentIdentity()])
+    return { base: settings.coordinator_url.replace(/\/+$/, ''), nodeId: identity.node_id ?? '' }
+  },
+
   settings: async (): Promise<SettingsView> => {
     if (!isTauri) {
       const url = getBrowserCoordinator()
@@ -980,7 +1035,7 @@ export const api = {
         display_name: typeof window !== 'undefined' ? (localStorage.getItem('mesh_display_name') || 'Device') : 'Device',
         accept_remote_work: true,
         allow_on_battery: true,
-        max_concurrent_tasks: 2,
+        max_concurrent_tasks: 4,
         resolved_data_dir: '/data/user/0/com.meshcompute.app',
         identity_path: '/data/user/0/com.meshcompute.app/identity.json',
         identity_present: true,
@@ -1030,6 +1085,40 @@ export const api = {
 
   agentStatus: () => (isTauri ? agentCommand<AgentStatus>('agent_status') : Promise.resolve(getMobileAgentStatus())),
   agentTasks: () => (isTauri ? agentCommand<AgentTask[]>('agent_tasks') : Promise.resolve([])),
+  remoteJobs: (): Promise<RemoteJob[]> =>
+    isTauri ? invoke<Reply>('agent_remote', {}).then((r) => unwrap<RemoteJob[]>(r)) : Promise.resolve([]),
+
+  remoteStart: async (request: {
+    folder: string
+    program: string
+    args: string[]
+    port?: number
+    share?: boolean
+  }): Promise<RemoteJob> => unwrap<RemoteJob>(await invoke<Reply>('agent_remote', { request })),
+
+  remoteDo: async (id: string, action: 'stop' | 'window'): Promise<void> => {
+    await invoke<Reply>('agent_remote_do', { id, action })
+  },
+
+  llamaSplit: async (on?: boolean): Promise<boolean> =>
+    isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_llama_split', { on })).on : false,
+  moving: async (wish?: Moving): Promise<Moving> =>
+    isTauri
+      ? unwrap<Moving>(await invoke<Reply>('agent_moving', { wish }))
+      : { everything: false, when_idle: false },
+  dryRun: async (on?: boolean): Promise<boolean> =>
+    isTauri ? unwrap<{ on: boolean }>(await invoke<Reply>('agent_dry_run', { on })).on : false,
+  blocked: async (nodeId?: string, blocked?: boolean): Promise<string[]> =>
+    isTauri ? unwrap<{ blocked: string[] }>(await invoke<Reply>('blocked_devices', { nodeId, blocked })).blocked : [],
+  launchManaged: (): Promise<string[]> => (isTauri ? invoke<string[]>('launch_managed') : Promise.resolve([])),
+  setLaunchManaged: (exe: string, on: boolean) => invoke<void>('set_launch_managed', { exe, on }),
+
+  agentApps: (): Promise<AppRecord[]> =>
+    isTauri ? agentCommand<AppRecord[]>('agent_apps') : Promise.resolve([]),
+
+  agentAppRule: async (name: string, rule: AppRule): Promise<AppRecord[]> =>
+    unwrap<AppRecord[]>(await invoke<Reply>('agent_app_rule', { name, rule })),
+
   agentCancel: async (taskId: string): Promise<void> => {
     if (!isTauri) return
     unwrap<unknown>(await invoke<Reply>('agent_cancel', { taskId }))
@@ -1107,14 +1196,14 @@ export const api = {
       }),
     ),
 
-  streamAddGame: (path: string) =>
+  streamAddGame: (path: string, app = false) =>
     coordinatorCommand<{ game: StreamGame; games: StreamGame[] }>(
       'coordinator_stream',
-      { action: 'add', payload: { path } },
+      { action: 'add', payload: { path, app } },
       () =>
         browserJson<{ game: StreamGame; games: StreamGame[] }>('/api/v1/stream/library/add', {
           method: 'POST',
-          body: JSON.stringify({ path }),
+          body: JSON.stringify({ path, app }),
         }),
     ),
 
@@ -1165,6 +1254,13 @@ export const api = {
     ),
 
   streamInput: (events: Array<Record<string, unknown>>) => {
+    if (isTauri) {
+      return coordinatorCommand<{ ok: boolean; applied: number }>(
+        'coordinator_stream',
+        { action: 'input', payload: { events } },
+        () => Promise.reject(new Error('desktop only')),
+      )
+    }
     const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') : null
     const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ''
     return browserJson<{ ok: boolean; applied: number }>(`/api/v1/stream/input${q}`, {

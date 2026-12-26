@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mesh test</title>
+<style>
+  body { font: 16px/1.5 "Segoe UI", system-ui, sans-serif; margin: 0; background: #f4f5fa; color: #1b1e33; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px; }
+  h1 { font-size: 24px; margin: 0 0 20px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  .laptops { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .laptop { background: #fff; border: 1px solid #dfe2ee; border-radius: 10px; padding: 16px; }
+  .laptop b { display: block; font-size: 18px; overflow-wrap: anywhere; }
+  .on { color: #0b7a4b; } .off { color: #a33b1f; }
+  button { font: inherit; font-weight: 600; padding: 10px 18px; border: 0; border-radius: 8px; background: #4b57d6; color: #fff; cursor: pointer; }
+  button:disabled { background: #9aa0bd; cursor: default; }
+  button:focus-visible { outline: 3px solid #1b1e33; outline-offset: 2px; }
+  pre { background: #fff; border: 1px solid #dfe2ee; border-radius: 10px; padding: 14px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #dfe2ee; border-radius: 10px; }
+  th, td { text-align: left; padding: 8px 12px; border-top: 1px solid #eceef6; overflow-wrap: anywhere; }
+  thead th { border-top: 0; font-size: 14px; color: #555b78; }
+  .code { font-size: 28px; font-weight: 700; letter-spacing: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title" aria-live="polite">Checking the laptops…</h1>
+  <div class="laptops" id="laptops"></div>
+  <div id="join" hidden></div>
+  <h2>Test both laptops together</h2>
+  <button id="run" type="button" disabled>Run the test</button>
+  <pre id="result" aria-live="polite" hidden></pre>
+  <h2>Programs Mesh moved</h2>
+  <table>
+    <thead><tr><th>Program</th><th>Ran on</th><th>Result</th></tr></thead>
+    <tbody id="tasks"></tbody>
+  </table>
+</main>
+<script>
+  const at = (id) => document.getElementById(id)
+  // Names come from other laptops, so they are only ever set as text.
+  const make = (tag, text, kind) => Object.assign(document.createElement(tag), { textContent: text, className: kind ?? '' })
+
+  function show(state) {
+    const online = state.laptops.filter((l) => l.online)
+    const both = online.length >= 2
+    at('title').textContent = both ? 'Both laptops are connected' : 'Waiting for the other laptop'
+    const cards = state.laptops.map((l) => {
+      const card = make('div', '', 'laptop')
+      card.append(make('b', l.name + (l.you ? ' (this laptop)' : '')), make('span', l.online ? 'Connected' : 'Not connected', l.online ? 'on' : 'off'))
+      return card
+    })
+    if (state.laptops.length < 2) {
+      const card = make('div', '', 'laptop')
+      card.append(make('b', 'Other laptop'), make('span', 'Not connected', 'off'))
+      cards.push(card)
+    }
+    at('laptops').replaceChildren(...cards)
+
+    at('join').hidden = both
+    if (state.code) {
+      at('join').replaceChildren(make('p', 'On the other laptop, open Mesh, choose Join a room, and type this code:'), make('span', state.code, 'code'))
+    } else {
+      at('join').replaceChildren(make('p', 'On this laptop, open Mesh, choose Join a room, and type the code shown on the other laptop’s page.'))
+    }
+
+    at('run').disabled = !both || state.test?.running
+    at('run').textContent = state.test?.running ? 'Running…' : 'Run the test'
+    at('result').hidden = !state.test
+    at('result').textContent = state.test?.running ? 'Counting prime numbers on both laptops. This takes about 20 seconds.' : (state.test?.output ?? '')
+    at('tasks').replaceChildren(
+      ...state.tasks.map((t) => {
+        const row = make('tr', '')
+        row.append(make('td', t.name), make('td', t.where), make('td', t.result))
+        return row
+      }),
+    )
+  }
+
+  async function refresh() {
+    try {
+      const reply = await fetch('/state')
+      if (!reply.ok) throw new Error()
+      show(await reply.json())
+    } catch {
+      at('title').textContent = 'Mesh is not running on the main laptop'
+      at('run').disabled = true
+    }
+  }
+  at('run').onclick = async () => {
+    at('run').disabled = true
+    const reply = await fetch('/run', { method: 'POST', headers: { 'X-Mesh-Page': '1' } })
+    if (!reply.ok) {
+      at('result').hidden = false
+      at('result').textContent = (await reply.json()).error
+    }
+    refresh()
+  }
+  refresh()
+  setInterval(refresh, 2000)
+</script>
+</body>
+</html>

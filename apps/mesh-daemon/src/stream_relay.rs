@@ -47,6 +47,8 @@ pub enum InputEvent {
         background_input: Option<bool>,
     },
     ReleaseAll,
+    /// Ask the app to close, as its own X button would.
+    CloseWindow,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +107,12 @@ pub struct StreamTargetConfig {
     pub prev_fg_hwnd: Option<isize>,
     pub background_mode: bool,
     pub background_input: bool,
+    /// A desktop app: real input, delivered only while its window is in front.
+    pub direct: bool,
+    /// Root processes of the *other* players' game instances. A window that
+    /// belongs to one of these is never this seat's picture, even when the
+    /// executable name matches.
+    pub exclude_roots: Vec<u32>,
 }
 
 impl Default for StreamTargetConfig {
@@ -115,8 +123,17 @@ impl Default for StreamTargetConfig {
             prev_fg_hwnd: None,
             background_mode: true,
             background_input: true,
+            direct: false,
+            exclude_roots: Vec::new(),
         }
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct StreamRelay {
@@ -131,6 +148,8 @@ pub struct StreamRelay {
     target: Arc<Mutex<StreamTargetConfig>>,
     resolved_hwnd: Arc<Mutex<Option<isize>>>,
     virt_cursor: Arc<Mutex<(i32, i32)>>,
+    /// Last time a viewer attached, detached or sent input (ms since epoch).
+    last_active_ms: Arc<AtomicU64>,
 }
 
 impl Default for StreamRelay {
@@ -155,7 +174,27 @@ impl StreamRelay {
             target: Arc::new(Mutex::new(StreamTargetConfig::default())),
             resolved_hwnd: Arc::new(Mutex::new(None)),
             virt_cursor: Arc::new(Mutex::new((320, 180))),
+            last_active_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
         }
+    }
+
+    pub fn viewer_count(&self) -> usize {
+        self.viewers.load(Ordering::SeqCst)
+    }
+
+    /// Milliseconds since a viewer last attached, detached or sent input.
+    pub fn idle_ms(&self) -> u64 {
+        now_epoch_ms().saturating_sub(self.last_active_ms.load(Ordering::Relaxed))
+    }
+
+    /// True once the capture loop has found this seat's game window.
+    pub fn has_window(&self) -> bool {
+        self.resolved_hwnd.lock().unwrap().is_some()
+    }
+
+    pub fn set_exclude_roots(&self, roots: Vec<u32>) {
+        self.target.lock().unwrap().exclude_roots = roots;
+        *self.resolved_hwnd.lock().unwrap() = None;
     }
 
     pub fn current_foreground_hwnd() -> Option<isize> {
@@ -183,6 +222,16 @@ impl StreamRelay {
         t.background_mode = background_mode;
         t.background_input = background_mode;
         *self.resolved_hwnd.lock().unwrap() = None;
+        drop(t);
+        #[cfg(windows)]
+        if let (Some(pid), true) = (pid, background_mode) {
+            let target = Arc::clone(&self.target);
+            std::thread::spawn(move || win_impl::hide_while_starting(target, pid));
+        }
+    }
+
+    pub fn set_direct(&self, direct: bool) {
+        self.target.lock().unwrap().direct = direct;
     }
 
     pub fn set_input_mode(&self, background_mode: Option<bool>, background_input: Option<bool>) {
@@ -204,10 +253,12 @@ impl StreamRelay {
             self.update_spec(s);
         }
         let prev = self.viewers.fetch_add(1, Ordering::SeqCst);
+        self.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
         if prev == 0 {
             self.ensure_workers_started();
         }
         ViewerGuard {
+            last_active_ms: Arc::clone(&self.last_active_ms),
             viewers: Arc::clone(&self.viewers),
             running: Arc::clone(&self.running),
             video_rx: self.video_tx.subscribe(),
@@ -223,11 +274,16 @@ impl StreamRelay {
     }
 
     pub fn apply_events(&self, events: &[InputEvent]) {
+        self.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
         let target_cfg = self.target.lock().unwrap().clone();
         let hwnd = *self.resolved_hwnd.lock().unwrap();
         for ev in events {
             match ev {
                 InputEvent::ReleaseAll => self.release_all_inputs(),
+                InputEvent::CloseWindow => {
+                    #[cfg(windows)]
+                    win_impl::ask_to_close(hwnd);
+                }
                 InputEvent::SetMode {
                     background_mode,
                     background_input,
@@ -235,6 +291,20 @@ impl StreamRelay {
                     self.set_input_mode(*background_mode, *background_input);
                 }
                 _ => {
+                    #[cfg(windows)]
+                    if target_cfg.direct {
+                        // Never let real input reach anything but the app.
+                        if let Some(ev) = win_impl::aim_at_window(ev, hwnd) {
+                            win_impl::apply_input_event(
+                                &ev,
+                                &self.held_keys,
+                                &self.held_mouse,
+                                None,
+                                &self.virt_cursor,
+                            );
+                        }
+                        continue;
+                    }
                     #[cfg(windows)]
                     win_impl::apply_input_event(
                         ev,
@@ -321,6 +391,7 @@ impl StreamRelay {
 }
 
 pub struct ViewerGuard {
+    last_active_ms: Arc<AtomicU64>,
     viewers: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
     pub video_rx: watch::Receiver<Option<Arc<VideoFrame>>>,
@@ -329,6 +400,7 @@ pub struct ViewerGuard {
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
+        self.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
         let prev = self.viewers.fetch_sub(1, Ordering::SeqCst);
         if prev <= 1 {
             self.running.store(false, Ordering::SeqCst);
@@ -354,9 +426,12 @@ mod win_impl {
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
     use windows::core::GUID;
-    use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        EnumDisplayDevicesW, GetMonitorInfoW, DISPLAY_DEVICEW, MONITORINFOEXW,
+        ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         EnumDisplayMonitors, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, SetStretchBltMode,
         StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DESKTOPHORZRES,
         DESKTOPVERTRES, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, SRCCOPY,
@@ -398,7 +473,8 @@ mod win_impl {
         VK_TAB, VK_U, VK_UP, VK_V, VK_W, VK_X, VK_Y, VK_Z,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+        EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, IsIconic, ShowWindow, SW_SHOWNOACTIVATE,
+        SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, GetWindowLongPtrW,
         GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
         SetForegroundWindow, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowLongPtrW,
         SetWindowPos, GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN,
@@ -564,7 +640,11 @@ mod win_impl {
         }
     }
 
-    fn collect_descendant_pids(root_pid: u32, stem_hint: Option<&str>) -> Vec<u32> {
+    fn collect_descendant_pids(
+        root_pid: u32,
+        stem_hint: Option<&str>,
+        exclude_roots: &[u32],
+    ) -> Vec<u32> {
         let mut pids = vec![root_pid];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -591,15 +671,30 @@ mod win_impl {
             while changed {
                 changed = false;
                 for (pid, ppid, _) in &entries {
-                    if pids.contains(ppid) && !pids.contains(pid) {
+                    // Windows reuses process numbers, so a matching parent
+                    // number alone can name a stranger's program.
+                    if pids.contains(ppid) && !pids.contains(pid) && born_after(*pid, *ppid) {
                         pids.push(*pid);
                         changed = true;
                     }
                 }
             }
             if let Some(stem) = stem_hint {
+                // Everything that belongs to another player's instance is off
+                // limits, even when its executable name matches ours.
+                let mut foreign: Vec<u32> = exclude_roots.to_vec();
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for (pid, ppid, _) in &entries {
+                        if foreign.contains(ppid) && !foreign.contains(pid) {
+                            foreign.push(*pid);
+                            grew = true;
+                        }
+                    }
+                }
                 for (pid, _, name) in &entries {
-                    if name.starts_with(stem) && !pids.contains(pid) {
+                    if name.starts_with(stem) && !pids.contains(pid) && !foreign.contains(pid) {
                         pids.push(*pid);
                     }
                 }
@@ -608,8 +703,33 @@ mod win_impl {
         pids
     }
 
-    fn find_game_hwnd(root_pid: u32, stem_hint: Option<&str>) -> Option<HWND> {
-        let pids = collect_descendant_pids(root_pid, stem_hint);
+    /// Whether `child` started no earlier than `parent`. `false` when either
+    /// cannot be asked, so nothing unproven is ever shown.
+    fn born_after(child: u32, parent: u32) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let born = |pid: u32| {
+            // SAFETY: the handle is closed before returning, and every out
+            // pointer is a live local.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                let (mut made, mut b, mut c, mut d) =
+                    (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                let asked = GetProcessTimes(process, &mut made, &mut b, &mut c, &mut d);
+                let _ = CloseHandle(process);
+                asked.ok()?;
+                Some((u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime))
+            }
+        };
+        matches!((born(child), born(parent)), (Some(c), Some(p)) if c >= p)
+    }
+
+    fn find_game_hwnd(
+        root_pid: u32,
+        stem_hint: Option<&str>,
+        exclude_roots: &[u32],
+    ) -> Option<HWND> {
+        let pids = collect_descendant_pids(root_pid, stem_hint, exclude_roots);
         struct SearchState {
             pids: Vec<u32>,
             best: Option<(isize, i32)>,
@@ -667,31 +787,233 @@ mod win_impl {
         st.rects.into_iter().find(|r| r.left != 0 || r.top != 0)
     }
 
-    unsafe fn enforce_background_window(hwnd: HWND, prev_fg: Option<isize>, use_cloak: bool) {
-        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE;
-        if let Some(mon) = secondary_monitor_rect() {
-            let _ = SetWindowPos(hwnd, HWND_BOTTOM, mon.left + 8, mon.top + 8, 0, 0, flags);
-        } else {
+    /// Screens with different scaling only agree on positions when the thread
+    /// asks for real pixels (per-monitor awareness, version 2).
+    fn use_real_pixels() {
+        unsafe {
+            SetThreadDpiAwarenessContext(-4);
+        }
+    }
+
+    /// The game's drawing area in screen coordinates, without title bar or
+    /// borders, kept inside `monitor`.
+    unsafe fn client_on_screen(hwnd: HWND, monitor: &RECT) -> RECT {
+        let mut client = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        if GetClientRect(hwnd, &mut client).is_err()
+            || !ClientToScreen(hwnd, &mut origin).as_bool()
+            || client.right < 200
+            || client.bottom < 150
+        {
+            return *monitor;
+        }
+        RECT {
+            left: origin.x.max(monitor.left),
+            top: origin.y.max(monitor.top),
+            right: (origin.x + client.right).min(monitor.right),
+            bottom: (origin.y + client.bottom).min(monitor.bottom),
+        }
+    }
+
+    /// The Desktop Duplication output number of the monitor at `rect`.
+    ///
+    /// Matched on the exact rectangle, so the host's own screen can never be
+    /// picked by mistake.
+    unsafe fn duplication_output(rect: &RECT) -> Option<u32> {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        for index in 0..8 {
+            let output = adapter.EnumOutputs(index).ok()?;
+            let desc = output.GetDesc().ok()?;
+            let d = desc.DesktopCoordinates;
+            if (d.left, d.top, d.right, d.bottom) == (rect.left, rect.top, rect.right, rect.bottom) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Reads one monitor through Desktop Duplication, the method game
+    /// streamers use. GDI copies come out black for DirectX games on a virtual
+    /// display; this does not. FFmpeg does the capture and JPEG encoding.
+    struct Duplicator {
+        child: std::process::Child,
+        /// The part of the monitor being read: x, y, width, height.
+        crop: (i32, i32, i32, i32),
+        latest: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    /// The FFmpeg shipped beside the app, or whatever is on PATH.
+    fn ffmpeg_path() -> std::path::PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("ffmpeg").join("ffmpeg.exe")))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| "ffmpeg".into())
+    }
+
+    impl Duplicator {
+        fn start(
+            output: u32,
+            crop: (i32, i32, i32, i32),
+            fps: u32,
+            width: u32,
+            height: u32,
+        ) -> Option<Self> {
+            use std::io::Read;
+            use std::os::windows::process::CommandExt;
+            let filter = format!(
+                "ddagrab=output_idx={output}:framerate={fps}:draw_mouse=0:\
+                 offset_x={}:offset_y={}:video_size={}x{},\
+                 hwdownload,format=bgra,scale={width}:{height},format=yuvj420p",
+                crop.0, crop.1, crop.2, crop.3
+            );
+            let mut child = std::process::Command::new(ffmpeg_path())
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &filter])
+                .args(["-c:v", "mjpeg", "-q:v", "6", "-f", "image2pipe", "-"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .ok()?;
+            let mut out = child.stdout.take()?;
+            let latest = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&latest);
+            std::thread::spawn(move || {
+                let mut pending: Vec<u8> = Vec::new();
+                let mut chunk = vec![0u8; 64 * 1024];
+                while let Ok(read) = out.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    pending.extend_from_slice(&chunk[..read]);
+                    // Each picture ends with the JPEG end-of-image marker.
+                    while let Some(end) = pending.windows(2).position(|w| w == [0xFF, 0xD9]) {
+                        let frame: Vec<u8> = pending.drain(..end + 2).collect();
+                        *slot.lock().unwrap() = Some(frame);
+                    }
+                    if pending.len() > 8 * 1024 * 1024 {
+                        pending.clear();
+                    }
+                }
+            });
+            Some(Self { child, crop, latest })
+        }
+    }
+
+    impl Drop for Duplicator {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The rectangle of an installed virtual display, if there is one. A game
+    /// placed there renders on a real Windows monitor that nobody can see.
+    fn virtual_monitor_rect() -> Option<RECT> {
+        unsafe extern "system" fn each(
+            monitor: HMONITOR,
+            _dc: HDC,
+            _rect: *mut RECT,
+            found: LPARAM,
+        ) -> BOOL {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut _).as_bool() {
+                return BOOL(1);
+            }
+            let mut device = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut device, 0).as_bool()
+                || device.DeviceID[0] != 0
+            {
+                let id = String::from_utf16_lossy(&device.DeviceID).to_ascii_uppercase();
+                // The hardware id of the Virtual Display Driver's monitor.
+                if id.contains("MTT1337") || id.contains("MTTVDD") {
+                    *(found.0 as *mut Option<RECT>) = Some(info.monitorInfo.rcMonitor);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        let mut found: Option<RECT> = None;
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(each),
+                LPARAM(&mut found as *mut _ as isize),
+            );
+        }
+        found
+    }
+
+    /// Whether most of the window lies on `monitor`.
+    unsafe fn window_is_on(hwnd: HWND, monitor: &RECT) -> bool {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        x >= monitor.left && x < monitor.right && y >= monitor.top && y < monitor.bottom
+    }
+
+    /// Put the game window beyond the right edge of every monitor.
+    ///
+    /// The window stays a normal, fully drawn window, so it keeps rendering and
+    /// can still be captured; it is simply nowhere the host can see it. An
+    /// earlier see-through trick gave up and made the window visible again
+    /// after a few black frames, which is exactly what DirectX games produce
+    /// while loading.
+    fn monitor_of(hwnd: HWND) -> Option<RECT> {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+                .then_some(info.rcMonitor)
+        }
+    }
+
+    unsafe fn enforce_background_window(hwnd: HWND, prev_fg: Option<isize>) {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let virtual_display = virtual_monitor_rect();
+        if let Some(monitor) = virtual_display {
+            if !window_is_on(hwnd, &monitor) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    monitor.left,
+                    monitor.top,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+                );
+            }
+        }
+        let edge = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let mut rect = RECT::default();
+        if virtual_display.is_none() && GetWindowRect(hwnd, &mut rect).is_ok() && rect.left < edge {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
+                edge + 64,
+                top,
                 0,
                 0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE,
             );
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let want = ex
-                | (WS_EX_NOACTIVATE.0 as isize)
-                | (WS_EX_TOOLWINDOW.0 as isize)
-                | (WS_EX_TRANSPARENT.0 as isize)
-                | (WS_EX_LAYERED.0 as isize);
-            if want != ex {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
-            }
-            let alpha = if use_cloak { 1u8 } else { 255u8 };
-            let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA);
         }
         if let Some(fg) = prev_fg {
             if GetForegroundWindow() == hwnd {
@@ -703,22 +1025,97 @@ mod win_impl {
         }
     }
 
-    unsafe fn frame_has_nonblack_pixels(bits: *const u8, width: u32, height: u32) -> bool {
-        if bits.is_null() || width < 16 || height < 16 {
-            return false;
+    /// Hide the game as soon as its window appears, whether or not anybody is
+    /// watching yet. Games often open a splash and then a second window, so
+    /// keep looking for a while.
+    pub fn hide_while_starting(target: Arc<Mutex<StreamTargetConfig>>, pid: u32) {
+        use_real_pixels();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            let cfg = target.lock().unwrap().clone();
+            if cfg.pid != Some(pid) {
+                return;
+            }
+            if cfg.background_mode {
+                if let Some(h) = find_game_hwnd(pid, cfg.exe_stem.as_deref(), &cfg.exclude_roots) {
+                    unsafe { enforce_background_window(h, cfg.prev_fg_hwnd.filter(|_| !cfg.direct)) };
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        let stride = (width as usize) * 4;
-        for gy in 1..=4 {
-            let y = ((height as usize) * gy) / 5;
-            for gx in 1..=4 {
-                let x = ((width as usize) * gx) / 5;
-                let off = y * stride + x * 4;
-                if *bits.add(off) > 4 || *bits.add(off + 1) > 4 || *bits.add(off + 2) > 4 {
-                    return true;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowDpiAwarenessContext(hwnd: *mut c_void) -> isize;
+        fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
+    }
+
+    /// Makes this thread see a window in the same DPI mode the window itself
+    /// runs in, so `GetWindowRect`, `GetClientRect` and `PrintWindow` all agree.
+    ///
+    /// Without this a DPI-unaware window on a 150 % laptop panel is printed at
+    /// its virtualised size into a bitmap sized from physical pixels, which
+    /// leaves the picture in a corner of a black frame.
+    struct DpiScope(isize);
+
+    impl DpiScope {
+        fn match_window(hwnd: HWND) -> Self {
+            unsafe {
+                let ctx = GetWindowDpiAwarenessContext(hwnd.0);
+                if ctx == 0 {
+                    return Self(0);
+                }
+                Self(SetThreadDpiAwarenessContext(ctx))
+            }
+        }
+    }
+
+    impl Drop for DpiScope {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
                 }
             }
         }
-        false
+    }
+
+    /// Where the playable picture sits inside a window's full bitmap.
+    #[derive(Clone, Copy)]
+    struct WindowMetrics {
+        win_w: i32,
+        win_h: i32,
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+    }
+
+    /// The window's size and its client area. Streaming only the client area
+    /// drops the title bar and borders of a windowed game.
+    unsafe fn window_metrics(hwnd: HWND) -> Option<WindowMetrics> {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let win_w = (wr.right - wr.left).max(1);
+        let win_h = (wr.bottom - wr.top).max(1);
+        let mut cr = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        let have_client = GetClientRect(hwnd, &mut cr).is_ok()
+            && ClientToScreen(hwnd, &mut origin).as_bool();
+        let (cx, cy, cw, ch) = if have_client && cr.right >= 64 && cr.bottom >= 64 {
+            (
+                (origin.x - wr.left).clamp(0, win_w - 1),
+                (origin.y - wr.top).clamp(0, win_h - 1),
+                cr.right.min(win_w),
+                cr.bottom.min(win_h),
+            )
+        } else {
+            (0, 0, win_w, win_h)
+        };
+        Some(WindowMetrics { win_w, win_h, cx, cy, cw, ch })
     }
 
     unsafe fn capture_hwnd_to_surface(
@@ -726,20 +1123,17 @@ mod win_impl {
         screen_dc: HDC,
         surface: &CaptureSurface,
     ) -> bool {
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
+        let Some(m) = window_metrics(hwnd) else {
             return false;
-        }
-        let win_w = (rect.right - rect.left).max(1);
-        let win_h = (rect.bottom - rect.top).max(1);
-        if win_w < 64 || win_h < 64 {
+        };
+        if m.win_w < 64 || m.win_h < 64 {
             return false;
         }
         let tmp_dc = CreateCompatibleDC(screen_dc);
         if tmp_dc.is_invalid() {
             return false;
         }
-        let tmp_bmp = CreateCompatibleBitmap(screen_dc, win_w, win_h);
+        let tmp_bmp = CreateCompatibleBitmap(screen_dc, m.win_w, m.win_h);
         if tmp_bmp.is_invalid() {
             let _ = DeleteDC(tmp_dc);
             return false;
@@ -755,10 +1149,10 @@ mod win_impl {
                 surface.width as i32,
                 surface.height as i32,
                 tmp_dc,
-                0,
-                0,
-                win_w,
-                win_h,
+                m.cx,
+                m.cy,
+                m.cw,
+                m.ch,
                 SRCCOPY,
             )
             .as_bool()
@@ -781,7 +1175,7 @@ mod win_impl {
         resolved_hwnd: Arc<Mutex<Option<isize>>>,
     ) {
         unsafe {
-            let _ = SetProcessDPIAware();
+            use_real_pixels();
             let mut token = 0usize;
             let input = GdiplusStartupInput {
                 GdiplusVersion: 1,
@@ -794,8 +1188,7 @@ mod win_impl {
             let _gdip = GdiPlusGuard(token);
 
             let mut surface: Option<CaptureSurface> = None;
-            let mut use_cloak = true;
-            let mut black_streak = 0u32;
+            let mut duplicator: Option<Duplicator> = None;
 
             while running.load(Ordering::SeqCst) && viewers.load(Ordering::SeqCst) > 0 {
                 let tick_start = Instant::now();
@@ -811,21 +1204,98 @@ mod win_impl {
                         let cached = (*resolved_hwnd.lock().unwrap())
                             .map(|h| HWND(h as *mut c_void))
                             .filter(|h| IsWindow(*h).as_bool() && IsWindowVisible(*h).as_bool());
-                        target_hwnd = cached.or_else(|| find_game_hwnd(pid, tcfg.exe_stem.as_deref()));
+                        target_hwnd = cached.or_else(|| find_game_hwnd(pid, tcfg.exe_stem.as_deref(), &tcfg.exclude_roots));
                         if let Some(h) = target_hwnd {
-                            *resolved_hwnd.lock().unwrap() = Some(h.0 as isize);
+                            let new = resolved_hwnd.lock().unwrap().replace(h.0 as isize)
+                                != Some(h.0 as isize);
                             if tcfg.background_mode {
-                                enforce_background_window(h, tcfg.prev_fg_hwnd, use_cloak);
+                                // Handing focus back would blank the game again.
+                                let back = tcfg.prev_fg_hwnd.filter(|_| !tcfg.direct);
+                                enforce_background_window(h, back);
+                            }
+                            if tcfg.direct && new {
+                                let _ = aim_at_window(&InputEvent::ReleaseAll, Some(h.0 as isize));
                             }
                         }
                     }
 
-                    let (src_w, src_h) = if let Some(h) = target_hwnd {
-                        let mut r = RECT::default();
-                        if GetWindowRect(h, &mut r).is_ok() && (r.right - r.left) >= 200 && (r.bottom - r.top) >= 150 {
-                            (r.right - r.left, r.bottom - r.top)
+                    // A game on the virtual display is captured from that
+                    // display, which works where reading the window does not.
+                    // With more than one player the copies overlap on that one
+                    // monitor, so each is read from its own window instead.
+                    let alone = tcfg.exclude_roots.is_empty();
+                    // A desktop app stays on the real screen and is read there.
+                    let shown_on = |h: HWND| {
+                        if tcfg.direct {
+                            // Never what somebody else has open on top of it,
+                            // and never the whole monitor because the window is
+                            // minimised or tiny.
+                            monitor_of(h).filter(|_| {
+                                !IsIconic(h).as_bool()
+                                    && window_metrics(h).is_some_and(|m| m.cw >= 200 && m.ch >= 150)
+                                    && !covered(h)
+                            })
                         } else {
-                            screen_dimensions(screen_dc)
+                            virtual_monitor_rect().filter(|m| window_is_on(h, m))
+                        }
+                    };
+                    let on_virtual = target_hwnd.filter(|_| alone).and_then(|h| {
+                        shown_on(h).map(|m| client_on_screen(h, &m))
+                    });
+                    // Prefer Desktop Duplication for a game on the virtual
+                    // display. The whole monitor is sent, so only the game
+                    // should ever be on it.
+                    let wanted = on_virtual.zip(target_hwnd.and_then(shown_on)).map(|(g, m)| {
+                        // Only the game's own area, in even pixel sizes.
+                        let crop = (
+                            g.left - m.left,
+                            g.top - m.top,
+                            (g.right - g.left) & !1,
+                            (g.bottom - g.top) & !1,
+                        );
+                        (m, crop)
+                    });
+                    if duplicator.as_ref().map(|d| d.crop) != wanted.map(|(_, c)| c) {
+                        duplicator = wanted.and_then(|(m, crop)| {
+                            duplication_output(&m).and_then(|output| {
+                                Duplicator::start(
+                                    output,
+                                    crop,
+                                    spec.fps.min(30),
+                                    spec.width,
+                                    spec.height,
+                                )
+                            })
+                        });
+                    }
+                    if let Some(d) = &mut duplicator {
+                        if matches!(d.child.try_wait(), Ok(None)) {
+                            let frame = d.latest.lock().unwrap().take();
+                            if let Some(jpeg) = frame {
+                                let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                let _ = video_tx.send(Some(Arc::new(VideoFrame {
+                                    seq,
+                                    width: spec.width,
+                                    height: spec.height,
+                                    jpeg,
+                                })));
+                            }
+                            let _ = ReleaseDC(HWND::default(), screen_dc);
+                            std::thread::sleep(frame_interval);
+                            continue;
+                        }
+                        duplicator = None;
+                    }
+                    // Read and print the window in its own DPI mode (see `DpiScope`).
+                    let _dpi_scope = target_hwnd
+                        .filter(|_| on_virtual.is_none())
+                        .map(DpiScope::match_window);
+                    let (src_w, src_h) = if let Some(m) = on_virtual {
+                        (m.right - m.left, m.bottom - m.top)
+                    } else if let Some(h) = target_hwnd {
+                        match window_metrics(h) {
+                            Some(m) if m.cw >= 200 && m.ch >= 150 => (m.cw, m.ch),
+                            _ => screen_dimensions(screen_dc),
                         }
                     } else {
                         screen_dimensions(screen_dc)
@@ -840,54 +1310,28 @@ mod win_impl {
                         surface = CaptureSurface::create(screen_dc, out_w, out_h);
                     }
 
-                    let ok = if let Some(s) = &surface {
-                        if let Some(h) = target_hwnd {
-                            let win_ok = capture_hwnd_to_surface(h, screen_dc, s);
-                            if win_ok && use_cloak && !frame_has_nonblack_pixels(s.bits, s.width, s.height) {
-                                black_streak += 1;
-                                if black_streak >= 8 {
-                                    // Some drivers pause alpha=1 DWM surfaces; stay at HWND_BOTTOM at full alpha.
-                                    use_cloak = false;
-                                }
-                            } else {
-                                black_streak = 0;
-                            }
-                            if win_ok {
-                                true
-                            } else {
-                                StretchBlt(
-                                    s.mem_dc,
-                                    0,
-                                    0,
-                                    out_w as i32,
-                                    out_h as i32,
-                                    screen_dc,
-                                    0,
-                                    0,
-                                    src_w,
-                                    src_h,
-                                    SRCCOPY,
-                                )
-                                .as_bool()
-                            }
-                        } else {
-                            StretchBlt(
+                    // Only the game window is ever sent. If it cannot be read,
+                    // nothing is: copying the screen instead would show every
+                    // player whatever the host happens to have open.
+                    let ok = match (&surface, target_hwnd) {
+                        (Some(s), Some(h)) => match on_virtual {
+                            Some(m) => StretchBlt(
                                 s.mem_dc,
                                 0,
                                 0,
-                                out_w as i32,
-                                out_h as i32,
+                                s.width as i32,
+                                s.height as i32,
                                 screen_dc,
-                                0,
-                                0,
+                                m.left,
+                                m.top,
                                 src_w,
                                 src_h,
                                 SRCCOPY,
                             )
-                            .as_bool()
-                        }
-                    } else {
-                        false
+                            .as_bool(),
+                            None => capture_hwnd_to_surface(h, screen_dc, s),
+                        },
+                        _ => false,
                     };
                     let _ = ReleaseDC(HWND::default(), screen_dc);
 
@@ -1161,6 +1605,117 @@ mod win_impl {
         out
     }
 
+    pub fn ask_to_close(hwnd: Option<isize>) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        let Some(hwnd) = hwnd else {
+            return;
+        };
+        // SAFETY: a stale handle makes the call fail, nothing more.
+        let _ = unsafe { PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// Whether another program's window lies over this one. Its own menus and
+    /// dialogs do not count.
+    fn covered(hwnd: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GetWindowLongPtrW, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TRANSPARENT,
+        };
+        // SAFETY: window queries only; a window that closes meanwhile makes
+        // them fail, which ends or skips the step.
+        unsafe {
+            let mut mine = RECT::default();
+            if GetWindowRect(hwnd, &mut mine).is_err() {
+                return true;
+            }
+            let mut above = hwnd;
+            while let Ok(next) = GetWindow(above, GW_HWNDPREV) {
+                above = next;
+                if !IsWindowVisible(above).as_bool() || IsIconic(above).as_bool() || same_program(above, hwnd) {
+                    continue;
+                }
+                let mut hidden = 0u32;
+                let _ = DwmGetWindowAttribute(above, DWMWA_CLOAKED, std::ptr::from_mut(&mut hidden).cast(), 4);
+                // Click-through overlays draw nothing of anyone's.
+                let through = GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+                let mut rect = RECT::default();
+                if hidden != 0 || through || GetWindowRect(above, &mut rect).is_err() {
+                    continue;
+                }
+                // The invisible resize border overlaps neighbours slightly.
+                const EDGE: i32 = 12;
+                if rect.left + EDGE < mine.right
+                    && rect.right - EDGE > mine.left
+                    && rect.top + EDGE < mine.bottom
+                    && rect.bottom - EDGE > mine.top
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Whether `front` is `hwnd` or another window of the same program, such
+    /// as a menu or a save dialog, which must keep the focus.
+    unsafe fn same_program(front: HWND, hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let (mut a, mut b) = (0u32, 0u32);
+        GetWindowThreadProcessId(front, Some(&mut a));
+        GetWindowThreadProcessId(hwnd, Some(&mut b));
+        front == hwnd || (a != 0 && a == b)
+    }
+
+    /// Bring the app's window to the front and translate a position inside it
+    /// to a position on the screen. `None` means the event must be dropped.
+    pub fn aim_at_window(ev: &InputEvent, hwnd: Option<isize>) -> Option<InputEvent> {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetWindowThreadProcessId,
+        };
+        let hwnd = HWND(hwnd? as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return None;
+            }
+            let front = GetForegroundWindow();
+            if !same_program(front, hwnd) {
+                // Windows only lets the thread that owns the front window hand
+                // it over, so borrow that thread's input for a moment.
+                let mine = GetCurrentThreadId();
+                let theirs = GetWindowThreadProcessId(front, None);
+                // A tapped Alt lifts the lock that stops a background
+                // process from changing the front window.
+                send_vk(VK_MENU, false, true);
+                send_vk(VK_MENU, false, false);
+                let _ = AttachThreadInput(mine, theirs, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(mine, theirs, false);
+                if !same_program(GetForegroundWindow(), hwnd) {
+                    return None;
+                }
+            }
+            let InputEvent::MouseMoveAbs { x, y } = ev else {
+                return Some(ev.clone());
+            };
+            let _scope = DpiScope::match_window(hwnd);
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).ok()?;
+            let mut point = windows::Win32::Foundation::POINT {
+                x: (x.clamp(0.0, 1.0) * (client.right - 1).max(0) as f32) as i32,
+                y: (y.clamp(0.0, 1.0) * (client.bottom - 1).max(0) as f32) as i32,
+            };
+            if !ClientToScreen(hwnd, &mut point).as_bool() {
+                return None;
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(point.x, point.y);
+            // The cursor is already there; a zero relative move tells the app.
+            Some(InputEvent::MouseMoveRel { dx: 0, dy: 0 })
+        }
+    }
+
     pub fn apply_input_event(
         ev: &InputEvent,
         held_keys: &Mutex<HashSet<u16>>,
@@ -1172,6 +1727,9 @@ mod win_impl {
             let bg_hwnd = target_hwnd
                 .map(|h| HWND(h as *mut c_void))
                 .filter(|h| IsWindow(*h).as_bool());
+            // Client-area maths must use the window's own DPI mode, or a
+            // click lands off target on a scaled laptop panel.
+            let _dpi_scope = bg_hwnd.map(DpiScope::match_window);
 
             let make_lparam_xy = |x: i32, y: i32| -> LPARAM {
                 let lo = (x as u16) as usize;
@@ -1393,7 +1951,7 @@ mod win_impl {
                         let _ = SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
                     }
                 }
-                InputEvent::ReleaseAll | InputEvent::SetMode { .. } => {}
+                InputEvent::ReleaseAll | InputEvent::CloseWindow | InputEvent::SetMode { .. } => {}
             }
         }
     }

@@ -1,0 +1,4 @@
+
+# VCI BRAIN: the tokenizer files are hash-pinned; git must never rewrite their line endings.
+vci_brain/tokenizer/vocabulary/** -text
+vci_brain/data/manifests/*.jsonl -text

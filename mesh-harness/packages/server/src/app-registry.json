@@ -1,0 +1,285 @@
+{
+  "$comment": "Known AI apps. Matching is by keywords over install folders, uninstall entries, shortcuts, PATH and processes; anything AI-like not listed here is still reported, as an unrecognized candidate. 'verified' says what was checked on a real install, and where; everything else is a candidate to confirm at runtime. Add an app here without code changes.",
+  "apps": [
+    {
+      "id": "freebuff",
+      "name": "Freebuff",
+      "kind": "gui",
+      "match": [
+        "freebuff",
+        "codebufffreebuff"
+      ],
+      "notes": "Codebuff's free agent. The CLI (npm freebuff 0.2.36) is interactive only: no one-shot mode. Usage is billed in hours of balance, one multiplier per one-hour session; limited mode gets 5 free hours a day (4 on a VPN), per its README.",
+      "verified": "Windows: %LOCALAPPDATA%\\Programs\\@codebufffreebuff-desktop\\Freebuff.exe (product version 0.0.159), Start Menu Freebuff.lnk, data in %APPDATA%\\Freebuff. No CLI on PATH and no MCP settings file found.",
+      "quotaWindow": {
+        "minutes": 300,
+        "resets": "daily",
+        "startsOn": "first-prompt"
+      },
+      "cli": "freebuff"
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "kind": "gui",
+      "match": [
+        "antigravity.exe",
+        "\\programs\\antigravity\\",
+        "antigravity 2."
+      ],
+      "exclude": [
+        "antigravity ide",
+        "antigravity-ide",
+        "updater"
+      ],
+      "cli": "antigravity-cli",
+      "notes": "Google's agent desktop app. Its command-line agent, agy, shares the same login.",
+      "verified": "Windows: %LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe, uninstall entry 'Antigravity 2.28.2'."
+    },
+    {
+      "id": "antigravity-ide",
+      "name": "Antigravity IDE",
+      "kind": "gui",
+      "match": [
+        "antigravity ide",
+        "antigravity-ide"
+      ],
+      "exclude": [
+        "updater"
+      ],
+      "cli": "antigravity-cli",
+      "notes": "VS Code-based editor. Its bin\\antigravity-ide.cmd opens files and manages extensions; its --help lists no prompt mode.",
+      "verified": "Windows: %LOCALAPPDATA%\\Programs\\Antigravity IDE\\Antigravity IDE.exe, uninstall entry 'Antigravity IDE (User)', version 1.107.0 from --help."
+    },
+    {
+      "id": "claude",
+      "name": "Claude Desktop",
+      "kind": "gui",
+      "match": [
+        "anthropicclaude",
+        "\\claude\\",
+        "claude.exe",
+        "claude desktop"
+      ],
+      "exclude": [
+        "claude-code",
+        "claude code",
+        "claude-cli",
+        ".claude",
+        "claude.cmd",
+        "\\npm\\",
+        "\\.local\\bin\\"
+      ],
+      "mcpApp": "claude",
+      "cli": "claude-code"
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT Desktop",
+      "kind": "gui",
+      "match": [
+        "chatgpt",
+        "openai.chatgpt"
+      ],
+      "cli": "codex",
+      "notes": "Chat app. Codex CLI uses the same OpenAI login."
+    },
+    {
+      "id": "codex-desktop",
+      "name": "Codex (desktop)",
+      "kind": "gui",
+      "match": [
+        "openai.codex_",
+        "openai.codex"
+      ],
+      "exclude": [
+        "native-host",
+        "command-runner"
+      ],
+      "cli": "codex",
+      "notes": "OpenAI's Codex desktop app (Microsoft Store). The Codex CLI uses the same login."
+    },
+    {
+      "id": "gemini-app",
+      "name": "Gemini (desktop)",
+      "kind": "gui",
+      "match": [
+        "geminiapplauncher",
+        "\\google\\gemini\\"
+      ],
+      "notes": "Chat app; it has no programmatic interface."
+    },
+    {
+      "id": "copilot",
+      "name": "Microsoft Copilot",
+      "kind": "gui",
+      "match": [
+        "\\copilot\\",
+        "copilot.exe",
+        "microsoft copilot"
+      ],
+      "exclude": [
+        "github"
+      ]
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "kind": "gui",
+      "match": [
+        "cursor.exe",
+        "\\cursor\\",
+        "cursor ("
+      ],
+      "exclude": [
+        "cursor-agent"
+      ],
+      "mcpApp": "cursor",
+      "cli": "cursor-agent"
+    },
+    {
+      "id": "windsurf",
+      "name": "Windsurf",
+      "kind": "gui",
+      "match": [
+        "windsurf"
+      ],
+      "mcpApp": "windsurf"
+    },
+    {
+      "id": "vscode",
+      "name": "Visual Studio Code",
+      "kind": "gui",
+      "match": [
+        "microsoft vs code",
+        "code.exe"
+      ],
+      "exclude": [
+        "antigravity",
+        "cursor",
+        "windsurf"
+      ],
+      "mcpApp": "vscode",
+      "cli": "copilot-cli"
+    },
+    {
+      "id": "zed",
+      "name": "Zed",
+      "kind": "gui",
+      "match": [
+        "\\zed\\",
+        "zed.exe"
+      ]
+    },
+    {
+      "id": "kiro",
+      "name": "Kiro",
+      "kind": "gui",
+      "match": [
+        "kiro"
+      ]
+    },
+    {
+      "id": "trae",
+      "name": "Trae",
+      "kind": "gui",
+      "match": [
+        "trae.exe",
+        "\\trae\\"
+      ]
+    },
+    {
+      "id": "lmstudio",
+      "name": "LM Studio",
+      "kind": "runtime",
+      "match": [
+        "lm studio",
+        "lmstudio",
+        "lm-studio"
+      ],
+      "mcpApp": "lmstudio",
+      "localHttp": {
+        "url": "http://127.0.0.1:1234/v1/models",
+        "start": "Open LM Studio and start its local server (Developer tab)."
+      }
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "kind": "runtime",
+      "match": [
+        "ollama"
+      ],
+      "localHttp": {
+        "url": "http://127.0.0.1:11434/api/tags",
+        "start": "Start Ollama from the Start Menu, or run: ollama serve"
+      }
+    },
+    {
+      "id": "jan",
+      "name": "Jan",
+      "kind": "runtime",
+      "match": [
+        "jan.exe",
+        "\\jan\\"
+      ],
+      "localHttp": {
+        "url": "http://127.0.0.1:1337/v1/models",
+        "start": "Turn on Jan's local API server in its settings."
+      }
+    },
+    {
+      "id": "msty",
+      "name": "Msty",
+      "kind": "gui",
+      "match": [
+        "msty"
+      ]
+    },
+    {
+      "id": "gpt4all",
+      "name": "GPT4All",
+      "kind": "runtime",
+      "match": [
+        "gpt4all"
+      ]
+    }
+  ],
+  "keywords": [
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "antigravity",
+    "freebuff",
+    "codebuff",
+    "cursor",
+    "windsurf",
+    "copilot",
+    "zed",
+    "qwen",
+    "kilo",
+    "cline",
+    "roo",
+    "aider",
+    "continue",
+    "goose",
+    "ollama",
+    "lmstudio",
+    "llm",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "mistral",
+    "perplexity"
+  ],
+  "ignore": [
+    "updater",
+    ".new-{",
+    "installshield",
+    "native-host",
+    "command-runner",
+    "uninstall"
+  ]
+}

@@ -42,7 +42,7 @@ pub const DEFAULT_RESERVE_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_RESERVE_VRAM_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_ACCEPT_REMOTE_WORK: bool = true;
 pub const DEFAULT_ALLOW_ON_BATTERY: bool = true;
-pub const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 2;
+pub const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 4;
 
 fn default_true_bool() -> bool {
     true
@@ -497,6 +497,30 @@ fn write_agent_json_settings(data_dir: &Path, settings: &Settings, override_name
     }
 }
 
+/// Stop this laptop's agent, so that it takes and moves no more work. Programs
+/// running here for another laptop end with it. The agent's own tree is left
+/// alone: a program of this laptop's that is paused for a move carries on when
+/// the agent goes, but only if the helper holding it survives.
+fn stop_local_agent() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for args in [
+            &["/F", "/IM", "mesh-guest.exe", "/T"][..],
+            &["/F", "/IM", "mesh-agent.exe"][..],
+        ] {
+            let _ = std::process::Command::new("taskkill.exe")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill").args(["-f", "mesh-agent"]).output();
+    }
+}
+
 async fn restart_local_agent(settings: &Settings) {
     let data_dir = resolve_data_dir(settings);
     write_agent_json_settings(&data_dir, settings, None);
@@ -510,18 +534,7 @@ async fn restart_local_agent(settings: &Settings) {
         return;
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill.exe")
-            .args(["/F", "/IM", "mesh-agent.exe", "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("pkill").args(["-f", "mesh-agent"]).output();
-    }
+    stop_local_agent();
 
     tokio::time::sleep(Duration::from_millis(350)).await;
 
@@ -541,6 +554,7 @@ async fn restart_local_agent(settings: &Settings) {
         cmd.arg("--allow-on-battery");
     }
     cmd.current_dir(&exe_dir);
+    attach_service_log(&mut cmd, &data_dir.join("agent.log"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -656,6 +670,116 @@ async fn agent_tasks(state: State<'_, DesktopState>) -> Result<Reply, String> {
 #[tauri::command]
 async fn agent_cancel(state: State<'_, DesktopState>, task_id: String) -> Result<Reply, String> {
     Ok(agent_call(&state, &format!("/v1/tasks/{task_id}/cancel"), Some(json!({}))).await)
+}
+
+#[tauri::command]
+async fn agent_remote(state: State<'_, DesktopState>, request: Option<Value>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/remote", request).await)
+}
+
+/// `action` is `stop`, or `window` to show the program's window again.
+#[tauri::command]
+async fn agent_remote_do(state: State<'_, DesktopState>, id: String, action: String) -> Result<Reply, String> {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let action = if action == "window" { "window" } else { "stop" };
+    Ok(agent_call(&state, &format!("/v1/remote/{safe}/{action}"), Some(json!({}))).await)
+}
+
+#[tauri::command]
+async fn agent_llama_split(state: State<'_, DesktopState>, on: Option<bool>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/llama-split", on.map(|on| json!({ "on": on }))).await)
+}
+
+/// What may be moved: read it, or set both switches.
+#[tauri::command]
+async fn agent_moving(state: State<'_, DesktopState>, wish: Option<Value>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/moving", wish).await)
+}
+
+#[tauri::command]
+async fn agent_dry_run(state: State<'_, DesktopState>, on: Option<bool>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/dry-run", on.map(|on| json!({ "on": on }))).await)
+}
+
+/// Read or change which devices the host has blocked.
+#[tauri::command]
+async fn blocked_devices(
+    state: State<'_, DesktopState>,
+    node_id: Option<String>,
+    blocked: Option<bool>,
+) -> Result<Reply, String> {
+    let body = node_id.map(|id| json!({ "node_id": id, "blocked": blocked.unwrap_or(true) }));
+    Ok(coordinator_call(&state, "/api/v1/blocked", body, true).await)
+}
+
+const LAUNCH_PROGRAMS: &[&str] = &["python.exe", "node.exe", "ffmpeg.exe", "blender.exe"];
+
+/// Programs currently decided before they start.
+#[tauri::command]
+async fn launch_managed() -> Vec<String> {
+    LAUNCH_PROGRAMS
+        .iter()
+        .filter(|exe| {
+            let key = format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\{exe}"
+            );
+            hidden_command("reg")
+                .args(["query", &key, "/v", "MeshManaged"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .map(|exe| exe.to_string())
+        .collect()
+}
+
+/// Changing this writes to the registry, so Windows asks for approval.
+#[tauri::command]
+async fn set_launch_managed(exe: String, on: bool) -> Result<(), String> {
+    if !LAUNCH_PROGRAMS.contains(&exe.as_str()) {
+        return Err("not a program Mesh can manage".into());
+    }
+    let shim = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("mesh-launch.exe");
+    let action = if on { "add" } else { "remove" };
+    let script = format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '--ifeo','{action}','{exe}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        shim.display().to_string().replace('\'', "''")
+    );
+    let status = hidden_command("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("not changed (administrator approval is needed)".into())
+    }
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+#[tauri::command]
+async fn agent_apps(state: State<'_, DesktopState>) -> Result<Reply, String> {
+    Ok(agent_call(&state, "/v1/apps", None).await)
+}
+
+#[tauri::command]
+async fn agent_app_rule(
+    state: State<'_, DesktopState>,
+    name: String,
+    rule: String,
+) -> Result<Reply, String> {
+    let body = json!({ "name": name, "rule": rule });
+    Ok(agent_call(&state, "/v1/apps", Some(body)).await)
 }
 
 #[tauri::command]
@@ -1831,6 +1955,10 @@ async fn coordinator_stream(
             format!("/api/v1/stream/play{query}"),
             Some(payload.unwrap_or_else(|| json!({}))),
         ),
+        "input" => (
+            format!("/api/v1/stream/input{query}"),
+            Some(payload.unwrap_or_else(|| json!({}))),
+        ),
         "stop" => (
             format!("/api/v1/stream/stop{query}"),
             Some(json!({})),
@@ -2028,6 +2156,10 @@ pub async fn quit_application(_app: &tauri::AppHandle, state: &DesktopState) {
             .await;
         }
     }
+
+    // Quit means quit: without this the agent stays online and this laptop
+    // goes on running other laptops' programs.
+    stop_local_agent();
 }
 
 pub async fn leave_network(app: &tauri::AppHandle, state: &DesktopState) {
@@ -2548,9 +2680,44 @@ async fn request_firewall_access() -> Result<Value, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// The game or app being played gets its own full-screen window, like a game,
+/// instead of a panel inside the dashboard. `async` because creating a window
+/// from a synchronous command deadlocks on Windows.
+#[tauri::command]
+async fn open_player(app: tauri::AppHandle, game: String) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(old) = app.get_webview_window("player") {
+        let _ = old.destroy();
+    }
+    let name = encode_query_value(&game);
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        "player",
+        tauri::WebviewUrl::App(format!("index.html#player/{name}").into()),
+    )
+    .title(format!("{game} - Mesh-Compute"))
+    .fullscreen(true)
+    .focused(true)
+    .build()
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn close_player(app: tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("player") {
+        let _ = window.destroy();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
+            // Closing the player only leaves the game; the room stays.
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
 
@@ -2648,12 +2815,24 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            open_player,
+            close_player,
             settings_load,
             settings_save,
             agent_identity,
             agent_status,
             agent_policy,
             agent_policy_set,
+            agent_apps,
+            agent_llama_split,
+            agent_moving,
+            agent_dry_run,
+            blocked_devices,
+            launch_managed,
+            set_launch_managed,
+            agent_remote,
+            agent_remote_do,
+            agent_app_rule,
             agent_decide,
             agent_decisions,
             agent_coverage,

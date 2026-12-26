@@ -4,44 +4,47 @@
 
 /* ---------------------------------------------------------------------------
    Design tokens
-   A restrained engineering surface: near-white canvas, one ink colour, one
-   accent. Everything else is a neutral step so the eye lands on data, not on
-   the chrome. Radii stay small (6-8px) so panels read as panels, not bubbles.
+   A calm light workspace beside a dark navigation rail: cool grey canvas, white
+   cards, one indigo accent. Everything reads these variables, so a screen never
+   needs its own colours.
 --------------------------------------------------------------------------- */
 :root {
   color-scheme: light;
 
-  --canvas: #f6f6f5;
+  --canvas: #f3f4f9;
   --surface: #ffffff;
-  --surface-sunken: #fafafa;
-  --line: #e4e4e1;
-  --line-strong: #d3d3cf;
+  --surface-sunken: #f8f9fc;
+  --line: #e4e7f0;
+  --line-strong: #d2d6e4;
 
-  --ink: #16181d;
-  --ink-2: #3f444d;
-  --ink-3: #6b7280;
-  --ink-4: #9aa0a8;
+  --ink: #151a2d;
+  --ink-2: #3d4460;
+  --ink-3: #646c86;
+  --ink-4: #949bb3;
 
-  --accent: #2c5cc5;
-  --accent-ink: #1e3f8a;
-  --accent-wash: #eef2fb;
-  --accent-line: #d5deef;
+  --accent: #4f5bd5;
+  --accent-ink: #343ea8;
+  --accent-wash: #eef0fd;
+  --accent-line: #d6daf8;
 
-  --ok: #1f7a4d;
-  --ok-wash: #eaf5ef;
-  --ok-line: #cfe5d9;
+  --ok: #127a52;
+  --ok-wash: #e6f6ee;
+  --ok-line: #c3e8d6;
   --warn: #9a5b00;
-  --warn-wash: #fdf4e5;
-  --warn-line: #f0dcc0;
-  --bad: #a12a2a;
-  --bad-wash: #fbeceb;
-  --bad-line: #f0cfcc;
+  --warn-wash: #fdf4e3;
+  --warn-line: #f2ddb4;
+  --bad: #b3261e;
+  --bad-wash: #fdecea;
+  --bad-line: #f5ccc8;
 
   /* Surfaces inside a panel: the divider between rows and the meter track.
      Both are repeated often enough that a literal drifts. */
-  --hairline: #f0f0ed;
-  --track: #e9e9e6;
-  --hover: #ecece9;
+  --hairline: #eef0f6;
+  --track: #e7e9f2;
+  --hover: #eceef6;
+
+  --radius: 12px;
+  --shadow: 0 1px 2px rgba(21, 26, 45, 0.05), 0 8px 24px -16px rgba(21, 26, 45, 0.18);
 }
 
 html,
@@ -77,11 +80,11 @@ body {
 
 :focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 ::selection {
-  background: #dbe3f7;
+  background: #d9ddfb;
 }
 
 ::-webkit-scrollbar {
@@ -92,31 +95,32 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cfcfcb;
+  background: #c9cddd;
   border: 3px solid transparent;
   border-radius: 999px;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #adada8;
+  background: #a4aac2;
   background-clip: content-box;
 }
 
 @layer components {
-  /* Flat bordered panel. The single shadow is almost invisible on purpose. */
+  /* Card. The soft shadow lifts it off the canvas without extra borders. */
   .panel {
-    @apply rounded-lg border bg-white;
+    @apply min-w-0 border bg-white;
     border-color: var(--line);
-    box-shadow: 0 1px 1px rgba(22, 24, 29, 0.03);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
   }
 
   .panel-head {
-    @apply flex items-start justify-between gap-4 border-b px-4 py-3;
-    border-color: var(--line);
+    @apply flex items-start justify-between gap-4 border-b px-5 py-3.5;
+    border-color: var(--hairline);
   }
 
   .panel-title {
-    @apply text-[13px] font-semibold tracking-tight;
+    @apply text-[13.5px] font-semibold tracking-tight;
     color: var(--ink);
   }
 
@@ -128,13 +132,18 @@ body {
   /* Buttons: neutral by default, the accent is reserved for the one primary
      action on a screen. */
   .btn {
-    @apply inline-flex select-none items-center justify-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45;
-    height: 30px;
+    @apply inline-flex select-none items-center justify-center gap-1.5 px-3 text-[12.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45;
+    height: 32px;
+    border-radius: 8px;
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
   }
 
   .btn-primary {
     @apply btn text-white;
     background: var(--accent);
+    box-shadow: 0 6px 14px -8px rgba(79, 91, 213, 0.9);
   }
   .btn-primary:hover:not(:disabled) {
     background: var(--accent-ink);
@@ -147,6 +156,7 @@ body {
   }
   .btn-secondary:hover:not(:disabled) {
     background: var(--surface-sunken);
+    border-color: var(--ink-4);
     color: var(--ink);
   }
 
@@ -161,7 +171,7 @@ body {
 
   .btn-danger {
     @apply btn border bg-white;
-    border-color: #eccbc8;
+    border-color: var(--bad-line);
     color: var(--bad);
   }
   .btn-danger:hover:not(:disabled) {
@@ -169,13 +179,15 @@ body {
   }
 
   .btn-sm {
-    @apply px-2 text-[12px];
-    height: 26px;
+    @apply px-2.5 text-[12px];
+    height: 27px;
+    border-radius: 7px;
   }
 
   .input {
-    @apply w-full rounded-md border bg-white px-2.5 text-[13px] outline-none transition;
-    height: 32px;
+    @apply w-full border bg-white px-3 text-[13px] outline-none transition;
+    height: 34px;
+    border-radius: 8px;
     border-color: var(--line-strong);
     color: var(--ink);
   }
@@ -184,7 +196,7 @@ body {
   }
   .input:focus {
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent-wash);
+    box-shadow: 0 0 0 3px var(--accent-wash);
   }
 
   .label {
@@ -192,9 +204,10 @@ body {
     color: var(--ink-2);
   }
 
-  /* Navigation: a left rule marks the active item rather than a pill. */
+  /* Navigation: the active item is a filled pill. */
   .nav-item {
-    @apply flex items-center gap-2.5 rounded-md px-2.5 py-[7px] text-[13px] font-medium transition-colors;
+    @apply flex items-center gap-3 px-3 py-[9px] text-[13px] font-medium transition-colors;
+    border-radius: 9px;
     color: var(--ink-2);
   }
   .nav-item:hover {
@@ -202,14 +215,43 @@ body {
     color: var(--ink);
   }
 
-  .nav-item-active {
-    background: var(--accent-wash);
-    color: var(--accent-ink);
+  .nav-item-active,
+  .nav-item-active:hover {
+    background: var(--accent);
+    color: #ffffff;
     font-weight: 600;
   }
 
+  /* The dark rail. It redefines the tokens, so everything placed inside it
+     follows without knowing where it is. */
+  .sidebar {
+    --surface: #141830;
+    --line: rgba(255, 255, 255, 0.09);
+    --line-strong: rgba(255, 255, 255, 0.18);
+    --ink: #f2f4ff;
+    --ink-2: #c5cae6;
+    --ink-3: #8d94b8;
+    --ink-4: #6a7196;
+    --accent-ink: #cdd2ff;
+    --accent-wash: rgba(129, 140, 248, 0.16);
+    --accent-line: rgba(129, 140, 248, 0.34);
+    --hover: rgba(255, 255, 255, 0.07);
+    --ok: #3ecf8e;
+    --warn: #f0b429;
+    --bad: #ff7a70;
+
+    background: linear-gradient(180deg, #171c38 0%, #101328 100%);
+    color: var(--ink);
+  }
+  .sidebar .btn-secondary {
+    background: transparent;
+  }
+  .sidebar .btn-secondary:hover:not(:disabled) {
+    background: var(--hover);
+  }
+
   .chip {
-    @apply inline-flex items-center gap-1 rounded px-1.5 py-[2px] text-[10.5px] font-semibold uppercase;
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-[2px] text-[10.5px] font-semibold uppercase;
     letter-spacing: 0.04em;
   }
 
@@ -219,8 +261,8 @@ body {
   }
 
   .scope-head {
-    @apply text-[10px] font-semibold uppercase;
-    letter-spacing: 0.1em;
+    @apply text-[10.5px] font-semibold uppercase;
+    letter-spacing: 0.08em;
     color: var(--ink-4);
   }
 
@@ -235,13 +277,14 @@ body {
     @apply w-full border-collapse text-left;
   }
   .dt thead th {
-    @apply sticky top-0 z-10 border-b bg-white px-3 py-2 text-[10px] font-semibold uppercase;
+    @apply sticky top-0 z-10 border-b px-4 py-2 text-[10px] font-semibold uppercase;
     letter-spacing: 0.07em;
-    color: var(--ink-4);
+    background: var(--surface-sunken);
+    color: var(--ink-3);
     border-color: var(--line);
   }
   .dt tbody td {
-    @apply border-b px-3 py-2 align-middle text-[12.5px];
+    @apply border-b px-4 py-2.5 align-middle text-[12.5px];
     border-color: var(--hairline);
     color: var(--ink-2);
   }

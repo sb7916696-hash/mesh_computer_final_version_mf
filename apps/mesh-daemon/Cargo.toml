@@ -31,6 +31,7 @@ mesh-runtime-streaming = { path = "../../crates/mesh-runtime-streaming" }
 mesh-net = { path = "../../crates/mesh-net" }
 mesh-cas = { path = "../../crates/mesh-cas" }
 mesh-exec = { path = "../../crates/mesh-exec" }
+mesh-guest = { path = "../../crates/mesh-guest" }
 mesh-adapters = { path = "../../crates/mesh-adapters" }
 mesh-ha = { path = "../../crates/mesh-ha" }
 # The OpenAI/Ollama-compatible gateway. Serving it is what lets an existing

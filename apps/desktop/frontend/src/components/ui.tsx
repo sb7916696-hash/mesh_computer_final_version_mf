@@ -11,7 +11,8 @@ import type { ReactNode } from 'react'
 export function Logo({ className = 'h-8 w-8' }: { className?: string }) {
   return (
     <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
-      <rect width="32" height="32" rx="7" style={{ fill: 'var(--ink)' }} />
+      {/* A fixed colour: the mark sits on both light and dark surfaces. */}
+      <rect width="32" height="32" rx="9" fill="#4f5bd5" />
       <g stroke="#ffffff" strokeOpacity="0.85" strokeWidth="1.4" fill="none">
         <path d="M16 9 L9 22 H23 Z" />
       </g>
@@ -135,7 +136,7 @@ export function Meter({
             ? 'var(--ink-4)'
             : 'var(--accent)'
   return (
-    <div className={`h-[5px] w-full overflow-hidden rounded-full ${className}`} style={{ background: 'var(--track)' }}>
+    <div className={`h-[7px] w-full overflow-hidden rounded-full ${className}`} style={{ background: 'var(--track)' }}>
       <div
         className="h-full rounded-full transition-[width] duration-300"
         style={{ width: `${clamped}%`, background: color }}
@@ -155,9 +156,9 @@ export function Figure({
   hint?: ReactNode
 }) {
   return (
-    <div className="px-4 py-3">
+    <div className="px-5 py-4">
       <p className="scope-head">{label}</p>
-      <p className="mt-1 text-[21px] font-semibold leading-none tracking-tight" style={{ color: 'var(--ink)' }}>
+      <p className="mt-2 text-[27px] font-semibold leading-none tracking-tight" style={{ color: 'var(--ink)' }}>
         {value}
       </p>
       {hint && (
@@ -187,7 +188,7 @@ export function KeyValue({
         {label}
       </span>
       <span
-        className={`min-w-0 truncate text-right text-[12px] ${mono ? 'mono' : 'font-medium'}`}
+        className={`min-w-0 text-right text-[12px] [overflow-wrap:anywhere] ${mono ? 'mono' : 'font-medium'}`}
         style={{ color: 'var(--ink)' }}
       >
         {value || <span style={{ color: 'var(--ink-4)' }}>—</span>}

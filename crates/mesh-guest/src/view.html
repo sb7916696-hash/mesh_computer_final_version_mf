@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>__NAME__</title>
+<style>html,body{margin:0;height:100%;background:#111;overflow:hidden;font:14px "Segoe UI",sans-serif;color:#ddd}
+img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;user-select:none}
+#note{position:absolute;inset:0;display:grid;place-items:center;text-align:center;pointer-events:none}
+#bar{position:absolute;top:0;left:50%;transform:translateX(-50%);background:#222c;padding:4px 10px;border-radius:0 0 8px 8px;opacity:.25;z-index:2}#bar:hover{opacity:1}
+button{background:#333;color:#eee;border:0;border-radius:4px;padding:3px 10px;font:inherit;cursor:pointer}</style>
+<div id="bar">__NAME__ on another laptop <button id="close">Close app</button></div>
+<img id="screen" alt="" draggable="false" tabindex="0"><div id="note">Opening __NAME__ on the other laptop&hellip;</div>
+<script>
+const id=location.pathname.split('/')[2], img=document.getElementById('screen'), note=document.getElementById('note')
+let queue=[], busy=false, open=true
+async function flush(){ if(busy||!queue.length) return; busy=true; const events=queue; queue=[]
+  try{ await fetch(`/view/${id}/input`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(events)}) }catch{} busy=false; flush() }
+function send(e){ const last=queue[queue.length-1]
+  if(e.type==='mouse_move_abs'&&last&&last.type===e.type) queue[queue.length-1]=e; else queue.push(e); flush() }
+function at(e){ const r=img.getBoundingClientRect(); send({type:'mouse_move_abs',x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}) }
+const button=e=>['left','middle','right'][e.button]||'left'
+img.onpointermove=at
+img.onpointerdown=e=>{img.setPointerCapture(e.pointerId);img.focus();at(e);send({type:'mouse_button',button:button(e),down:true});e.preventDefault()}
+img.onpointerup=e=>{at(e);send({type:'mouse_button',button:button(e),down:false})}
+img.oncontextmenu=e=>e.preventDefault()
+img.onwheel=e=>{send({type:'mouse_wheel',delta:e.deltaY<0?1:-1});e.preventDefault()}
+const names={' ':'SPACE',Control:'CTRL',ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT'}
+function key(e,down){ e.preventDefault(); const plain=e.key.length===1&&!/[a-z0-9 ]/i.test(e.key)
+  if(plain&&!e.ctrlKey&&!e.altKey){ if(down) send({type:'text',text:e.key}); return }
+  // Ctrl+letter arrives as the letter; Shift+digit must stay the digit key.
+  const code=/^(Key|Digit)(.)$/.exec(e.code); send({type:'key',code:code?code[2]:(names[e.key]||e.key.toUpperCase()),down}) }
+addEventListener('keydown',e=>key(e,true)); addEventListener('keyup',e=>key(e,false))
+addEventListener('blur',()=>send({type:'release_all'}))
+document.getElementById('close').onclick=()=>send({type:'close_window'})
+addEventListener('beforeunload',e=>{ if(open) e.preventDefault() })
+img.onload=()=>note.textContent=''
+img.src=`/view/${id}/stream`
+setInterval(async()=>{ try{ const r=await fetch(`/view/${id}/alive`); if(!r.ok) throw 0 }catch{ if(open){open=false;note.textContent='The app has closed. Your files are saved on this laptop.';img.style.display='none';setTimeout(()=>window.close(),2500)} } },2000)
+</script>

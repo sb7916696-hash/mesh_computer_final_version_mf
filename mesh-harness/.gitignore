@@ -1,0 +1,40 @@
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+
+# Secrets and local runtime data (never commit) — spec 15 §S12
+.env*
+!.env.example
+!.env.sample
+vault.enc
+*.enc
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+logs/
+.harness/settings.local.json
+.harness/cache/
+.harness/spill/
+.harness/uploads/
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# Git worktrees made by THE-VEL, and skill packs imported from a local setup
+.worktrees/
+checkpoints/
+ecommerce-demo/
+.harness/skills/
+.opencode/
+
+# VCI BRAIN: generated data, tokenizers, checkpoints and caches (large; reproducible from the code)
+vci_brain/artifacts/
+vci_brain/data/generated/
+__pycache__/
+*.pyc
+.pytest_cache/
+kaggle/

@@ -305,7 +305,7 @@ impl Default for AdmissionPolicy {
             reserve_memory_bytes: 2 * 1024 * 1024 * 1024,
             reserve_vram_bytes: 512 * 1024 * 1024,
             reserve_storage_bytes: 5 * 1024 * 1024 * 1024,
-            max_concurrent_tasks: 1,
+            max_concurrent_tasks: 4,
             min_speedup: 0.15,
             min_battery_percent: 30.0,
             allow_on_battery: true,
@@ -338,12 +338,15 @@ impl Default for DonationPolicy {
             enabled: true,
             reserve_cpu_percent: 40.0,
             reserve_memory_bytes: 2 * 1024 * 1024 * 1024,
-            max_concurrent_tasks: 1,
+            max_concurrent_tasks: 4,
             // Matches `AdmissionPolicy`, so the battery floor a user sets in the
             // UI is the floor the donation gate actually applies. A higher
             // default here made "allow on battery" a no-op on ordinary laptops.
             min_battery_percent: 30.0,
-            allow_on_battery: false,
+            // Laptops are the normal case. A donor that refuses work the moment
+            // it is unplugged makes a two-laptop room silently useless; the
+            // battery floor above still protects its owner.
+            allow_on_battery: true,
             max_thermal_c: 80.0,
             allow_when_throttled: false,
         }
@@ -616,6 +619,9 @@ pub enum LeaseState {
     Released,
 }
 
+/// Why a job ended when the device running it went away.
+pub const DEVICE_LEFT: &str = "the other laptop left before the job finished";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,11 +663,14 @@ mod tests {
         let p = AdmissionPolicy::default();
         assert!(p.reserve_memory_bytes >= 1024 * 1024 * 1024);
         assert!(p.min_speedup > 0.0 && p.min_speedup < 1.0);
-        assert_eq!(p.max_concurrent_tasks, 1);
+        // Several small programs at once, or one long one would block the rest.
+        assert_eq!(p.max_concurrent_tasks, 4);
         // A donor is stricter than an origin.
         let d = DonationPolicy::default();
         assert!(d.reserve_cpu_percent >= p.reserve_cpu_percent);
-        assert!(!d.allow_on_battery);
+        // Donating on battery is allowed by default, above the floor.
+        assert!(d.allow_on_battery);
+        assert!(d.min_battery_percent >= 20.0);
     }
 
     #[test]

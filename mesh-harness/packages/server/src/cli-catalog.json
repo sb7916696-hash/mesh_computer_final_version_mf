@@ -1,0 +1,2391 @@
+{
+ "sources": [
+  "https://github.com/bradAGI/awesome-cli-coding-agents (README, 2026-10-05)",
+  "https://termdex.dev/terminal-coding-agents",
+  "each agent's own README on GitHub (fetched 2026-11-09)"
+ ],
+ "built": "2026-11-09",
+ "agents": [
+  {
+   "id": "openclaw",
+   "name": "OpenClaw",
+   "repo": "https://github.com/openclaw/openclaw",
+   "stars": "391k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "openclaw",
+   "install": "curl -fsSL https://openclaw.ai/install.sh | bash",
+   "listedOnTermdex": false,
+   "server": [
+    "gateway",
+    "status"
+   ],
+   "documented": [
+    "curl -fsSL https://openclaw.ai/install.sh | bash",
+    "openclaw onboard --install-daemon",
+    "openclaw gateway status",
+    "openclaw dashboard",
+    "openclaw pairing approve <channel> <code>"
+   ]
+  },
+  {
+   "id": "hermes-agent",
+   "name": "Hermes Agent",
+   "repo": "https://github.com/NousResearch/hermes-agent",
+   "stars": "251k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "hermes",
+   "install": "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+   "listedOnTermdex": false,
+   "server": [
+    "gateway"
+   ],
+   "readOnlyExample": "hermes import-agent openclaw --dry-run          # preview what would be migrated",
+   "documented": [
+    "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+    "hermes              # start chatting!",
+    "hermes              # Interactive CLI — start a conversation",
+    "hermes model        # Choose your LLM provider and model",
+    "hermes tools        # Configure which tools are enabled",
+    "hermes config set   # Set individual config values",
+    "hermes config get   # Print individual config values",
+    "hermes gateway      # Start the messaging gateway (Telegram, Discord, etc.)"
+   ]
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "repo": "https://github.com/anomalyco/opencode",
+   "stars": "212k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://opencode.ai/v2/install | bash",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://opencode.ai/v2/install | bash"
+   ]
+  },
+  {
+   "id": "claw-code",
+   "name": "Claw Code",
+   "repo": "https://github.com/ultraworkers/claw-code",
+   "stars": "195k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "claw",
+   "install": "cargo install claw-code",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "server": [
+    "acp",
+    "serve"
+   ],
+   "documented": [
+    "claw --help",
+    "claw",
+    "claw doctor",
+    "claw-code",
+    "claw acp",
+    "claw --acp",
+    "claw acp serve"
+   ]
+  },
+  {
+   "id": "claude-code",
+   "name": "Claude Code",
+   "repo": "https://github.com/anthropics/claude-code",
+   "stars": "149k",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": null,
+   "install": "curl -fsSL https://claude.ai/install.sh | bash",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://claude.ai/install.sh | bash"
+   ]
+  },
+  {
+   "id": "codex",
+   "name": "Codex CLI",
+   "repo": "https://github.com/openai/codex",
+   "stars": "128k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+   ]
+  },
+  {
+   "id": "pi-mono",
+   "name": "Pi",
+   "repo": "https://github.com/badlogic/pi-mono",
+   "stars": "113k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "pi",
+   "install": "curl -fsSL https://pi.dev/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://pi.dev/install.sh | sh",
+    "pi",
+    "pi update",
+    "pi update --self"
+   ]
+  },
+  {
+   "id": "openhands",
+   "name": "OpenHands",
+   "repo": "https://github.com/All-Hands-AI/OpenHands",
+   "stars": "90k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "npm install -g @openhands/agent-canvas",
+   "listedOnTermdex": false,
+   "server": [
+    "--backend-only"
+   ],
+   "documented": [
+    "agent-canvas",
+    "agent-canvas --frontend-only  # static frontend + ingress only",
+    "agent-canvas --backend-only   # agent server + automation backend + ingress only"
+   ]
+  },
+  {
+   "id": "cline",
+   "name": "Cline CLI",
+   "repo": "https://github.com/cline/cline",
+   "stars": "69.9k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "cline",
+   "install": "npm i -g cline",
+   "listedOnTermdex": true,
+   "jsonExample": "cline --json \"List all TODO comments\" | jq -r 'select(.type == \"agent_event\" and .event.text) | .event.text'",
+   "documented": [
+    "cline --team-name auth-sprint \"Plan and implement user authentication with tests\"",
+    "cline schedule create \"PR summary\" \\",
+    "cline connect telegram -k $BOT_TOKEN",
+    "cline connect slack --bot-token $SLACK_TOKEN --signing-secret $SECRET --base-url $URL",
+    "cline connect slack --bot-token $SLACK_TOKEN --app-token $SLACK_APP_TOKEN",
+    "cline \"Run tests and fix any failures\"",
+    "git diff origin/main | cline \"Review these changes for issues\"",
+    "cline --json \"List all TODO comments\" | jq -r 'select(.type == \"agent_event\" and .event.text) | .event.text'"
+   ]
+  },
+  {
+   "id": "oh-my-openagent",
+   "name": "Oh My OpenAgent",
+   "repo": "https://github.com/code-yeongyu/oh-my-openagent",
+   "stars": "69.8k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://get.omo.dev/install.sh | bash",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://get.omo.dev/install.sh | bash",
+    "bash"
+   ]
+  },
+  {
+   "id": "open-interpreter",
+   "name": "Open Interpreter",
+   "repo": "https://github.com/OpenInterpreter/open-interpreter",
+   "stars": "68.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://www.openinterpreter.com/install | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://www.openinterpreter.com/install | sh"
+   ]
+  },
+  {
+   "id": "goose",
+   "name": "Goose",
+   "repo": "https://github.com/aaif-goose/goose",
+   "stars": "55k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash"
+   ]
+  },
+  {
+   "id": "aider",
+   "name": "Aider",
+   "repo": "https://github.com/Aider-AI/aider",
+   "stars": "49.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "aider",
+   "install": "pip install aider-install",
+   "listedOnTermdex": true,
+   "documented": [
+    "aider-install",
+    "aider --model deepseek --api-key deepseek=<key>",
+    "aider --model sonnet --api-key anthropic=<key>",
+    "aider --model o3-mini --api-key openai=<key>"
+   ]
+  },
+  {
+   "id": "nanobot",
+   "name": "nanobot",
+   "repo": "https://github.com/HKUDS/nanobot",
+   "stars": "48.8k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "nanobot",
+   "install": "curl -fsSL https://raw.githubusercontent.com/HKUDS/nanobot/main/scripts/install.sh | sh",
+   "listedOnTermdex": false,
+   "server": [
+    "gateway",
+    "--background"
+   ],
+   "oneshot": [
+    "-m",
+    "{prompt}"
+   ],
+   "readOnlyExample": "curl -fsSL https://raw.githubusercontent.com/HKUDS/nanobot/main/scripts/install.sh | sh -s -- --dry-run",
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/HKUDS/nanobot/main/scripts/install.sh | sh",
+    "curl -fsSL https://raw.githubusercontent.com/HKUDS/nanobot/main/scripts/install.sh | sh -s -- --dry-run",
+    "nanobot --version",
+    "nanobot webui",
+    "nanobot webui --no-open",
+    "nanobot onboard --wizard",
+    "nanobot -m \"Hello!\"",
+    "nanobot"
+   ]
+  },
+  {
+   "id": "codewhale",
+   "name": "Codewhale",
+   "repo": "https://github.com/Hmbown/CodeWhale",
+   "stars": "41k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "codewhale",
+   "install": "curl -fsSL https://codewhale.net/install.sh | sh",
+   "listedOnTermdex": false,
+   "acp": [
+    "serve",
+    "--acp"
+   ],
+   "rpc": [
+    "app-server",
+    "--http"
+   ],
+   "server": [
+    "web"
+   ],
+   "oneshot": [
+    "exec",
+    "{prompt}"
+   ],
+   "readOnlyExample": "codewhale exec --auto --sandbox workspace-write \"fix the failing tests and explain what changed\"",
+   "documented": [
+    "curl -fsSL https://codewhale.net/install.sh | sh",
+    "codewhale exec --auto --sandbox workspace-write \"fix the failing tests and explain what changed\"",
+    "codewhale",
+    "codewhale update",
+    "codewhale exec",
+    "codewhale auth chatgpt",
+    "codewhale receipts --last",
+    "codewhale exec \"…\""
+   ]
+  },
+  {
+   "id": "deepseek-reasonix",
+   "name": "Reasonix",
+   "repo": "https://github.com/esengine/DeepSeek-Reasonix",
+   "stars": "35.7k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "reasonix",
+   "install": "npm i -g reasonix",
+   "listedOnTermdex": true,
+   "acp": [
+    "acp"
+   ],
+   "server": [
+    "web"
+   ],
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "documented": [
+    "reasonix setup                      # configure a provider and model",
+    "reasonix                            # start an interactive session",
+    "reasonix run \"implement the TODOs in main.go\"",
+    "reasonix",
+    "reasonix setup",
+    "reasonix run \"task\"",
+    "reasonix web",
+    "reasonix acp"
+   ]
+  },
+  {
+   "id": "oh-my-pi",
+   "name": "OH-MY-PI",
+   "repo": "https://github.com/can1357/oh-my-pi",
+   "stars": "34.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://omp.sh/install | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://omp.sh/install | sh"
+   ]
+  },
+  {
+   "id": "zeroclaw",
+   "name": "ZeroClaw",
+   "repo": "https://github.com/zeroclaw-labs/zeroclaw",
+   "stars": "32.9k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "zeroclaw",
+   "install": "curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh",
+    "zeroclaw quickstart               # one-shot setup: pick a provider, write a working config",
+    "zeroclaw agent -a <alias>         # interactive chat using the [agents.<alias>] entry",
+    "zeroclaw service install          # register as systemd/launchctl/Windows Service",
+    "zeroclaw service start            # run it always-on in the background",
+    "zeroclaw auth login --model-provider openai-codex --import ~/.codex/auth.json  # if already signed in with Codex CLI",
+    "zeroclaw quickstart --model-provider openai-codex --model gpt-5.4",
+    "zeroclaw auth status"
+   ]
+  },
+  {
+   "id": "deepagents",
+   "name": "Deep Agents Code",
+   "repo": "https://github.com/langchain-ai/deepagents",
+   "stars": "30k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "agent",
+   "install": null,
+   "listedOnTermdex": false,
+   "documented": [
+    "agent = create_deep_agent("
+   ]
+  },
+  {
+   "id": "picoclaw",
+   "name": "PicoClaw",
+   "repo": "https://github.com/sipeed/picoclaw",
+   "stars": "30k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "picoclaw",
+   "install": null,
+   "listedOnTermdex": false,
+   "server": [
+    "gateway"
+   ],
+   "oneshot": [
+    "agent",
+    "-m",
+    "{prompt}"
+   ],
+   "documented": [
+    "picoclaw onboard",
+    "picoclaw agent -m \"What is 2+2?\"",
+    "picoclaw agent",
+    "picoclaw gateway",
+    "picoclaw skills search \"web scraping\"",
+    "picoclaw skills install <skill-name>",
+    "picoclaw mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /tmp",
+    "picoclaw mcp list"
+   ]
+  },
+  {
+   "id": "crush",
+   "name": "Crush",
+   "repo": "https://github.com/charmbracelet/crush",
+   "stars": "28.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "crush",
+   "install": "brew install charmbracelet/tap/crush",
+   "listedOnTermdex": true,
+   "server": [
+    "serve"
+   ],
+   "documented": [
+    "crush logs",
+    "crush logs --tail 500",
+    "crush logs --follow",
+    "crush update-providers",
+    "crush update-providers https://example.com/",
+    "crush update-providers /path/to/local-providers.json",
+    "crush update-providers embedded",
+    "crush update-providers --help"
+   ]
+  },
+  {
+   "id": "qwen-code",
+   "name": "Qwen Code",
+   "repo": "https://github.com/QwenLM/qwen-code",
+   "stars": "28.3k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "qwen",
+   "install": "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
+   "listedOnTermdex": true,
+   "server": [
+    "serve",
+    "--open"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
+    "qwen",
+    "qwen serve --open",
+    "qwen daemon start",
+    "qwen daemon status",
+    "qwen daemon logs -f",
+    "qwen daemon stop",
+    "qwen channel start"
+   ]
+  },
+  {
+   "id": "kilocode",
+   "name": "Kilo Code CLI",
+   "repo": "https://github.com/Kilo-Org/kilocode",
+   "stars": "27.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kilo",
+   "install": "npm install -g @kilocode/cli",
+   "listedOnTermdex": false,
+   "documented": [
+    "kilo run --auto \"run tests and fix any failures\"",
+    "kilo",
+    "kilo run"
+   ]
+  },
+  {
+   "id": "grok-build",
+   "name": "Grok Build",
+   "repo": "https://github.com/xai-org/grok-build",
+   "stars": "27.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "grok",
+   "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://x.ai/cli/install.sh | bash   # macOS / Linux / Git Bash",
+    "grok --version",
+    "grok"
+   ]
+  },
+  {
+   "id": "prime-agent",
+   "name": "Prime Agent",
+   "repo": "https://github.com/PrimeIntellect-ai/prime-agent",
+   "stars": "21.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "prime-agent",
+   "install": "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+    "prime-agent",
+    "prime-agent agents                   # Browse running, idle, and saved sessions",
+    "prime-agent attach <agent>           # Reattach to a running session",
+    "prime-agent --resume [path|id]       # Browse sessions or resume one directly",
+    "prime-agent status                   # Inspect background service state",
+    "prime-agent doctor [--fix]           # Inspect or repair background services",
+    "prime-agent update [--force]         # Update Prime Agent"
+   ]
+  },
+  {
+   "id": "jcode",
+   "name": "jcode",
+   "repo": "https://github.com/1jehuang/jcode",
+   "stars": "20.3k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://jcode.sh/install | bash",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://jcode.sh/install | bash"
+   ]
+  },
+  {
+   "id": "plandex",
+   "name": "Plandex",
+   "repo": "https://github.com/plandex-ai/plandex",
+   "stars": "15.7k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "plandex",
+   "install": null,
+   "listedOnTermdex": false,
+   "documented": [
+    "plandex"
+   ]
+  },
+  {
+   "id": "mimo-code",
+   "name": "MiMo Code",
+   "repo": "https://github.com/XiaomiMiMo/MiMo-Code",
+   "stars": "13.6k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "mimo",
+   "install": "curl -fsSL https://mimo.xiaomi.com/install | bash",
+   "listedOnTermdex": true,
+   "server": [
+    "serve",
+    "--port",
+    "4096"
+   ],
+   "documented": [
+    "curl -fsSL https://mimo.xiaomi.com/install | bash",
+    "mimo",
+    "mimo serve --port 4096",
+    "mimo attach http://127.0.0.1:4096",
+    "mimo --dangerously-skip-permissions",
+    "mimo run --dangerously-skip-permissions \"your prompt\"",
+    "mimo mcp",
+    "mimo models <provider>"
+   ]
+  },
+  {
+   "id": "codebuff",
+   "name": "Codebuff",
+   "repo": "https://github.com/CodebuffAI/codebuff",
+   "stars": "13.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "npm install -g freebuff",
+   "listedOnTermdex": false,
+   "documented": [
+    "freebuff"
+   ]
+  },
+  {
+   "id": "ironclaw",
+   "name": "IronClaw",
+   "repo": "https://github.com/nearai/ironclaw",
+   "stars": "12.6k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "ironclaw",
+   "install": "cargo install --locked",
+   "listedOnTermdex": false,
+   "server": [
+    "serve"
+   ],
+   "oneshot": [
+    "run",
+    "--message",
+    "{prompt}"
+   ],
+   "documented": [
+    "ironclaw onboard",
+    "ironclaw status",
+    "ironclaw models status",
+    "ironclaw config list",
+    "ironclaw models set-provider openai --model gpt-5-mini",
+    "ironclaw config set openai.api_key",
+    "ironclaw config set google.client_id YOUR_CLIENT_ID",
+    "ironclaw config set google.client_secret"
+   ]
+  },
+  {
+   "id": "developer",
+   "name": "Smol Developer",
+   "repo": "https://github.com/smol-ai/developer",
+   "stars": "12.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "pip install poetry",
+   "listedOnTermdex": false,
+   "documented": [
+    "poetry install # install dependencies. pip install poetry if you need",
+    "poetry run api"
+   ]
+  },
+  {
+   "id": "trae-agent",
+   "name": "Trae Agent",
+   "repo": "https://github.com/bytedance/trae-agent",
+   "stars": "12.1k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "trae-cli",
+   "install": null,
+   "listedOnTermdex": false,
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "documented": [
+    "trae-cli run \"Create a hello world Python script\"",
+    "trae-cli show-config",
+    "trae-cli interactive",
+    "trae-cli run \"Fix the bug in main.py\" --provider openai --model gpt-4o",
+    "trae-cli run \"Add unit tests\" --provider anthropic --model claude-sonnet-4-20250514",
+    "trae-cli run \"Optimize this algorithm\" --provider google --model gemini-2.5-flash",
+    "trae-cli run \"Review this code\" --provider openrouter --model \"anthropic/claude-3-5-sonnet\"",
+    "trae-cli run \"Generate documentation\" --provider openrouter --model \"openai/gpt-4o\""
+   ]
+  },
+  {
+   "id": "kimi-cli",
+   "name": "Kimi CLI",
+   "repo": "https://github.com/MoonshotAI/kimi-cli",
+   "stars": "11.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kimi",
+   "install": "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "documented": [
+    "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+    "kimi mcp add --transport http context7 https://mcp.context7.com/mcp --header \"CONTEXT7_API_KEY: ctx7sk-your-key\"",
+    "kimi mcp add --transport http --auth oauth linear https://mcp.linear.app/mcp",
+    "kimi mcp add --transport stdio chrome-devtools -- npx chrome-devtools-mcp@latest",
+    "kimi mcp list",
+    "kimi mcp remove chrome-devtools",
+    "kimi mcp auth linear",
+    "kimi --mcp-config-file /path/to/mcp.json"
+   ]
+  },
+  {
+   "id": "copilot-cli",
+   "name": "GitHub Copilot in the CLI",
+   "repo": "https://github.com/github/copilot-cli",
+   "stars": "11.2k",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "copilot",
+   "install": "curl -fsSL https://gh.io/copilot-install | bash",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://gh.io/copilot-install | bash",
+    "wget -qO- https://gh.io/copilot-install | bash",
+    "copilot",
+    "copilot --experimental"
+   ]
+  },
+  {
+   "id": "claurst",
+   "name": "Claurst",
+   "repo": "https://github.com/Kuberwastaken/claurst",
+   "stars": "10.3k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "claurst",
+   "install": "curl -fsSL https://github.com/kuberwastaken/claurst/releases/latest/download/install.sh | bash",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "jsonExample": "claurst -p --output-format stream-json \"fix the failing test\"",
+   "documented": [
+    "curl -fsSL https://github.com/kuberwastaken/claurst/releases/latest/download/install.sh | bash",
+    "claurst upgrade",
+    "claurst codex login",
+    "claurst",
+    "claurst -p \"explain this codebase\"",
+    "claurst -p --output-format stream-json \"fix the failing test\"",
+    "claurst -p --output-format json --json-schema schema.json \"is this branch ready to merge?\"",
+    "claurst upgrade --version 0.1.0"
+   ]
+  },
+  {
+   "id": "free-code",
+   "name": "Free Code",
+   "repo": "https://github.com/paoloanzn/free-code",
+   "stars": "8.8k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "free-code",
+   "install": "curl -fsSL https://raw.githubusercontent.com/paoloanzn/free-code/main/install.sh | bash",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/paoloanzn/free-code/main/install.sh | bash",
+    "free-code",
+    "curl -fsSL https://bun.sh/install | bash"
+   ]
+  },
+  {
+   "id": "nullclaw",
+   "name": "NullClaw",
+   "repo": "https://github.com/nullclaw/nullclaw",
+   "stars": "8.1k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "nullclaw",
+   "install": "brew install nullclaw",
+   "listedOnTermdex": false,
+   "server": [
+    "gateway"
+   ],
+   "oneshot": [
+    "agent",
+    "-m",
+    "{prompt}"
+   ],
+   "readOnlyExample": "nullclaw migrate openclaw --dry-run",
+   "documented": [
+    "nullclaw --help",
+    "nullclaw onboard --api-key sk-... --provider openrouter",
+    "nullclaw onboard --interactive",
+    "nullclaw agent -m \"Hello, nullclaw!\"",
+    "nullclaw agent",
+    "nullclaw gateway                # default: 127.0.0.1:3000",
+    "nullclaw gateway --port 8080    # custom port",
+    "nullclaw status"
+   ]
+  },
+  {
+   "id": "kimi-code",
+   "name": "Kimi Code",
+   "repo": "https://github.com/MoonshotAI/kimi-code",
+   "stars": "7.8k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kimi",
+   "install": "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+   "listedOnTermdex": true,
+   "acp": [
+    "acp"
+   ],
+   "documented": [
+    "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+    "kimi --version",
+    "kimi",
+    "kimi acp"
+   ]
+  },
+  {
+   "id": "forge",
+   "name": "ForgeCode",
+   "repo": "https://github.com/antinomyhq/forge",
+   "stars": "7.6k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "forge",
+   "install": "curl -fsSL https://forgecode.dev/cli | sh",
+   "listedOnTermdex": false,
+   "server": [
+    "mcp",
+    "import"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "readOnlyExample": "forge --sandbox experiment-name    # Create an isolated git worktree + branch, then start there",
+   "documented": [
+    "curl -fsSL https://forgecode.dev/cli | sh",
+    "forge provider login",
+    "forge",
+    "forge                              # Start a new interactive session",
+    "forge conversation resume <id>     # Resume a specific saved conversation in interactive mode",
+    "forge --conversation-id <id>       # Same: resume conversation by ID",
+    "forge --agent <agent-id>           # Start interactive session with a specific agent",
+    "forge -C /path/to/project          # Start in a specific directory"
+   ]
+  },
+  {
+   "id": "opensquilla",
+   "name": "OpenSquilla",
+   "repo": "https://github.com/opensquilla/opensquilla",
+   "stars": "7.1k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "opensquilla",
+   "install": "brew install libomp",
+   "listedOnTermdex": false,
+   "mcpServer": [
+    "mcp-server",
+    "run"
+   ],
+   "server": [
+    "gateway",
+    "run"
+   ],
+   "jsonExample": "opensquilla migrate openclaw --json",
+   "readOnlyExample": "opensquilla uninstall --dry-run   # preview what would be removed and kept",
+   "documented": [
+    "opensquilla onboard",
+    "opensquilla gateway run",
+    "opensquilla uninstall --dry-run   # preview what would be removed and kept",
+    "opensquilla uninstall             # remove the program, keep your data",
+    "opensquilla uninstall --purge-state    # sessions, logs, cache, scheduler, memory",
+    "opensquilla uninstall --purge-config   # config.toml and secrets (.env)",
+    "opensquilla uninstall --purge-all      # everything (asks you to type a confirmation)",
+    "opensquilla onboard                # full interactive wizard"
+   ]
+  },
+  {
+   "id": "kode-cli",
+   "name": "Kode CLI",
+   "repo": "https://github.com/shareAI-lab/Kode-cli",
+   "stars": "5.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kode",
+   "install": "npm install -g @shareai-lab/kode",
+   "listedOnTermdex": false,
+   "acp": [
+    "--acp"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "kode",
+    "kode -p \"explain this function\" path/to/file.js",
+    "kode --acp",
+    "kode mcp add",
+    "kode mcp list",
+    "kode mcp get <name>",
+    "kode mcp remove <name>",
+    "kode agents validate"
+   ]
+  },
+  {
+   "id": "mistral-vibe",
+   "name": "Mistral Vibe",
+   "repo": "https://github.com/mistralai/mistral-vibe",
+   "stars": "5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "vibe",
+   "install": "uv tool install mistral-vibe",
+   "listedOnTermdex": true,
+   "oneshot": [
+    "--prompt",
+    "{prompt}"
+   ],
+   "documented": [
+    "vibe --agent ask",
+    "vibe",
+    "vibe \"Refactor the main function in cli/main.py to be more modular.\"",
+    "vibe --prompt \"Refactor the main function in cli/main.py to be more modular.\"",
+    "vibe --prompt \"Refactor the main function in cli/main.py to be more modular.\" --auto-approve",
+    "vibe --prompt \"Analyze the codebase\" --max-turns 5 --max-price 1.0 --max-tokens 50000 --output json",
+    "vibe --prompt-file task.md --auto-approve --time-limit 1800 --output-dir out/",
+    "vibe --agent my_custom_agent"
+   ]
+  },
+  {
+   "id": "gptme",
+   "name": "gptme",
+   "repo": "https://github.com/gptme/gptme",
+   "stars": "4.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "gptme",
+   "install": "pipx install 'gptme[tui]'</code>)",
+   "listedOnTermdex": false,
+   "jsonExample": "gptme --non-interactive --output-format json 'summarize the current git diff'",
+   "documented": [
+    "gptme service init --name Ada --model anthropic/claude-haiku-4-5 --work-dir ~/ada",
+    "gptme service init --name Ada --work-dir ~/ada --timer-schedule hourly --force",
+    "gptme",
+    "gptme 'write an impressive and colorful particle effect using three.js to particles.html'",
+    "gptme 'render mandelbrot set to mandelbrot.png'",
+    "gptme 'suggest improvements to my vimrc'",
+    "gptme 'convert to h265 and adjust the volume' @video.mp4",
+    "git diff | gptme 'complete the TODOs in this diff'"
+   ]
+  },
+  {
+   "id": "code",
+   "name": "Every Code",
+   "repo": "https://github.com/just-every/code",
+   "stars": "4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "npm install -g @just-every/code",
+   "listedOnTermdex": false,
+   "readOnlyExample": "code --read-only \"analyze code quality and generate report\"",
+   "documented": [
+    "code // or `coder` if you're using VS Code",
+    "code [options] [prompt]",
+    "code --no-approval \"run tests and fix any failures\"",
+    "code --read-only \"analyze code quality and generate report\"",
+    "code --config output_format=json \"list all TODO comments\"",
+    "code"
+   ]
+  },
+  {
+   "id": "devon",
+   "name": "Devon",
+   "repo": "https://github.com/entropy-research/Devon",
+   "stars": "3.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "devon-tui",
+   "install": "pipx install devon_agent",
+   "listedOnTermdex": false,
+   "documented": [
+    "devon-tui",
+    "devon-tui --debug",
+    "devon-tui configure",
+    "devon-tui --api_key=FOSS",
+    "devon-tui --help"
+   ]
+  },
+  {
+   "id": "letta-code",
+   "name": "Letta Code",
+   "repo": "https://github.com/letta-ai/letta-code",
+   "stars": "3.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "letta",
+   "install": "npm install -g @letta-ai/letta-code",
+   "listedOnTermdex": false,
+   "server": [
+    "server"
+   ],
+   "documented": [
+    "letta --new-agent --personality tutorial",
+    "letta server",
+    "letta server --computer-name \"work-laptop\"",
+    "letta computers list --online-only",
+    "letta computers current",
+    "letta -p --agent <agent-id> --computer \"work-laptop\" \"hello from that machine\"",
+    "letta server --computer-name \"...\"",
+    "letta"
+   ]
+  },
+  {
+   "id": "grok-cli",
+   "name": "Grok CLI",
+   "repo": "https://github.com/superagent-ai/grok-cli",
+   "stars": "3.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "grok",
+   "install": "curl -fsSL https://raw.githubusercontent.com/superagent-ai/grok-cli/main/install.sh | bash",
+   "listedOnTermdex": false,
+   "server": [
+    "daemon",
+    "--background"
+   ],
+   "oneshot": [
+    "--prompt",
+    "{prompt}"
+   ],
+   "jsonExample": "grok --prompt \"summarize the repo state\" --format json",
+   "readOnlyExample": "grok uninstall --dry-run",
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/superagent-ai/grok-cli/main/install.sh | bash",
+    "grok update",
+    "grok uninstall",
+    "grok uninstall --dry-run",
+    "grok uninstall --keep-config",
+    "grok",
+    "grok -d /path/to/your/repo",
+    "grok --prompt \"run the test suite and summarize failures\""
+   ]
+  },
+  {
+   "id": "tau",
+   "name": "Tau",
+   "repo": "https://github.com/huggingface/tau",
+   "stars": "2.9k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "tau",
+   "install": "uv tool install tau-ai",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "tau --version",
+    "tau update",
+    "tau",
+    "tau -p \"summarize the architecture\"",
+    "tau --cwd /path/to/project -p \"find the CLI entry point\"",
+    "tau-ai"
+   ]
+  },
+  {
+   "id": "moltis",
+   "name": "Moltis",
+   "repo": "https://github.com/moltis-org/moltis",
+   "stars": "2.9k",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": null,
+   "install": "curl -fsSL https://www.moltis.org/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://www.moltis.org/install.sh | sh"
+   ]
+  },
+  {
+   "id": "atomic-agent",
+   "name": "Atomic Agent",
+   "repo": "https://github.com/AtomicBot-ai/atomic-agent",
+   "stars": "2.8k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "atomic-agent",
+   "install": "curl -fsSL https://atomicagent.io/install | sh",
+   "listedOnTermdex": false,
+   "server": [
+    "serve",
+    "\\"
+   ],
+   "jsonExample": "atomic-agent models search free tools --json",
+   "readOnlyExample": "atomic-agent uninstall --dry-run",
+   "documented": [
+    "curl -fsSL https://atomicagent.io/install | sh",
+    "atomic-agent",
+    "atomic-agent uninstall",
+    "atomic-agent run --cwd /path/to/work",
+    "atomic-agent tui --cwd /path/to/work",
+    "atomic-agent skill list",
+    "atomic-agent task list",
+    "atomic-agent trace list --limit 10"
+   ]
+  },
+  {
+   "id": "nanocoder",
+   "name": "Nanocoder",
+   "repo": "https://github.com/Nano-Collective/nanocoder",
+   "stars": "2.5k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "nanocoder",
+   "install": "npm install -g @nanocollective/nanocoder",
+   "listedOnTermdex": false,
+   "readOnlyExample": "nanocoder --mode plan run \"audit the auth module\"",
+   "documented": [
+    "nanocoder",
+    "nanocoder --provider openrouter --model google/gemini-3.1-flash run \"analyze src/app.ts\"",
+    "nanocoder --provider ollama --model llama3.1",
+    "nanocoder run --provider openrouter \"refactor database module\"",
+    "nanocoder --mode yolo",
+    "nanocoder --mode plan run \"audit the auth module\"",
+    "nanocoder --no-alt-screen",
+    "nanocoder review main"
+   ]
+  },
+  {
+   "id": "open-codex",
+   "name": "open-codex",
+   "repo": "https://github.com/ymichael/open-codex",
+   "stars": "2.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "open-codex",
+   "install": "npm i -g open-codex</code></p>",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-q",
+    "{prompt}"
+   ],
+   "readOnlyExample": "open-codex --approval-mode full-auto \"create the fanciest todo-list app\"",
+   "documented": [
+    "open-codex",
+    "open-codex \"explain this codebase to me\"",
+    "open-codex --approval-mode full-auto \"create the fanciest todo-list app\"",
+    "open-codex -a auto-edit --quiet \"update CHANGELOG for next release\"",
+    "open-codex \"…\"",
+    "open-codex -q \"…\"",
+    "open-codex completion <bash\\|zsh\\|fish>"
+   ]
+  },
+  {
+   "id": "ra.aid",
+   "name": "RA.Aid",
+   "repo": "https://github.com/ai-christianson/RA.Aid",
+   "stars": "2.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "ra-aid",
+   "install": "pip install ra-aid",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-m",
+    "{prompt}"
+   ],
+   "documented": [
+    "ra-aid -m \"Your task or query here\"",
+    "ra-aid -m \"Explain the authentication flow\" --research-only",
+    "ra-aid -m \"Add new feature\" --log-mode file",
+    "ra-aid -m \"Add new feature\" --log-mode console --log-level debug",
+    "ra-aid -m \"Explain how the authentication middleware works\" --research-only",
+    "ra-aid -m \"Refactor the database connection code to use connection pooling\" --cowboy-mode",
+    "ra-aid -m \"Update deprecated API calls across the entire codebase\" --cowboy-mode",
+    "ra-aid -m \"Analyze the current error handling patterns\" --research-only"
+   ]
+  },
+  {
+   "id": "ante-preview",
+   "name": "Ante",
+   "repo": "https://github.com/AntigmaLabs/ante-preview",
+   "stars": "2k",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "ante",
+   "install": "curl -fsSL https://ante.run/install.sh | bash",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "server": [
+    "gateway"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://ante.run/install.sh | bash",
+    "ante",
+    "ante --offline-model ~/.ante/models/Qwen3.5-9B-Q4_K_M.gguf \\",
+    "curl -fsSL https://ante.run/install.sh | bash -s -- nightly",
+    "ante -p \"find and fix the failing test in src/auth\"",
+    "git diff | ante -p \"review this for security issues\"",
+    "ante --provider openai --model gpt-6.1-sol -p \"refactor the database module\"",
+    "ante --resume ses_01ARZ3NDEKTSV4RRFFQ69G5FAV -p \"now add tests\""
+   ]
+  },
+  {
+   "id": "neovate-code",
+   "name": "Neovate Code",
+   "repo": "https://github.com/neovateai/neovate-code",
+   "stars": "1.6k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "neovate",
+   "install": "npm install -g @neovate/code",
+   "listedOnTermdex": false,
+   "documented": [
+    "neovate"
+   ]
+  },
+  {
+   "id": "ouroboros",
+   "name": "Ouroboros",
+   "repo": "https://github.com/razzant/ouroboros",
+   "stars": "1.4k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "ouroboros",
+   "install": "brew install --cask",
+   "listedOnTermdex": false,
+   "server": [
+    "server"
+   ],
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "documented": [
+    "ouroboros --help",
+    "ouroboros server",
+    "ouroboros status",
+    "ouroboros run --start \"2+2?\"",
+    "ouroboros run \"Summarize current runtime state\"",
+    "ouroboros run --workspace /path/to/project --memory-mode forked --patch-out result.patch \"Fix the failing test\"",
+    "ouroboros tasks list",
+    "ouroboros logs tail progress --task-id <task_id>"
+   ]
+  },
+  {
+   "id": "maki",
+   "name": "Maki",
+   "repo": "https://github.com/tontinton/maki",
+   "stars": "1.2k",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://maki.sh/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://maki.sh/install.sh | sh"
+   ]
+  },
+  {
+   "id": "hax",
+   "name": "hax",
+   "repo": "https://github.com/OleksandrChekhovskyi/hax",
+   "stars": "881",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "hax",
+   "install": "brew install oleksandrchekhovskyi/hax/hax",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "jsonExample": "hax --json",
+   "documented": [
+    "hax                         # interactive REPL",
+    "hax -p \"list TODOs\"         # run one prompt and print the final answer",
+    "printf \"explain x\" | hax -p # read the prompt from stdin",
+    "hax -c                      # continue the latest session for this directory",
+    "hax --resume                # pick a past session for this directory",
+    "hax --resume=ID -p \"next\"   # resume a specific session in one-shot mode",
+    "hax --provider llama.cpp",
+    "hax"
+   ]
+  },
+  {
+   "id": "vtcode",
+   "name": "VT Code",
+   "repo": "https://github.com/vinhnx/vtcode",
+   "stars": "866",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "vtcode",
+   "install": "curl -fsSL https://raw.githubusercontent.com/vinhnx/VTCode/main/scripts/install.sh | bash",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "ask",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/vinhnx/VTCode/main/scripts/install.sh | bash",
+    "vtcode init                # scaffolds config + AGENTS.md; review before committing",
+    "vtcode secret add openai   # stores your OpenAI API key in secure storage",
+    "vtcode   # open the interactive TUI in your project",
+    "vtcode --version",
+    "vtcode login",
+    "vtcode",
+    "vtcode ask \"explain Rc vs Arc\""
+   ]
+  },
+  {
+   "id": "groq-code-cli",
+   "name": "Groq Code CLI",
+   "repo": "https://github.com/build-with-groq/groq-code-cli",
+   "stars": "744",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "groq",
+   "install": "npm install -g groq-code-cli@latest",
+   "listedOnTermdex": false,
+   "documented": [
+    "groq",
+    "groq [options]",
+    "groq --proxy http://proxy:8080",
+    "groq --proxy socks5://proxy:1080"
+   ]
+  },
+  {
+   "id": "gitclaw",
+   "name": "GitClaw",
+   "repo": "https://github.com/open-gitagent/gitclaw",
+   "stars": "710",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": null,
+   "install": "curl -fsSL https://raw.githubusercontent.com/open-gitagent/gitagent/main/scripts/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/open-gitagent/gitagent/main/scripts/install.sh | sh"
+   ]
+  },
+  {
+   "id": "tura",
+   "name": "Tura",
+   "repo": "https://github.com/Tura-AI/tura",
+   "stars": "651",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "tura",
+   "install": "npm install -g tura-ai",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "exec",
+    "{prompt}"
+   ],
+   "documented": [
+    "tura",
+    "tura-ai",
+    "tura \"prompt\"",
+    "tura exec \"prompt\"",
+    "tura run \"prompt\"",
+    "tura bash",
+    "tura zsh",
+    "tura shel"
+   ]
+  },
+  {
+   "id": "dexto",
+   "name": "Dexto",
+   "repo": "https://github.com/truffle-ai/dexto",
+   "stars": "648",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "dexto",
+   "install": "curl -fsSL https://dexto.ai/install | bash",
+   "listedOnTermdex": false,
+   "server": [
+    "--mode",
+    "server",
+    "--port",
+    "3001"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "dexto",
+    "dexto --agent coding-agent",
+    "curl -fsSL https://dexto.ai/install | bash",
+    "dexto --mode cli                                   # Terminal mode",
+    "dexto -p \"create a landing page for a coffee shop\" # One-shot task",
+    "dexto --auto-approve \"refactor this codebase\"      # Skip confirmations",
+    "dexto -m claude-sonnet-4-5-20250929                # Switch models",
+    "dexto --help                                       # Explore all options"
+   ]
+  },
+  {
+   "id": "agentty",
+   "name": "agentty",
+   "repo": "https://github.com/1ay1/agentty",
+   "stars": "616",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "agentty",
+   "install": "curl -fsSL https://agentty.org/install.sh | sh",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://agentty.org/install.sh | sh    # Linux · macOS",
+    "curl -fsSL https://agentty.org/install.sh | sh",
+    "agentty",
+    "agentty login        # → Claude Pro/Max · ChatGPT (Plus/Pro) · GitHub Copilot · Kimi",
+    "agentty --provider ollama -m qwen2.5-coder        # local, no key, no cloud",
+    "agentty --provider deepseek -m deepseek-v4-pro",
+    "agentty --provider openrouter                     # pick any model in-app",
+    "curl -fsSL https://agentty.org/install.sh | sh -s -- --build"
+   ]
+  },
+  {
+   "id": "g3",
+   "name": "g3",
+   "repo": "https://github.com/dhanji/g3",
+   "stars": "520",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "g3",
+   "install": "brew install chromedriver",
+   "listedOnTermdex": false,
+   "documented": [
+    "g3",
+    "g3 \"implement a function to calculate fibonacci numbers\"",
+    "g3 --autonomous",
+    "g3 --chat",
+    "g3 --planning --codepath ~/my-project --workspace ~/g3_workspace",
+    "g3 --planning --codepath ~/my-project --no-git --workspace ~/g3_workspace",
+    "g3 --safari",
+    "g3 --list-agents"
+   ]
+  },
+  {
+   "id": "orca-agent",
+   "name": "Orca",
+   "repo": "https://github.com/echoVic/orca-agent",
+   "stars": "509",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "orca",
+   "install": "npm install -g @blade-ai/orca",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "rpc": [
+    "app-server"
+   ],
+   "server": [
+    "app-server"
+   ],
+   "oneshot": [
+    "exec",
+    "{prompt}"
+   ],
+   "jsonExample": "orca --plan exec --json -C ./project \"inspect it\"  # read-only JSONL run",
+   "readOnlyExample": "orca rewind --at MID --dry-run            # preview a file/conversation rollback",
+   "documented": [
+    "orca                                      # open the terminal UI (Full Access by default)",
+    "orca --yolo                               # start with Full Access (full-auto)",
+    "orca --yolo --continue                    # resume the latest session with Full Access",
+    "orca exec \"fix the failing test\"          # run headlessly",
+    "orca exec --yolo \"finish the task\"        # run headlessly with Full Access",
+    "printf '%s' \"$INSTRUCTION\" | orca exec   # keep arbitrary prompt text out of argv",
+    "orca exec --verifier \"cargo test\" \"fix it\" # verify before finishing",
+    "orca exec resume SESSION_ID \"continue\"    # resume a headless session"
+   ]
+  },
+  {
+   "id": "pool",
+   "name": "pool",
+   "repo": "https://github.com/poolsideai/pool",
+   "stars": "434",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "pool",
+   "install": "curl -fsSL https://downloads.poolside.ai/pool/install.sh | sh",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "oneshot": [
+    "exec",
+    "-p",
+    "{prompt}"
+   ],
+   "readOnlyExample": "pool -- --sandbox required",
+   "documented": [
+    "curl -fsSL https://downloads.poolside.ai/pool/install.sh | sh",
+    "pool",
+    "pool --agent-server claude-agent-acp",
+    "pool --agent-server codex-acp",
+    "pool -- --sandbox required",
+    "pool exec -p \"scan cmd/cli code for vulnerabilities\" -o json --unsafe-auto-allow",
+    "pool exec -f prompt.txt -o json",
+    "pool exec -p \"<prompt>\" -o json --unsafe-auto-allow"
+   ]
+  },
+  {
+   "id": "coro-code",
+   "name": "Coro Code",
+   "repo": "https://github.com/Blushyes/coro-code",
+   "stars": "369",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "coro",
+   "install": "cargo install --git",
+   "listedOnTermdex": false,
+   "documented": [
+    "coro",
+    "coro \"Fix the bug in main.rs\"",
+    "coro \"Help me refactor this function\"",
+    "coro --config custom.json \"Analyze this codebase\""
+   ]
+  },
+  {
+   "id": "zot",
+   "name": "zot",
+   "repo": "https://github.com/patriceckhart/zot",
+   "stars": "349",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "zot",
+   "install": "curl -fsSL https://www.zot.sh/install.sh | bash",
+   "listedOnTermdex": false,
+   "rpc": [
+    "rpc"
+   ],
+   "server": [
+    "continuous",
+    "serve"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "jsonExample": "zot --json \"refactor main.go\"    # newline-delimited json events, exit",
+   "readOnlyExample": "zot sessions prune --dry-run                         # list missing-directory groups",
+   "documented": [
+    "curl -fsSL https://www.zot.sh/install.sh | bash",
+    "curl -fsSL https://www.zot.sh/install.sh | bash -s -- v0.0.1 ~/bin",
+    "zot --append-compaction-prompt \"Reference Markdown documents by path instead of repeating their contents.\"",
+    "zot                              # interactive tui",
+    "zot \"fix the failing test\"       # tui, pre-filled prompt",
+    "zot -p \"list all go files\"       # print final text, exit",
+    "echo \"list all go files\" | zot   # piped stdin implies print mode",
+    "cat README.md | zot -p \"summarize this text\" # combine stdin with the prompt"
+   ]
+  },
+  {
+   "id": "lettabot",
+   "name": "LettaBot",
+   "repo": "https://github.com/letta-ai/lettabot",
+   "stars": "326",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "lettabot",
+   "install": null,
+   "listedOnTermdex": false,
+   "server": [
+    "server"
+   ],
+   "documented": [
+    "lettabot onboard",
+    "lettabot connect chatgpt",
+    "lettabot server",
+    "lettabot skills",
+    "lettabot skills status",
+    "lettabot skills sync",
+    "lettabot server  # Scan QR again",
+    "lettabot destroy"
+   ]
+  },
+  {
+   "id": "mini-kode",
+   "name": "Mini-Kode",
+   "repo": "https://github.com/minmaxflow/mini-kode",
+   "stars": "307",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "mini-kode",
+   "install": "npm install -g mini-kode",
+   "listedOnTermdex": false,
+   "documented": [
+    "mini-kode",
+    "mini-kode \"help me fix the bug in auth.ts\""
+   ]
+  },
+  {
+   "id": "auggie",
+   "name": "Auggie",
+   "repo": "https://github.com/augmentcode/auggie",
+   "stars": "285",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "auggie",
+   "install": "npm install -g @augmentcode/auggie@latest",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "--print",
+    "{prompt}"
+   ],
+   "documented": [
+    "auggie login",
+    "auggie \"optional initial prompt\"",
+    "auggie --print \"your instruction\""
+   ]
+  },
+  {
+   "id": "nori-cli",
+   "name": "nori-cli",
+   "repo": "https://github.com/tilework-tech/nori-cli",
+   "stars": "189",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "nori",
+   "install": "npm install -g nori-ai-cli",
+   "listedOnTermdex": false,
+   "documented": [
+    "nori"
+   ]
+  },
+  {
+   "id": "vibepod-cli",
+   "name": "VibePod",
+   "repo": "https://github.com/VibePod/vibepod-cli",
+   "stars": "175",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "pip install vibepod",
+   "listedOnTermdex": false,
+   "documented": [
+    "vibepod"
+   ]
+  },
+  {
+   "id": "octomind",
+   "name": "Octomind",
+   "repo": "https://github.com/Muvon/octomind",
+   "stars": "147",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "octomind",
+   "install": "curl -fsSL https://raw.githubusercontent.com/muvon/octomind/master/install.sh | bash",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "server": [
+    "server"
+   ],
+   "jsonExample": "echo \"watch the build\" | octomind run --name watcher --daemon --format jsonl",
+   "documented": [
+    "octomind run developer:general",
+    "echo \"Explain the auth module\" | octomind run developer:general --format plain",
+    "echo \"watch the build\" | octomind run --name watcher --daemon --format jsonl",
+    "octomind send --name watcher \"run the test suite\"",
+    "curl -fsSL https://raw.githubusercontent.com/muvon/octomind/master/install.sh | bash",
+    "octomind",
+    "octomind run developer:general    # general dev, language skills auto-activate",
+    "octomind run doctor:blood         # blood-test interpretation specialist"
+   ]
+  },
+  {
+   "id": "cursor-agent",
+   "name": "cursor-agent",
+   "repo": "https://github.com/civai-technologies/cursor-agent",
+   "stars": "136",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "agent",
+   "install": "pip install cursor-agent-tools",
+   "listedOnTermdex": false,
+   "documented": [
+    "agent = create_agent(model='claude-3-5-sonnet-latest')",
+    "agent = create_agent("
+   ]
+  },
+  {
+   "id": "waveloom",
+   "name": "Waveloom",
+   "repo": "https://github.com/Menfre01/waveloom",
+   "stars": "133",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "waveloom",
+   "install": "curl -fsSL https://raw.githubusercontent.com/Menfre01/waveloom/main/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/Menfre01/waveloom/main/install.sh | sh",
+    "waveloom setup",
+    "waveloom",
+    "waveloom --continue",
+    "waveloom --model deepseek-flash",
+    "waveloom --locale zh-CN"
+   ]
+  },
+  {
+   "id": "dvalincode",
+   "name": "DvalinCode",
+   "repo": "https://github.com/arthurpanhku/dvalincode",
+   "stars": "119",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "dvalincode",
+   "install": "npm install -g snyk",
+   "listedOnTermdex": false,
+   "server": [
+    "serve"
+   ],
+   "jsonExample": "dvalincode report <run-id> --format json",
+   "documented": [
+    "dvalincode dvalin . --scanners builtin,snyk-code,snyk-oss --until-clean --max-rounds 3 --executor codex",
+    "dvalincode dvalin . --scanners builtin,snyk-code,snyk-oss --until-clean \\",
+    "dvalincode dvalin . --fix --verify --draft-pr",
+    "dvalincode report verify    # re-derive the hash chain of the last run's audit log",
+    "dvalincode report --last           # render the most recent run",
+    "dvalincode report <run-id> --format json",
+    "dvalincode report verify <run-id>  # ✓ chain intact / ✗ broken at seq N",
+    "dvalincode                       # interactive terminal agent"
+   ]
+  },
+  {
+   "id": "3code",
+   "name": "3code",
+   "repo": "https://github.com/capocasa/3code",
+   "stars": "102",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": null,
+   "install": "curl -fsSL https://3code.capocasa.dev/install | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://3code.capocasa.dev/install | sh",
+    "pkg install curl && curl -fsSL https://3code.capocasa.dev/install | sh",
+    "curl -fsSL https://3code.capocasa.dev/main/install | sh"
+   ]
+  },
+  {
+   "id": "codex-infinity",
+   "name": "Codex Infinity",
+   "repo": "https://github.com/lee101/codex-infinity",
+   "stars": "98",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "codex-infinity",
+   "install": "npm i -g @codex-infinity/codex-infinity</code></p>",
+   "listedOnTermdex": false,
+   "documented": [
+    "codex-infinity --auto-next-steps \"fix all lint errors and add tests\"",
+    "codex-infinity --auto-next-steps --auto-next-idea",
+    "codex-infinity --auto-next-goal \"/goal improve startup parity with installed Codex\"",
+    "codex-infinity --full-auto --auto-next-steps",
+    "codex-infinity \"your prompt\"",
+    "codex-infinity -m cerebras/gpt-oss-120b \"refactor this module\"",
+    "codex-infinity -m cerebras/zai-glm-4.7 \"explain this bug\"",
+    "codex-infinity --full-auto --auto-next-steps \"fix the failing test in auth.test.ts\""
+   ]
+  },
+  {
+   "id": "san",
+   "name": "San",
+   "repo": "https://github.com/genai-io/san",
+   "stars": "84",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "san",
+   "install": "brew install genai-io/san/san",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "san                          # interactive",
+    "san \"explain this function\"  # one-shot",
+    "san -p \"do something\"        # print mode (no TUI), pipe-friendly",
+    "san --continue               # resume the latest session",
+    "san --resume                 # pick a past session to resume",
+    "san",
+    "san update",
+    "san --help"
+   ]
+  },
+  {
+   "id": "martty",
+   "name": "Martty",
+   "repo": "https://github.com/openma-ai/Martty",
+   "stars": "78",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "martty",
+   "install": "npm install --global martty",
+   "listedOnTermdex": false,
+   "readOnlyExample": "martty harness remove <id> --cleanup --dry-run  # 只预览",
+   "documented": [
+    "martty --demo",
+    "martty --demo-skin",
+    "martty harness find         # 浏览 Registry 与本地候选",
+    "martty harness add <id>     # 安装／保存配置",
+    "martty harness use <id>     # 设置下次启动的默认 Harness",
+    "martty                     # 在当前工作目录启动 TUI",
+    "martty harness list",
+    "martty harness find --refresh"
+   ]
+  },
+  {
+   "id": "keen-code",
+   "name": "Keen Code",
+   "repo": "https://github.com/mochow13/keen-code",
+   "stars": "70",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "keen",
+   "install": "curl -fsSL https://raw.githubusercontent.com/mochow13/keen-code/main/scripts/install.sh | bash",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/mochow13/keen-code/main/scripts/install.sh | bash",
+    "curl -fsSL https://raw.githubusercontent.com/mochow13/keen-code/main/scripts/install.sh | bash -s -- -v v0.16.1",
+    "keen --version",
+    "keen",
+    "keen --model-config ./model-config.json --mcp-config ./mcp-config.json",
+    "keen run --model-config ./model-config.json --mcp-config ./mcp-config.json \"Explain this project\"",
+    "bash",
+    "keen run \"<prompt>\""
+   ]
+  },
+  {
+   "id": "picocode",
+   "name": "picocode",
+   "repo": "https://github.com/jondot/picocode",
+   "stars": "61",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "picocode",
+   "install": null,
+   "listedOnTermdex": false,
+   "documented": [
+    "picocode \"Analyze this project and suggest improvements\"",
+    "picocode recipe review-security",
+    "picocode",
+    "picocode chat",
+    "picocode \"your prompt\"",
+    "picocode input \"your prompt\"",
+    "picocode recipe <name>"
+   ]
+  },
+  {
+   "id": "smelt",
+   "name": "Smelt",
+   "repo": "https://github.com/leonardcser/smelt",
+   "stars": "54",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "smelt",
+   "install": "curl -fsSL https://smeltagent.dev/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://smeltagent.dev/install.sh | sh",
+    "smelt auth                          # one-time login",
+    "smelt                               # provider auto-detected from credentials",
+    "smelt                               # claude-code models appear in the picker",
+    "smelt --model qwen3.6:27b --api-base http://localhost:11434/v1",
+    "smelt --model gpt-5.5 --api-base https://api.openai.com/v1 --api-key-env OPENAI_API_KEY",
+    "smelt auth",
+    "smelt"
+   ]
+  },
+  {
+   "id": "jazz",
+   "name": "Jazz",
+   "repo": "https://github.com/lvndry/jazz",
+   "stars": "54",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "jazz",
+   "install": "curl -fsSL https://github.com/lvndry/jazz/releases/latest/download/install.sh | bash",
+   "listedOnTermdex": false,
+   "jsonExample": "jazz run --json --agent dev \"…\"",
+   "documented": [
+    "curl -fsSL https://github.com/lvndry/jazz/releases/latest/download/install.sh | bash",
+    "jazz",
+    "jazz update",
+    "jazz run --json --agent dev \"…\"",
+    "jazz workflow schedule <name>",
+    "jazz imessage",
+    "jazz imessage --local",
+    "jazz whatsapp"
+   ]
+  },
+  {
+   "id": "qqcode",
+   "name": "QQCode",
+   "repo": "https://github.com/qnguyen3/qqcode",
+   "stars": "53",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "qqcode",
+   "install": "uv tool install qqcode",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "--prompt",
+    "{prompt}"
+   ],
+   "documented": [
+    "qqcode",
+    "qqcode \"Refactor the main function in cli/main.py to be more modular.\"",
+    "qqcode --prompt \"Refactor the main function in cli/main.py to be more modular.\"",
+    "qqcode --agent my_custom_agent",
+    "qqcode --login anthropic"
+   ]
+  },
+  {
+   "id": "factory",
+   "name": "Droid",
+   "repo": "https://github.com/Factory-AI/factory",
+   "stars": "44",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "droid",
+   "install": "curl -fsSL https://app.factory.ai/cli | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://app.factory.ai/cli | sh",
+    "droid"
+   ]
+  },
+  {
+   "id": "zap-coding-agent",
+   "name": "Zap",
+   "repo": "https://github.com/zap-coding-agent/zap-coding-agent",
+   "stars": "36",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "zap",
+   "install": "curl -fsSL https://raw.githubusercontent.com/zap-coding-agent/zap-coding-agent/main/install.sh | bash",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "jsonExample": "zap --goal \"...\" --output-format json      # JSON output (for piping)",
+   "documented": [
+    "zap (tool call)  →  find_definition(\"UserStore\")",
+    "zap (tool call)  →  read_file(\"src/db/user_store.rs\", offset=40, limit=60)",
+    "zap (tool call)  →  edit_file(...)            ← precise edit, right lines",
+    "zap (tool call)  →  ripple_analysis(\"parse_config\", depth=3)",
+    "zap              →  \"Here's what's at risk — want me to check each caller?\"",
+    "zap (tool call)  →  get_diagnostics(\"src/lsp/client.rs\")",
+    "zap              →  \"Line 47 has a type mismatch — here's the fix...\"",
+    "curl -fsSL https://raw.githubusercontent.com/zap-coding-agent/zap-coding-agent/main/install.sh | bash"
+   ]
+  },
+  {
+   "id": "nausicaa-harness",
+   "name": "Nausicaa",
+   "repo": "https://github.com/jackispm/nausicaa-harness",
+   "stars": "33",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "nausicaa",
+   "install": "npm install -g nausicaa-harness",
+   "listedOnTermdex": false,
+   "documented": [
+    "nausicaa",
+    "nausicaa auth login openai api-key",
+    "nausicaa auth login openai-codex oauth",
+    "nausicaa auth login openrouter api-key",
+    "nausicaa config set-model <provider:model>",
+    "nausicaa auth status <provider>",
+    "nausicaa --help",
+    "nausicaa --main-only"
+   ]
+  },
+  {
+   "id": "grinta-coding-agent",
+   "name": "Grinta",
+   "repo": "https://github.com/josephsenior/Grinta-Coding-Agent",
+   "stars": "31",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "grinta",
+   "install": "pipx install grinta",
+   "listedOnTermdex": false,
+   "documented": [
+    "grinta init",
+    "grinta doctor",
+    "grinta",
+    "grinta --project /path/to/your/project",
+    "grinta --help",
+    "grinta --version",
+    "grinta doctor --verbose",
+    "grinta sessions list"
+   ]
+  },
+  {
+   "id": "kolega-code",
+   "name": "Kolega Code",
+   "repo": "https://github.com/kolega-ai/kolega-code",
+   "stars": "21",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kolega-code",
+   "install": "curl -fsSL https://kolega.ai/code/install.sh | sh",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "oneshot": [
+    "ask",
+    "{prompt}"
+   ],
+   "documented": [
+    "curl -fsSL https://kolega.ai/code/install.sh | sh",
+    "kolega-code --version",
+    "kolega-code .",
+    "kolega-code . --resume            # latest session",
+    "kolega-code . --resume <id>       # a specific Resume ID from `sessions list`",
+    "kolega-code ask \"summarize this repository\" --project .",
+    "kolega-code sessions list --project .",
+    "kolega-code doctor --project ."
+   ]
+  },
+  {
+   "id": "binharic-cli",
+   "name": "Binharic",
+   "repo": "https://github.com/CogitatorTech/binharic-cli",
+   "stars": "19",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "binharic",
+   "install": "npm install -g @cogitator/binharic-cli",
+   "listedOnTermdex": false,
+   "documented": [
+    "binharic"
+   ]
+  },
+  {
+   "id": "lionclaw",
+   "name": "LionClaw",
+   "repo": "https://github.com/moshthepitt/lionclaw",
+   "stars": "19",
+   "section": "Terminal-native coding agents / OpenClaw ecosystem",
+   "binary": "lionclaw",
+   "install": null,
+   "listedOnTermdex": false,
+   "documented": [
+    "lionclaw doctor",
+    "lionclaw run",
+    "lionclaw run --plain",
+    "lionclaw run --runtime-tui",
+    "lionclaw runtime mount add codex docs --source /absolute/docs",
+    "lionclaw runtime mount add codex /reference/docs --source /absolute/docs --read-write",
+    "lionclaw runtime mount list codex",
+    "lionclaw runtime mount remove codex docs"
+   ]
+  },
+  {
+   "id": "ob-1",
+   "name": "OB-1",
+   "repo": "https://github.com/Overbrilliant/ob-1",
+   "stars": "18",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "ob1",
+   "install": "brew install overbrilliant/tap/ob1",
+   "listedOnTermdex": false,
+   "server": [
+    "login",
+    "sign",
+    "in",
+    "to",
+    "the",
+    "managed",
+    "OB-1",
+    "server"
+   ],
+   "documented": [
+    "ob1",
+    "ob1 onboard",
+    "ob1                 start the interactive CLI in the current directory",
+    "ob1 onboard         run guided setup",
+    "ob1 login           sign in to the managed OB-1 server",
+    "ob1 signup          create an account on the managed OB-1 server",
+    "ob1 logout          remove the local token",
+    "ob1 --help          show help"
+   ]
+  },
+  {
+   "id": "memcode",
+   "name": "memcode",
+   "repo": "https://github.com/memcode-ai/memcode",
+   "stars": "16",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "memcode",
+   "install": "curl -fsSL https://memcode.ai/install.sh | sh",
+   "listedOnTermdex": false,
+   "server": [
+    "gateway",
+    "setup"
+   ],
+   "documented": [
+    "curl -fsSL https://memcode.ai/install.sh | sh",
+    "memcode login",
+    "memcode",
+    "memcode gateway setup",
+    "memcode hermes migrate",
+    "memcode claw migrate",
+    "memcode admin",
+    "memcode task list"
+   ]
+  },
+  {
+   "id": "darce-cli",
+   "name": "Darce",
+   "repo": "https://github.com/AmerSarhan/darce-cli",
+   "stars": "10",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "darce",
+   "install": "npm install -g darce-cli",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "darce --model openai/gpt-5.6-sol",
+    "darce signup",
+    "darce",
+    "darce -p \"task\""
+   ]
+  },
+  {
+   "id": "forge",
+   "name": "Forge (Norvia Labs)",
+   "repo": "https://github.com/NorviaLabs/forge",
+   "stars": "8",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "forge",
+   "install": null,
+   "listedOnTermdex": false,
+   "documented": [
+    "forge",
+    "forge bench \\",
+    "forge --tui --continue",
+    "forge --tui --resume",
+    "forge --tui --resume <session-id>",
+    "forge --tui",
+    "forge bench"
+   ]
+  },
+  {
+   "id": "claii",
+   "name": "CLAII",
+   "repo": "https://github.com/agencyswarm/CLAII",
+   "stars": "6",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "claii",
+   "install": "pip install -e",
+   "listedOnTermdex": false,
+   "documented": [
+    "claii --help  # (future: help text; for now, just try a prompt)",
+    "claii \"explain how the calculator works\"",
+    "claii \"<prompt>\" [--verbose] [--no-memory] [--no-prune]",
+    "claii \"fix the bug where 3 + 7 * 2 returns 20 instead of 17\"",
+    "claii \"run the calculator tests\" --verbose --no-memory",
+    "claii \"help me refactor calculator/pkg/calculator.py\" --no-prune",
+    "claii \"Using @kb/design.md, refactor the calculator to follow the design guidelines.\"",
+    "claii \"Based on @kb/lang/agent-architecture.md, review @file:calculator/pkg/calculator.py and suggest improvements.\""
+   ]
+  },
+  {
+   "id": "ipsupport-code",
+   "name": "ipsupport-code",
+   "repo": "https://github.com/ipsupport-llc/ipsupport-code",
+   "stars": "4",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "ipsupport-code",
+   "install": "curl -fsSL https://raw.githubusercontent.com/ipsupport-llc/ipsupport-code/main/scripts/install.sh | sh",
+   "listedOnTermdex": false,
+   "documented": [
+    "curl -fsSL https://raw.githubusercontent.com/ipsupport-llc/ipsupport-code/main/scripts/install.sh | sh",
+    "ipsupport-code update            # update on the current channel",
+    "ipsupport-code update nightly    # switch to the nightly channel (saved) and update",
+    "ipsupport-code update stable     # switch back to stable",
+    "ipsupport-code \"do the thing\" -override provider=openai",
+    "ipsupport-code config set update_check false   # any key, dotted paths for nested",
+    "ipsupport-code config set goal_max_returns 8   # JSON values keep their type",
+    "ipsupport-code config get llm.model            # print the effective value"
+   ]
+  },
+  {
+   "id": "ferrum",
+   "name": "Ferrum",
+   "repo": "https://github.com/ominiverdi/ferrum",
+   "stars": "4",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "ferrum",
+   "install": "cargo install --locked",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "documented": [
+    "ferrum --help",
+    "ferrum -p \"summarize this repo\"",
+    "echo \"summarize this repo\" | ferrum -p",
+    "cat src/main.rs | ferrum -p \"review this file\"",
+    "ferrum --image ./screenshot.png -p \"describe this image\"",
+    "ferrum --tools read grep find -p \"inspect this repo\"",
+    "ferrum --no-tools -p \"answer without tools\"",
+    "ferrum"
+   ]
+  },
+  {
+   "id": "thegitai-cli",
+   "name": "TheGitAI",
+   "repo": "https://github.com/thegitai/thegitai-cli",
+   "stars": "4",
+   "section": "Terminal-native coding agents / Closed Source",
+   "binary": "ai",
+   "install": "npm i -g @thegitai/cli",
+   "listedOnTermdex": false,
+   "server": [
+    "mcp",
+    "add",
+    "...",
+    "connect",
+    "an",
+    "MCP",
+    "server"
+   ],
+   "documented": [
+    "ai                       start a session in the current repo, signing in if needed",
+    "ai \"<request>\"           start a session with <request> as the first message",
+    "ai -y                    start in Bypass all permissions mode",
+    "ai --list-sessions       list saved sessions for this repo",
+    "ai --session <id|name>   resume a saved session",
+    "ai mcp add ...           connect an MCP server",
+    "ai --help                show commands, modes, keys, and options",
+    "ai mcp add"
+   ]
+  },
+  {
+   "id": "mocode",
+   "name": "MoCode",
+   "repo": "https://github.com/wanxunyang/mocode",
+   "stars": "3",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "mocode",
+   "install": "npm install -g mocode-ai",
+   "listedOnTermdex": false,
+   "documented": [
+    "mocode config",
+    "mocode                          # new session (run inside your target project directory)",
+    "mocode --resume                 # list saved sessions",
+    "mocode --resume <id>            # resume a specific session",
+    "mocode config                   # edit configuration",
+    "mocode run --bg \"task\"",
+    "mocode approve <id>",
+    "mocode deny"
+   ]
+  },
+  {
+   "id": "kolkrabbi",
+   "name": "Kolkrabbi",
+   "repo": "https://github.com/onembyte/kolkrabbi",
+   "stars": "2",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "kolk",
+   "install": "curl -fsSL https://kolkrabbi.francomichetti.com/install.sh | sh",
+   "listedOnTermdex": false,
+   "server": [
+    "serve",
+    "--addr",
+    "127.0.0.1:7777"
+   ],
+   "readOnlyExample": "kolk --mode agent \"plan, implement, and verify this change\"",
+   "documented": [
+    "curl -fsSL https://kolkrabbi.francomichetti.com/install.sh | sh   # macOS and Linux",
+    "kolk                                                              # starts a session when credentials are available",
+    "curl -fsSL https://kolkrabbi.francomichetti.com/install.sh | sh   # macOS and Linux, amd64 and arm64",
+    "kolk                          # interactive, code mode",
+    "kolk --mode chat              # start in chat",
+    "kolk --mode agent \"plan, implement, and verify this change\"",
+    "kolk --permission auto-approve \"run the tests and fix failures\"   # edits flow, commands still ask",
+    "kolk -r                       # resume the most recent session"
+   ]
+  },
+  {
+   "id": "molt",
+   "name": "molt",
+   "repo": "https://github.com/solvyxtech/molt",
+   "stars": "1",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "molt",
+   "install": "npm i -g ./out-cli",
+   "listedOnTermdex": false,
+   "acp": [
+    "acp"
+   ],
+   "server": [
+    "acp"
+   ],
+   "oneshot": [
+    "run",
+    "{prompt}"
+   ],
+   "readOnlyExample": "molt mission plan \"a CLI that turns a CSV of orders into printable labels\"",
+   "documented": [
+    "molt accepted this claim: every check that can block a completion passed.",
+    "molt reports failure",
+    "molt init                                   # writes .molt/done.yml from your package scripts",
+    "molt run \"make fmtDuration read hours\" --yes --attempts 3",
+    "molt run \"fix the failing test\" --criterion \"gate=npm test -- fmtDuration\"",
+    "molt ask \"what does the bar check?\"         # a question: write checks are not applied",
+    "molt prove                                  # run the bar now, no model",
+    "molt verify                                 # recompute every hash chain"
+   ]
+  },
+  {
+   "id": "minicode",
+   "name": "Minicode",
+   "repo": "https://github.com/startupmini/minicode",
+   "stars": "1",
+   "section": "Terminal-native coding agents / Open Source",
+   "binary": "minicode",
+   "install": "npm install -g minicode-ai",
+   "listedOnTermdex": false,
+   "oneshot": [
+    "exec",
+    "{prompt}"
+   ],
+   "jsonExample": "minicode exec \"task\" --json      # machine-readable event stream",
+   "documented": [
+    "minicode",
+    "minicode                         # interactive TUI",
+    "minicode \"review this change\"   # one-shot task",
+    "minicode auth login              # authenticate with a supported provider",
+    "minicode providers               # inspect configured providers",
+    "minicode exec \"task\" --json      # machine-readable event stream"
+   ]
+  },
+  {
+   "id": "freebuff",
+   "name": "freebuff",
+   "repo": "https://github.com/CodebuffAI/freebuff",
+   "stars": null,
+   "section": "Termdex",
+   "binary": "freebuff",
+   "install": "npm install -g freebuff",
+   "listedOnTermdex": true,
+   "documented": [
+    "freebuff"
+   ]
+  },
+  {
+   "id": "codewhale",
+   "name": "Codewhale",
+   "repo": "https://github.com/codewhale-hq/Codewhale",
+   "stars": null,
+   "section": "Termdex",
+   "binary": "codewhale",
+   "install": "curl -fsSL https://codewhale.net/install.sh | sh",
+   "listedOnTermdex": true,
+   "acp": [
+    "serve",
+    "--acp"
+   ],
+   "rpc": [
+    "app-server",
+    "--http"
+   ],
+   "server": [
+    "web"
+   ],
+   "oneshot": [
+    "exec",
+    "{prompt}"
+   ],
+   "readOnlyExample": "codewhale exec --auto --sandbox workspace-write \"fix the failing tests and explain what changed\"",
+   "documented": [
+    "curl -fsSL https://codewhale.net/install.sh | sh",
+    "codewhale exec --auto --sandbox workspace-write \"fix the failing tests and explain what changed\"",
+    "codewhale",
+    "codewhale update",
+    "codewhale exec",
+    "codewhale auth chatgpt",
+    "codewhale receipts --last",
+    "codewhale exec \"…\""
+   ]
+  },
+  {
+   "id": "pi",
+   "name": "pi",
+   "repo": "https://github.com/earendil-works/pi",
+   "stars": null,
+   "section": "Termdex",
+   "binary": "pi",
+   "install": "curl -fsSL https://pi.dev/install.sh | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://pi.dev/install.sh | sh",
+    "pi",
+    "pi update",
+    "pi update --self"
+   ]
+  },
+  {
+   "id": "antigravity-cli",
+   "name": "antigravity-cli",
+   "repo": "https://github.com/google-antigravity/antigravity-cli",
+   "stars": null,
+   "section": "Termdex",
+   "binary": null,
+   "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+   ]
+  },
+  {
+   "id": "openinterpreter",
+   "name": "openinterpreter",
+   "repo": "https://github.com/openinterpreter/openinterpreter",
+   "stars": null,
+   "section": "Termdex",
+   "binary": null,
+   "install": "curl -fsSL https://www.openinterpreter.com/install | sh",
+   "listedOnTermdex": true,
+   "documented": [
+    "curl -fsSL https://www.openinterpreter.com/install | sh"
+   ]
+  },
+  {
+   "id": "mini-swe-agent",
+   "name": "mini-swe-agent",
+   "repo": "https://github.com/SWE-agent/mini-swe-agent",
+   "stars": null,
+   "section": "Termdex",
+   "binary": "mini",
+   "install": "pip install uv",
+   "listedOnTermdex": true,
+   "documented": [
+    "mini  # run the CLI",
+    "mini"
+   ]
+  },
+  {
+   "id": "forgecode",
+   "name": "forgecode",
+   "repo": "https://github.com/tailcallhq/forgecode",
+   "stars": null,
+   "section": "Termdex",
+   "binary": "forge",
+   "install": "curl -fsSL https://forgecode.dev/cli | sh",
+   "listedOnTermdex": true,
+   "server": [
+    "mcp",
+    "import"
+   ],
+   "oneshot": [
+    "-p",
+    "{prompt}"
+   ],
+   "readOnlyExample": "forge --sandbox experiment-name    # Create an isolated git worktree + branch, then start there",
+   "documented": [
+    "curl -fsSL https://forgecode.dev/cli | sh",
+    "forge provider login",
+    "forge",
+    "forge                              # Start a new interactive session",
+    "forge conversation resume <id>     # Resume a specific saved conversation in interactive mode",
+    "forge --conversation-id <id>       # Same: resume conversation by ID",
+    "forge --agent <agent-id>           # Start interactive session with a specific agent",
+    "forge -C /path/to/project          # Start in a specific directory"
+   ]
+  }
+ ]
+}

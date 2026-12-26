@@ -610,6 +610,8 @@ pub struct ControlState {
     pub coordinator: Option<Coordinator>,
     /// Thread-safe admission policy that can be dynamically updated at runtime.
     pub policy: Arc<RwLock<AdmissionPolicy>>,
+    /// Per-program history and the user's choice about moving it.
+    pub apps: Arc<crate::app_rules::AppBook>,
 }
 
 impl ControlState {
@@ -624,7 +626,9 @@ impl ControlState {
             .map(|url| Coordinator::new(crate::config::normalize_coordinator(url), &identity.node_id));
         runtime.apply_safety_settings(&config.safety);
         let policy = Arc::new(RwLock::new(config.policy.clone()));
+        let apps = Arc::new(crate::app_rules::AppBook::load(&config.data_dir));
         Self {
+            apps,
             config,
             identity,
             runtime,
@@ -1164,6 +1168,14 @@ pub fn router(state: ControlState) -> Router {
         .route("/v1/panic", post(panic_agent))
         .route("/v1/llm/plan", post(llm_plan))
         .route("/v1/llm/generate", post(llm_generate))
+        .route("/v1/apps", get(list_apps).post(set_app_rule))
+        .route("/v1/remote", get(list_remote).post(start_remote))
+        .route("/v1/remote/:id/stop", post(stop_remote))
+        .route("/v1/remote/:id/window", post(reopen_remote))
+        .route("/v1/llama-split", get(get_llama_split).post(put_llama_split))
+        .route("/v1/dry-run", get(get_dry_run).post(put_dry_run))
+        .route("/v1/room", get(get_room))
+        .route("/v1/moving", get(get_moving).post(put_moving))
         .route("/v1/run", post(run))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/:id/cancel", post(cancel_task))
@@ -1173,6 +1185,131 @@ pub fn router(state: ControlState) -> Router {
             require_control_token,
         ))
         .with_state(state)
+}
+
+async fn list_apps(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<Vec<crate::app_rules::AppRecord>> {
+    axum::Json(state.apps.list())
+}
+
+#[derive(Deserialize)]
+struct AppRuleRequest {
+    name: String,
+    rule: crate::app_rules::AppRule,
+}
+
+async fn set_app_rule(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(request): axum::Json<AppRuleRequest>,
+) -> Result<axum::Json<Vec<crate::app_rules::AppRecord>>, (axum::http::StatusCode, String)> {
+    if request.name.trim().is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "name is empty".into()));
+    }
+    state
+        .apps
+        .set_rule(&request.name, request.rule)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(state.apps.list()))
+}
+
+async fn list_remote() -> axum::Json<Vec<crate::remote::RemoteJob>> {
+    axum::Json(crate::remote::list())
+}
+
+async fn start_remote(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(request): axum::Json<crate::remote::RemoteRequest>,
+) -> Result<axum::Json<crate::remote::RemoteJob>, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    crate::remote::start(state, request).await.map(axum::Json).map_err(|e| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })
+}
+
+async fn reopen_remote(axum::extract::Path(id): axum::extract::Path<String>) -> axum::http::StatusCode {
+    if crate::remote::reopen(&id) {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::NOT_FOUND
+    }
+}
+
+async fn stop_remote(axum::extract::Path(id): axum::extract::Path<String>) -> axum::http::StatusCode {
+    if crate::remote::stop(&id) {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::NOT_FOUND
+    }
+}
+
+async fn get_llama_split(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "on": crate::launch::llama_split_on(&state) }))
+}
+
+#[derive(Deserialize)]
+struct LlamaSplitRequest {
+    on: bool,
+}
+
+async fn put_llama_split(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(request): axum::Json<LlamaSplitRequest>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    crate::launch::set_llama_split(&state, request.on)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(serde_json::json!({ "on": request.on })))
+}
+
+async fn get_room(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<Vec<serde_json::Value>> {
+    let paused = state.runtime.safety_state().observe_only;
+    axum::Json(match &state.coordinator {
+        Some(coordinator) if !paused => crate::guest::helpers(coordinator).await.unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+async fn get_moving(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<crate::moving::Moving> {
+    axum::Json(crate::moving::Moving::load(&state.config.data_dir))
+}
+
+async fn put_moving(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(wish): axum::Json<crate::moving::Moving>,
+) -> Result<axum::Json<crate::moving::Moving>, (axum::http::StatusCode, String)> {
+    wish.save(&state.config.data_dir)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(wish))
+}
+
+async fn get_dry_run(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "on": state.config.data_dir.join("dry_run").is_file() }))
+}
+
+async fn put_dry_run(
+    axum::extract::State(state): axum::extract::State<ControlState>,
+    axum::Json(request): axum::Json<LlamaSplitRequest>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let file = state.config.data_dir.join("dry_run");
+    let done = if request.on {
+        std::fs::create_dir_all(&state.config.data_dir).and_then(|()| std::fs::write(&file, b"on"))
+    } else if file.is_file() {
+        std::fs::remove_file(&file)
+    } else {
+        Ok(())
+    };
+    done.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(axum::Json(serde_json::json!({ "on": request.on })))
 }
 
 /// Serve the control API until `shutdown` resolves.
@@ -1805,6 +1942,7 @@ impl Execution {
                     cwd: std::path::PathBuf::from(&request.cwd),
                     plan,
                     decision: decision.clone(),
+                    guest: None,
                 };
                 let report =
                     offload::execute(job, tx.clone(), cancel, runtime.outbox()).await;

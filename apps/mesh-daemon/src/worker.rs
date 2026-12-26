@@ -105,6 +105,9 @@ pub struct AgentConfig {
     pub role: String,
     pub heartbeat_ms: u64,
     pub poll_ms: u64,
+    /// Jobs run at the same time. Open windows are not counted: one can stay
+    /// open all day, mostly idle.
+    pub max_jobs: usize,
 }
 
 impl AgentConfig {
@@ -116,6 +119,7 @@ impl AgentConfig {
             role: "WORKER".into(),
             heartbeat_ms: 5_000,
             poll_ms: 1_000,
+            max_jobs: 1,
         }
     }
 }
@@ -159,6 +163,13 @@ fn advertised_capabilities(
     // this one. Absent when llama.cpp's RPC server is not installed, because a
     // device that is not listening must not be offered as a target.
     caps.rpc_endpoint = crate::rpc_device::endpoint();
+    // What this device has installed, so the router never sends it a job it
+    // cannot run.
+    for label in crate::router::installed_tool_labels() {
+        if !caps.runtimes.contains(label) {
+            caps.runtimes.push(label.clone());
+        }
+    }
     caps
 }
 
@@ -239,9 +250,10 @@ async fn run_loop(
     );
     spawn_slow_telemetry(Arc::clone(&collector), shutdown.clone());
 
-    // Handle for the single task currently executing, if any. While this is
-    // `Some`, the poll branch is skipped so a second task is never claimed.
-    let mut inflight: Option<tokio::task::JoinHandle<()>> = None;
+    // Everything running here. A job is asked for only while there is room for
+    // it, so none is claimed that this device cannot start.
+    let mut inflight = tokio::task::JoinSet::<bool>::new();
+    let mut jobs = 0usize;
 
     // Set when the coordinator says the host dissolved the room. Checked at the
     // top of the loop so the `continue`s in the poll branch cannot skip it.
@@ -256,10 +268,12 @@ async fn run_loop(
         // promptly and a panic is reported rather than silently swallowed.
         // This runs on every iteration, including the `continue` taken when a
         // poll is skipped while a task is in flight.
-        if inflight.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(handle) = inflight.take() {
-                if let Err(e) = handle.await {
+        while let Some(ended) = inflight.try_join_next() {
+            match ended {
+                Ok(window) => jobs -= usize::from(!window),
+                Err(e) => {
                     tracing::warn!(node = %node_id, "task runner ended abnormally: {e}");
+                    jobs = jobs.saturating_sub(1);
                 }
             }
         }
@@ -305,9 +319,8 @@ async fn run_loop(
                 }
             }
             _ = poll.tick() => {
-                if inflight.is_some() {
-                    // A worker executes one task at a time. Polling again would
-                    // claim a second task that this device cannot start, and the
+                if jobs >= cfg.max_jobs.max(1) {
+                    // Polling now would claim a task that cannot start, and the
                     // coordinator would count it as a stalled attempt.
                     continue;
                 }
@@ -335,9 +348,12 @@ async fn run_loop(
                 let http_task = http.clone();
                 let coordinator_url = cfg.coordinator_url.clone();
                 let node_for_task = node_id.clone();
-                inflight = Some(tokio::spawn(async move {
-                    run_one_task(http_task, coordinator_url, node_for_task, task).await
-                }));
+                let window = task["payload"]["window"] == true;
+                jobs += usize::from(!window);
+                inflight.spawn(async move {
+                    run_one_task(http_task, coordinator_url, node_for_task, task).await;
+                    window
+                });
             }
         }
     }
@@ -345,6 +361,24 @@ async fn run_loop(
 
 /// Pull, execute and report exactly one task.
 ///
+/// Resolves once the coordinator says this task was cancelled.
+async fn cancelled(http: &reqwest::Client, coordinator_url: &str, task_id: &str) {
+    let url = format!(
+        "{}/api/v1/tasks/{task_id}",
+        coordinator_url.trim_end_matches('/')
+    );
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(response) = http.get(&url).send().await else {
+            continue;
+        };
+        let task: Value = response.json().await.unwrap_or(Value::Null);
+        if task["state"] == "CANCELLED" {
+            return;
+        }
+    }
+}
+
 /// Split out of `run_loop` so it can run concurrently with the heartbeat. The
 /// task body is the same as before: stage inputs, execute, upload outputs, then
 /// POST the completion with the fence that authorises this attempt.
@@ -386,13 +420,16 @@ async fn run_one_task(
             .await
             {
                 Ok(_staged) => {
-                    let outcome = execute_task_in(
-                        &workload,
-                        &payload,
-                        timeout_ms,
-                        Some(&dir),
-                    )
-                    .await;
+                    // Dropping the run kills the process, so a cancel from
+                    // the submitter really stops a long-running job.
+                    let outcome = tokio::select! {
+                        outcome = execute_task_in(&workload, &payload, timeout_ms, Some(&dir)) => outcome,
+                        () = cancelled(&http, &coordinator_url, &task_id) => ExecOutcome {
+                            success: false,
+                            result: Value::Null,
+                            error: Some("cancelled".into()),
+                        },
+                    };
                     (outcome, Some(dir))
                 }
                 Err(e) => (
@@ -855,11 +892,53 @@ async fn run_framework(
     }
 }
 
+/// Run a program that stays on its owner's disk.
+async fn run_guest(ticket: &Value, timeout_ms: u64) -> ExecOutcome {
+    let failed = |error: String| ExecOutcome { success: false, result: Value::Null, error: Some(error) };
+    let ticket: mesh_guest::Ticket = match serde_json::from_value(ticket.clone()) {
+        Ok(ticket) => ticket,
+        Err(error) => return failed(format!("unreadable job ticket: {error}")),
+    };
+    let base = mesh_guest::store_folder();
+    let started = std::time::Instant::now();
+    let helper = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name("mesh-guest.exe"),
+        Err(error) => return failed(format!("cannot start: {error}")),
+    };
+    let run = mesh_guest::runner::run(&ticket, &base, &helper, crate::guest_view::show);
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
+        Err(_) => failed(format!("stopped after {timeout_ms} ms")),
+        Ok(Err(error)) => failed(error.to_string()),
+        Ok(Ok(done)) => {
+            let lost = !done.problems.is_empty();
+            ExecOutcome {
+                success: done.exit_code == 0 && !lost,
+                result: json!({
+                    "exit_code": done.exit_code,
+                    "stdout": truncate(&done.stdout_tail),
+                    "stderr": truncate(&done.stderr_tail),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                }),
+                error: if lost {
+                    Some(format!("some files could not be sent back: {}", done.problems.join("; ")))
+                } else if done.exit_code != 0 {
+                    Some(exit_reason("program", done.exit_code, &done.stderr_tail))
+                } else {
+                    None
+                },
+            }
+        }
+    }
+}
+
 async fn run_native(
     payload: &Value,
     timeout_ms: u64,
     work_dir: Option<&std::path::Path>,
 ) -> ExecOutcome {
+    if let Some(ticket) = payload.get("guest") {
+        return run_guest(ticket, timeout_ms).await;
+    }
     let mut exec = mesh_runtime_native::NativeTaskExecutor::new(timeout_ms);
     if let Some(dir) = work_dir {
         exec = exec.with_current_dir(dir);
@@ -876,6 +955,13 @@ async fn run_native(
             })
             .unwrap_or_default();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // A program that travelled with the job sits in the work directory, and
+        // the OS does not look there for a relative name.
+        let carried = program
+            .strip_prefix("./")
+            .zip(work_dir)
+            .map(|(rest, dir)| dir.join(rest).to_string_lossy().into_owned());
+        let program = carried.as_deref().unwrap_or(program);
         return match exec.execute_program(program, &refs).await {
             Ok(r) => ExecOutcome {
                 success: r.exit_code == 0,

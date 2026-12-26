@@ -1,0 +1,19 @@
+{
+  "name": "@harness-studio/providers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build-copy.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@harness-studio/shared": "^0.1.0",
+    "zod": "^4.6.7"
+  }
+}

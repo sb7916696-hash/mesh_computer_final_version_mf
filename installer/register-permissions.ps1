@@ -1,6 +1,9 @@
 param(
     [string]$InstallDir = "C:\Program Files\Mesh-Compute",
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    # Windows asks an administrator about every program that opens a port. off:
+    # it stops asking, and still blocks them. on: as it was. keep: no change.
+    [ValidateSet("keep", "off", "on")][string]$Questions = "keep"
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -38,7 +41,8 @@ $KnownRuleNames = @(
     "Mesh-Compute llama-server",
     "Mesh-Compute llama-cli",
     "Mesh-Compute llama-completion",
-    "Mesh-Compute ggml-rpc-server"
+    "Mesh-Compute ggml-rpc-server",
+    "Mesh-Compute Hosted Sites"
 )
 
 function Remove-MeshRules {
@@ -57,6 +61,23 @@ function Remove-MeshRules {
     }
 }
 
+# Only the networks this script changed are ever put back.
+function Set-Questions([string]$Choice, [string]$Folder) {
+    $note = Join-Path $Folder "config\firewall-questions.txt"
+    if ($Choice -eq "off" -and -not (Test-Path -LiteralPath $note)) {
+        $asking = @(Get-NetFirewallProfile | Where-Object { $_.NotifyOnListen -ne "False" } | ForEach-Object { $_.Name })
+        if ($asking.Count) {
+            Set-Content -LiteralPath $note -Value $asking
+            Set-NetFirewallProfile -Name $asking -NotifyOnListen False
+        }
+    }
+    if ($Choice -eq "on" -and (Test-Path -LiteralPath $note)) {
+        $changed = @(Get-Content -LiteralPath $note | Where-Object { $_ -in @("Domain", "Private", "Public") })
+        if ($changed.Count) { Set-NetFirewallProfile -Name $changed -NotifyOnListen True }
+        Remove-Item -LiteralPath $note
+    }
+}
+
 # Always remove first: this makes upgrades replace stale port/program definitions
 # instead of layering duplicates on top.
 Remove-MeshRules
@@ -64,6 +85,7 @@ Remove-MeshRules
 if ($Uninstall) {
     # Firewall rules are gone above. IFEO entries are removed by the installer's
     # uninstaller, which deletes only subkeys carrying the MeshManaged=1 marker.
+    Set-Questions "on" $InstallDir
     exit 0
 }
 
@@ -77,6 +99,8 @@ if ($Uninstall) {
 #               model layers during a layer split. The range matches
 #               RPC_PORT_ATTEMPTS in rpc_device.rs: a daemon takes the first free
 #               port from 50052, and two daemons on one machine need both.
+Set-Questions $Questions $InstallDir
+
 $ports = @(
     @{ Name = "Mesh-Compute Coordinator TCP 8080-8099"; Protocol = "TCP"; Port = "8080-8099"; Edge = "yes" },
     @{ Name = "Mesh-Compute gRPC TCP 50051";             Protocol = "TCP"; Port = "50051";     Edge = "no" },
@@ -143,6 +167,9 @@ foreach ($p in $ports) {
         & netsh.exe @argsList | Out-Null
     }
 }
+
+# Websites and APIs run for another laptop. Private networks only.
+& netsh.exe advfirewall firewall add rule "name=Mesh-Compute Hosted Sites" dir=in action=allow protocol=TCP localport=8000-8999 profile=private,domain enable=yes | Out-Null
 
 # Allow the Mesh-Compute executables themselves (in + out) so they do not need a
 # rule per ephemeral port they open.

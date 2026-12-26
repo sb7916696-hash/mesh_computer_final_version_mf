@@ -1,0 +1,50 @@
+{
+  "name": "the-vel",
+  "private": true,
+  "version": "0.1.0",
+  "description": "THE-VEL: a local coding-agent harness with pluggable model providers, skills, plugins, hooks and MCP.",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node scripts/start.mjs",
+    "build": "npm run build --workspace @harness-studio/shared && npm run build --workspace @harness-studio/providers && npm run build --workspaces --if-present",
+    "test": "npm run build && npm run test --workspaces --if-present",
+    "dev:web": "npm run dev --workspace @harness-studio/web",
+    "verify:harness": "npx vite-node scripts/verify-harness.ts",
+    "test:security": "npm run build && npx vitest run --config vitest.config.security.ts",
+    "doctor": "node scripts/doctor.mjs",
+    "lint": "eslint packages",
+    "test:e2e": "npm run build && node packages/web/tests/e2e/run.mjs && node packages/web/tests/e2e/settings.mjs && node packages/web/tests/e2e/working.mjs",
+    "check:directory": "node scripts/check-directory.mjs",
+    "verify:router": "node scripts/verify-router.mjs",
+    "start:background": "node scripts/start.mjs --background"
+  },
+  "devDependencies": {
+    "@ast-grep/cli": "^0.51.0",
+    "@modelcontextprotocol/inspector": "^2.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@napi-rs/keyring": "^2.1.2",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.10.9",
+    "@vscode/ripgrep": "^1.18.0",
+    "axe-core": "^4.14.0",
+    "better-sqlite3": "^13.0.3",
+    "eslint": "^9.39.5",
+    "playwright": "^1.64.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.72.1",
+    "vitest": "^5.0.5",
+    "zod": "^4.6.7"
+  },
+  "allowScripts": {
+    "@ast-grep/cli@0.51.0": true,
+    "@modelcontextprotocol/inspector@2.12.0": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
+  }
+}

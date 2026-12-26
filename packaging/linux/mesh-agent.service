@@ -1,0 +1,67 @@
+# Mesh-Compute resident agent - systemd USER unit (per login session).
+#
+# Template: packaging/linux/install-agent.sh rewrites the coordinator token and
+# installs this as ~/.config/systemd/user/mesh-agent.service. A manual copy
+# works too, but replace the token first or systemd will pass the literal
+# placeholder text to the agent.
+#
+# Why a user unit: the agent raises OS toast notifications through the session
+# D-Bus. A system unit has no session bus, so its toasts go nowhere. For a
+# headless donor use mesh-agent-system.service instead (no notifications).
+#
+# With `loginctl enable-linger <user>` this unit also starts at boot when nobody
+# is logged in. The agent runs, but there is no user to show a toast to.
+
+[Unit]
+Description=Mesh-Compute resident agent (user session)
+After=network-online.target
+Wants=network-online.target
+# Do not stop retrying after the default 5 starts in 10 seconds. The agent
+# already backs off against the coordinator; a flapping network is not a reason
+# to give up on the unit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mesh-agent --data-dir %h/.mesh --coordinator __MESH_COORDINATOR__
+Environment=RUST_LOG=mesh_agent=info
+# The user manager usually knows the session bus. Set it explicitly so the unit
+# keeps its notification channel when it is started from a non-graphical
+# session (SSH, `systemctl --user start` from a script, or a timer).
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+WorkingDirectory=%h/.mesh
+Restart=always
+RestartSec=5
+# The agent waits for ctrl_c (SIGINT) and shuts the control server down cleanly.
+KillSignal=SIGINT
+TimeoutStopSec=15
+
+# To change coordinator, name or port, prefer a drop-in over editing this file:
+#   systemctl --user edit mesh-agent.service
+# and put in it:
+#   [Service]
+#   ExecStart=
+#   ExecStart=%h/.local/bin/mesh-agent --data-dir %h/.mesh --coordinator http://192.168.1.10:8080 --name my-laptop --control-port 9797
+# Other flags: --no-donation (never accept remote work), --no-worker-loop
+# (keep the control API but pull no remote work).
+
+# Hardening. ProtectHome=read-only would make the data dir read-only, so the
+# single path the agent needs is re-opened with ReadWritePaths. The agent writes
+# identity.json, agent.json, journals and staging under %h/.mesh only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.mesh
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=default.target

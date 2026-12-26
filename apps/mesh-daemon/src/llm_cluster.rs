@@ -73,7 +73,7 @@ impl ClusterChat for StateCluster {
             // model nobody holds would turn a clear "not found" into a worker
             // failure several seconds later.
             let view = crate::llm::view().await;
-            let models: Vec<GatewayModelInfo> = view
+            let mut models: Vec<GatewayModelInfo> = view
                 .models
                 .into_iter()
                 .map(|m| GatewayModelInfo {
@@ -84,6 +84,19 @@ impl ClusterChat for StateCluster {
                     node_id: NodeId("cluster".into()),
                 })
                 .collect();
+            // Model files on disk are usable too, without any server running.
+            for (name, path) in crate::llm::discover_local_gguf_models() {
+                if models.iter().any(|m| m.id == name) {
+                    continue;
+                }
+                models.push(GatewayModelInfo {
+                    id: name,
+                    size_bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
+                    quantization: None,
+                    digest: None,
+                    node_id: NodeId("cluster".into()),
+                });
+            }
             if let Ok(mut slot) = slot.write() {
                 *slot = models.clone();
             }
@@ -106,10 +119,13 @@ impl ClusterChat for StateCluster {
             // Without this the coordinator has no VRAM requirement to compare and
             // can only ever place the task locally.
             let requirement = model_vram_requirement(&state, &model).await;
-            let body = json!({
+            let client = reqwest::Client::new();
+            let mut body = json!({
                 "name": format!("harness:{}", if model.is_empty() { "auto" } else { &model }),
                 "workload_type": "llm",
                 "priority": "normal",
+                // Loading a model the first time takes minutes on a laptop.
+                "timeout_ms": 600_000,
                 "payload": {
                     "model": if model.is_empty() { Value::Null } else { json!(model) },
                     "prompt": prompt,
@@ -119,7 +135,23 @@ impl ClusterChat for StateCluster {
                 "schedule": true,
             });
 
-            let client = reqwest::Client::new();
+            // A model file too big for this computer is split with the others.
+            let file = crate::llm::discover_local_gguf_models()
+                .into_iter()
+                .find(|(name, _)| *name == model);
+            if let Some((_, path)) = file {
+                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+                let nodes: Value = match client.get(format!("{base}/api/v1/nodes")).send().await {
+                    Ok(r) => r.json().await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+                if needs_split(size, &nodes, &state.local_node_id) {
+                    body["workload_type"] = json!("distributed_llm");
+                    body["payload"]["model_path"] = json!(path.to_string_lossy());
+                    // The split shares the memory, so no single device must hold it.
+                    body["requirements"] = Value::Null;
+                }
+            }
             let submitted: Value = client
                 .post(format!("{base}/api/v1/tasks"))
                 .json(&body)
@@ -183,6 +215,23 @@ impl ClusterChat for StateCluster {
             }
         })
     }
+}
+
+/// Whether a model of `size` bytes does not fit in this computer's free memory
+/// while another device is offering to hold part of it.
+fn needs_split(size: u64, nodes: &Value, local_node_id: &str) -> bool {
+    let Some(nodes) = nodes.as_array() else {
+        return false;
+    };
+    let free = nodes
+        .iter()
+        .find(|n| n["node_id"] == local_node_id)
+        .and_then(|n| n["memory_available_bytes"].as_u64());
+    let a_peer_can_help = nodes
+        .iter()
+        .any(|n| n["node_id"] != local_node_id && n["rpc_endpoint"].is_string());
+    // A fifth on top of the file for the context and buffers.
+    a_peer_can_help && free.is_some_and(|free| size.saturating_add(size / 5) > free)
 }
 
 /// Estimate the memory a model needs, expressed as the coordinator's
@@ -332,5 +381,22 @@ mod tests {
     fn an_empty_answer_stays_empty_rather_than_inventing_text() {
         let task = json!({ "state": "COMPLETED", "result": { "response": "  " } });
         assert_eq!(read_answer(&task).text, "");
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_is_split_only_when_it_does_not_fit_and_a_peer_can_help() {
+        let peers = json!([
+            {"node_id": "me", "memory_available_bytes": 1000, "rpc_endpoint": null},
+            {"node_id": "peer", "memory_available_bytes": 1000, "rpc_endpoint": "10.0.0.2:50052"},
+        ]);
+        assert!(needs_split(900, &peers, "me"));
+        assert!(!needs_split(500, &peers, "me"));
+        let alone = json!([{"node_id": "me", "memory_available_bytes": 1000}]);
+        assert!(!needs_split(900, &alone, "me"));
     }
 }

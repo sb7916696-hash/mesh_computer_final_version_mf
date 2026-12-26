@@ -1,0 +1,33 @@
+{
+  "name": "@harness-studio/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/start.ts",
+    "start": "node dist/start.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fastify/cors": "^10.0.1",
+    "@harness-studio/harness": "*",
+    "@harness-studio/providers": "*",
+    "@harness-studio/shared": "*",
+    "@napi-rs/keyring": "^2.1.2",
+    "better-sqlite3": "^13.0.3",
+    "fastify": "^5.0.0",
+    "node-pty": "^1.1.0",
+    "playwright": "^1.64.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.10.9",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.0.5"
+  }
+}

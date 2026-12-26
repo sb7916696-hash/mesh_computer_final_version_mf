@@ -1,0 +1,12 @@
+{
+    "sessionId":  "097e1fb8-9a37-4f7c-aa8d-d889e65a202b",
+    "engine":  "Mesh Built-in Interactive WebRTC Streamer",
+    "targetHost":  "127.0.0.1",
+    "encoder":  "QuickSync (Intel QSV H.264 / HEVC)",
+    "resolution":  "1920x1080",
+    "fps":  60,
+    "bitrateMbps":  30,
+    "networkLatencyMs":  12,
+    "status":  "Active",
+    "timestamp":  "2026-11-24T13:42:55.4981317+05:30"
+}

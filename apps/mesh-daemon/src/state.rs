@@ -6,7 +6,7 @@
 //! real registrations, tasks are real rows in SQLite, and scheduling decisions
 //! use the pure algorithm crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -180,6 +180,8 @@ pub struct TaskView {
     pub estimated_ms: Option<u64>,
     pub plan_reason: Option<String>,
     /// How the task travels, chosen by the mechanism router.
+    /// The router's verdict: the kind of job and any tool it needs.
+    pub route: String,
     pub mechanism: Option<String>,
     pub payload: Value,
     pub result: Option<Value>,
@@ -310,6 +312,16 @@ pub struct TaskEntry {
     pub output_paths: Vec<String>,
 }
 
+/// The task list is readable by the whole room; the token that opens the
+/// owner's files is only for the device running the job.
+fn without_token(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(guest) = payload.get_mut("guest").and_then(Value::as_object_mut) {
+        guest.remove("token");
+    }
+    payload
+}
+
 impl TaskEntry {
     fn view(&self) -> TaskView {
         TaskView {
@@ -325,11 +337,12 @@ impl TaskEntry {
             assigned_node_id: self.assigned_node_id.clone(),
             assigned_node_name: self.assigned_node_name.clone(),
             plan_reason: self.plan_reason.clone(),
+            route: crate::router::route_job(&self.workload_type, &self.payload).describe(),
             mechanism: self.mechanism.clone(),
             submitted_by: self.submitter_node_id.clone(),
             submitted_by_name: self.submitter_node_name.clone(),
             estimated_ms: self.estimated_ms,
-            payload: self.payload.clone(),
+            payload: without_token(&self.payload),
             result: self.result.clone(),
             error: self.error.clone(),
             attempts: self.attempts,
@@ -416,6 +429,9 @@ pub struct RegisterNodeRequest {
     pub capabilities: Option<NodeCapabilities>,
     #[serde(default)]
     pub public_key: Option<String>,
+    /// New each time Mesh starts there. Older versions do not send it.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -581,6 +597,8 @@ pub struct AppState {
     /// When each device joined the current room. A device sees only tasks
     /// created at or after its own join time.
     pub joined_at: RwLock<HashMap<String, i64>>,
+    /// The last known start of Mesh on each device.
+    sessions: Mutex<HashMap<String, String>>,
     /// Games that can be streamed from this host, plus the live session.
     pub stream: crate::stream::StreamManager,
 }
@@ -725,6 +743,7 @@ impl AppState {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| artifacts_root.clone());
+        let initial_status = if room_name == "Mesh Room" { "standalone" } else { "running" };
         let state = Arc::new(Self {
             store: Mutex::new(store),
             cluster: RwLock::new(ClusterView {
@@ -734,7 +753,10 @@ impl AppState {
                 governance: "MASTER_SLAVE".into(),
                 network_mode: network_mode.clone(),
                 protocol_version: PROTOCOL_VERSION,
-                status: "running".into(),
+                // A coordinator that has no named room of its own is standalone.
+                // Reporting `running` here made a restarted host look like it
+                // was still hosting a room it had already left.
+                status: initial_status.into(),
                 created_at_ms: now,
                 ledger_epoch_ms,
                 version: VERSION.into(),
@@ -765,6 +787,7 @@ impl AppState {
             dissolved_at_ms: std::sync::atomic::AtomicI64::new(dissolved_at_ms),
             ledger_epoch_ms: std::sync::atomic::AtomicI64::new(ledger_epoch_ms),
             joined_at: RwLock::new(joined_at),
+            sessions: Mutex::default(),
             stream: crate::stream::StreamManager::new_with_autoscan(&stream_data_dir),
         });
 
@@ -918,6 +941,19 @@ impl AppState {
         dissolved > 0 && now_ms().saturating_sub(dissolved) < DISSOLVE_VISIBLE_MS
     }
 
+    /// The dissolve window applies to devices that were *in* the closed room.
+    /// The host's own agent is never one of them: it lives on this machine, and
+    /// locking it out for the whole window left the host with no worker and a
+    /// "coordinator down" screen after every leave.
+    fn room_closed_for(&self, node_id: &str) -> bool {
+        if !self.room_is_dissolved() {
+            return false;
+        }
+        let is_host_side = node_id == self.local_node_id
+            || self.admin_node_ids.read().unwrap().iter().any(|id| id == node_id);
+        !is_host_side
+    }
+
     fn refresh_cluster_counts(&self) {
         let nodes = self.nodes.read().unwrap();
         let tasks = self.tasks.read().unwrap();
@@ -940,7 +976,12 @@ impl AppState {
         // A worker whose room the host just deleted re-registers as soon as its
         // heartbeat fails. Without this check that retry rebuilt the room the
         // host had walked away from, and it looked alive to everyone again.
-        if self.room_is_dissolved() {
+        if req
+            .node_id
+            .as_deref()
+            .map(|id| self.room_closed_for(id))
+            .unwrap_or_else(|| self.room_is_dissolved())
+        {
             anyhow::bail!("the host closed this room");
         }
         let now = now_ms();
@@ -989,6 +1030,13 @@ impl AppState {
 
         persist_node(&self.store.lock().unwrap(), &cluster_id, &entry)?;
         self.nodes.write().unwrap().insert(node_id.clone(), entry);
+        // Mesh was started again there, so what it was running is gone.
+        if let Some(session) = req.session.clone() {
+            let before = self.sessions.lock().unwrap().insert(node_id.clone(), session.clone());
+            if before.is_some_and(|before| before != session) {
+                self.fail_abandoned(Some(&node_id));
+            }
+        }
         self.refresh_cluster_counts();
 
         tracing::info!(node = %node_id, name = %req.display_name, "node registered");
@@ -1004,7 +1052,7 @@ impl AppState {
         let now = now_ms();
         // Answer a dissolved room explicitly. `ok: false` alone was read as a
         // dropped registration, which the worker answered by re-registering.
-        if self.room_is_dissolved() {
+        if self.room_closed_for(&req.node_id) {
             return HeartbeatResponse {
                 ok: false,
                 server_time_ms: now,
@@ -1083,6 +1131,7 @@ impl AppState {
         if removed {
             self.refresh_cluster_counts();
             tracing::info!(node = %node_id, "node removed from coordinator");
+            self.fail_abandoned(Some(node_id));
         }
         removed
     }
@@ -1120,6 +1169,12 @@ impl AppState {
     pub fn submit_task(&self, req: SubmitTaskRequest) -> Result<SubmitTaskResponse> {
         let now = now_ms().max(self.ledger_epoch_at());
 
+        if let Some(who) = req.submitted_by.as_deref() {
+            if self.blocked().iter().any(|b| b == who) {
+                anyhow::bail!("the host has blocked this device");
+            }
+        }
+
         // In SINGLE mode the administrator is the only submitter. A browser
         // worker that sends work is rejected here, not in the UI.
         if self.network_mode.read().unwrap().as_str() == "SINGLE" {
@@ -1150,6 +1205,16 @@ impl AppState {
         // executor checks the same thing, but by then the task has been
         // assigned, taken a lease and burned a worker attempt on an error the
         // submitter could have been told about immediately.
+        // Route first: a kind of job nothing can run yet is refused here, with
+        // the reason, rather than being run as something it is not.
+        let route = crate::router::route_job(&workload, &payload);
+        if !route.kind.has_runner() {
+            anyhow::bail!(
+                "the `{}` route is not built yet, so this job was not queued",
+                route.kind.name()
+            );
+        }
+        tracing::info!(task = %task_id, workload = %workload, route = %route.describe(), "job routed");
         validate_payload(&workload, &payload)?;
 
         // Files the task needs are copied into the store before the task can be
@@ -1402,6 +1467,17 @@ impl AppState {
     }
 
     /// Attempt placement for exactly one pending task.
+    /// Whether `node_id` runs on the same computer as this coordinator.
+    fn node_is_on_this_host(&self, node_id: &str) -> bool {
+        let nodes = self.nodes.read().unwrap();
+        let Some(mine) = nodes.get(&self.local_node_id) else {
+            return node_id == self.local_node_id;
+        };
+        nodes
+            .get(node_id)
+            .is_some_and(|n| n.hostname.eq_ignore_ascii_case(&mine.hostname))
+    }
+
     pub fn try_schedule(&self, task_id: &str) -> bool {
         let task = match self.tasks.read().unwrap().get(task_id).cloned() {
             // A task whose origin is still staging its inputs must not be
@@ -1418,19 +1494,38 @@ impl AppState {
             .filter(|c| c.node_id.0 != task.origin_node_id)
             .cloned()
             .collect();
-        let candidates = if task
-            .admission
-            .as_ref()
-            .is_some_and(|a| a.outcome == mesh_types::AdmissionOutcome::Offload)
-            && !non_origin.is_empty()
+        // "Run on another laptop" waits for one rather than running here.
+        let remote_only = task.payload["remote_only"] == true;
+        let mut candidates = if remote_only
+            || task
+                .admission
+                .as_ref()
+                .is_some_and(|a| a.outcome == mesh_types::AdmissionOutcome::Offload)
+                && !non_origin.is_empty()
         {
             non_origin
         } else {
             candidates
         };
+        // A split is run by the device that has the model file. The layers
+        // travel to the others; the file does not.
+        if model_lives_here(&task.workload_type, &task.payload) {
+            candidates.retain(|c| self.node_is_on_this_host(&c.node_id.0));
+        }
+        let route = crate::router::route_job(&task.workload_type, &task.payload);
+        if let Some(node) = task.payload["node"].as_str() {
+            candidates.retain(|c| c.node_id.0 == node);
+        }
+        let had_workers = !candidates.is_empty();
+        candidates.retain(|c| crate::router::device_has_tool(&c.capabilities.runtimes, &route));
         if candidates.is_empty() {
             if let Some(t) = self.tasks.write().unwrap().get_mut(task_id) {
-                t.plan_reason = Some("waiting for an online worker".into());
+                t.plan_reason = Some(match route.needs_tool {
+                    Some(tool) if had_workers => {
+                        format!("no device in the room has `{tool}` installed")
+                    }
+                    _ => "waiting for an online worker".into(),
+                });
             }
             return false;
         }
@@ -1670,6 +1765,45 @@ impl AppState {
         requeued.len()
     }
 
+    /// End the running tasks of a device that has gone: `left`, or any that is
+    /// removed or offline. Nobody else would ever report them, and the program
+    /// they were moved from waits for the answer.
+    pub fn fail_abandoned(&self, left: Option<&str>) -> usize {
+        let present: HashSet<String> = self
+            .nodes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|n| n.status != "offline")
+            .map(|n| n.node_id.clone())
+            .chain([self.local_node_id.clone()])
+            .collect();
+        let abandoned: Vec<(String, String)> = self
+            .tasks
+            .read()
+            .unwrap()
+            .values()
+            .filter(|t| t.state == "RUNNING")
+            .filter_map(|t| Some((t.task_id.clone(), t.assigned_node_id.clone()?)))
+            .filter(|(_, node)| left == Some(node.as_str()) || !present.contains(node))
+            .collect();
+        abandoned
+            .into_iter()
+            .filter(|(task_id, node_id)| {
+                tracing::warn!(task = %task_id, node = %node_id, "the device running this task is gone");
+                self.complete_task(CompleteTaskRequest {
+                    node_id: node_id.clone(),
+                    task_id: task_id.clone(),
+                    success: false,
+                    result: None,
+                    error: Some(mesh_types::DEVICE_LEFT.into()),
+                    duration_ms: None,
+                    fencing_token: None,
+                })
+            })
+            .count()
+    }
+
     /// Try to place every pending task. Called periodically.
     pub fn schedule_pending(&self) -> usize {
         // Only the current room's ledger is placed. Tasks from a previous room
@@ -1768,11 +1902,42 @@ impl AppState {
     /// when it is still `PENDING` and this node can execute that workload. A
     /// claim fences out every earlier attempt: the task gets a fresh attempt id,
     /// lease id and a fencing token that only ever grows.
+    /// Devices the host has blocked: they can neither send work here nor open
+    /// or control a shared app. Kept beside the database, effective at once.
+    fn blocked_file() -> std::path::PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        home.join(".mesh").join("blocked.json")
+    }
+
+    pub fn blocked(&self) -> Vec<String> {
+        std::fs::read(Self::blocked_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_blocked(&self, node_id: &str, blocked: bool) -> std::io::Result<Vec<String>> {
+        let mut list = self.blocked();
+        list.retain(|n| n != node_id);
+        if blocked {
+            list.push(node_id.to_string());
+        }
+        let path = Self::blocked_file();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_vec(&list)?)?;
+        Ok(list)
+    }
+
     pub fn claim_next(&self, node_id: &str) -> Option<TaskAssignment> {
         // A dissolved room has no work: whatever is left in the task map belongs
         // to a room the host deleted, and handing it to a device that is on its
         // way out would start work nobody will collect.
-        if self.room_is_dissolved() {
+        if self.room_closed_for(node_id) || self.blocked().iter().any(|b| b == node_id) {
             return None;
         }
         // Asking for work *is* the liveness signal the scheduler uses, so it is
@@ -1816,6 +1981,7 @@ impl AppState {
         };
         let single_mode = self.network_mode.read().unwrap().as_str() == "SINGLE";
         let ledger_epoch = self.ledger_epoch_at();
+        let on_this_host = self.node_is_on_this_host(node_id);
 
         let mut tasks = self.tasks.write().unwrap();
         let mut candidate = tasks
@@ -1838,6 +2004,7 @@ impl AppState {
                 // but only by a node whose runtime can actually run it — and
                 // only once the origin has finished staging its inputs.
                 if t.state == "PENDING"
+                    && (on_this_host || !model_lives_here(&t.workload_type, &t.payload))
                     && t.input_transfer_state != "staging"
                     // The declared footprint is honoured here too, not only
                     // in the planner. `claim_next` lets a device help itself
@@ -1848,6 +2015,10 @@ impl AppState {
                     // needs; a device that cannot hold it must not claim it,
                     // whether or not a planner was involved.
                     && claim_fits(&caps, &t.requirements)
+                    && crate::router::device_has_tool(
+                        &caps.runtimes,
+                        &crate::router::route_job(&t.workload_type, &t.payload),
+                    )
                 {
                     if t.admission
                         .as_ref()
@@ -2445,6 +2616,7 @@ impl AppState {
         }
 
         let resp = self.register_node(RegisterNodeRequest {
+            session: None,
             node_id: req.node_id.filter(|s| !s.trim().is_empty()),
             display_name: device_name.to_string(),
             role: Some("WORKER".into()),
@@ -2536,6 +2708,17 @@ impl AppState {
             ) {
                 tracing::warn!(error = %e, "could not persist network mode after reset");
             }
+            // The room's name must not outlive the room, or the next launch
+            // resumes the network that was just closed.
+            let _ = store.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('room_name', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                &[&default_room],
+            );
+            let _ = store.execute(
+                "UPDATE clusters SET room_name = ?1 WHERE cluster_id = ?2",
+                &[&default_room, &cluster_id],
+            );
             if let Err(e) = store.execute(
                 "INSERT INTO schema_metadata (key, value) VALUES ('dissolved_at_ms', ?1) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3138,6 +3321,15 @@ fn node_matches_runtime(caps: &NodeCapabilities, workload: &str) -> bool {
     })
 }
 
+/// True for a layer split whose model file is on the coordinator's computer.
+fn model_lives_here(workload_type: &str, payload: &serde_json::Value) -> bool {
+    workload_type.eq_ignore_ascii_case("distributed_llm")
+        && payload
+            .get("model_path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|path| std::path::Path::new(path).is_file())
+}
+
 fn parse_workload(v: &str) -> WorkloadType {
     match v.to_lowercase().as_str() {
         "python" => WorkloadType::Python,
@@ -3194,6 +3386,7 @@ mod tests {
         let s = state();
         let joined = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: Some("node-worker".into()),
                 display_name: "worker".into(),
                 role: Some("WORKER".into()),
@@ -3210,6 +3403,7 @@ mod tests {
 
         // The dropped worker's retry cannot rebuild it.
         let retry = s.register_node(RegisterNodeRequest {
+            session: None,
             node_id: Some("node-worker".into()),
             display_name: "worker".into(),
             role: Some("WORKER".into()),
@@ -3435,6 +3629,7 @@ mod tests {
         let s = state();
         let resp = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "worker-a".into(),
                 role: Some("WORKER".into()),
@@ -3802,6 +3997,56 @@ mod tests {
         assert_eq!(s.get_task(&resp.task_id).unwrap().state, "COMPLETED");
     }
 
+    /// The program the work came from is paused until it hears something.
+    #[test]
+    fn running_work_ends_when_its_device_leaves() {
+        let s = state();
+        let join = |session: &str| {
+            s.register_node(RegisterNodeRequest {
+                session: Some(session.into()),
+                node_id: Some("node-helper".into()),
+                display_name: "helper".into(),
+                role: Some("HYBRID".into()),
+                capabilities: None,
+                public_key: None,
+            })
+            .unwrap();
+        };
+        let run = |name: &str| {
+            let id = s.submit_task(submit(name)).unwrap().task_id;
+            let mut tasks = s.tasks.write().unwrap();
+            let task = tasks.get_mut(&id).unwrap();
+            task.state = "RUNNING".into();
+            task.assigned_node_id = Some("node-helper".into());
+            id
+        };
+        let ended = |id: &str| {
+            let task = s.get_task(id).unwrap();
+            task.state == "FAILED" && task.error.as_deref() == Some(mesh_types::DEVICE_LEFT)
+        };
+        join("one");
+        let quit = run("quit");
+        assert_eq!(s.fail_abandoned(None), 0, "it is still there");
+        s.remove_node("node-helper");
+        assert!(ended(&quit));
+
+        join("one");
+        let restart = run("restart");
+        join("one");
+        assert!(!ended(&restart), "it only joined again after Wi-Fi came back");
+        join("two");
+        assert!(ended(&restart));
+
+        let crash = run("crash");
+        s.nodes.write().unwrap().get_mut("node-helper").unwrap().last_seen_ms -= 50_000;
+        s.reap_nodes(25_000, 75_000);
+        assert_eq!(s.fail_abandoned(None), 0, "Wi-Fi may come back");
+        s.nodes.write().unwrap().get_mut("node-helper").unwrap().last_seen_ms -= 50_000;
+        s.reap_nodes(25_000, 75_000);
+        assert_eq!(s.fail_abandoned(None), 1);
+        assert!(ended(&crash));
+    }
+
     #[test]
     fn completion_from_a_non_owner_is_refused() {
         let s = state();
@@ -3849,6 +4094,7 @@ mod tests {
         .unwrap();
         let worker = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "remote".into(),
                 role: Some("WORKER".into()),
@@ -4112,6 +4358,7 @@ mod tests {
             .unwrap();
             let worker = s
                 .register_node(RegisterNodeRequest {
+                    session: None,
                     node_id: None,
                     display_name: "origin-rig".into(),
                     role: Some("WORKER".into()),
@@ -4233,6 +4480,7 @@ mod tests {
 
         let worker = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "late-joiner".into(),
                 role: Some("WORKER".into()),
@@ -4276,6 +4524,7 @@ mod tests {
         let s = state();
         let first = s
             .register_node(RegisterNodeRequest {
+                session: None,
                 node_id: None,
                 display_name: "reconnecting".into(),
                 role: Some("WORKER".into()),
@@ -4288,6 +4537,7 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(5));
         s.register_node(RegisterNodeRequest {
+            session: None,
             node_id: Some(first.clone()),
             display_name: "reconnecting".into(),
             role: Some("WORKER".into()),

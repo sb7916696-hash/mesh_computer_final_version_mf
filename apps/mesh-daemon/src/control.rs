@@ -248,6 +248,7 @@ impl ControlPlane {
                         tick_state.requeue_stalled_assignments();
                         tick_state.schedule_pending();
                         tick_state.reap_nodes(25_000, 75_000);
+                        tick_state.fail_abandoned(None);
                     }
                 }
             }

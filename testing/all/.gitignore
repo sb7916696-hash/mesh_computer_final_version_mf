@@ -1,0 +1,12 @@
+jobs/out/
+jobs/crate/target/
+jobs/sharp/bin/
+jobs/sharp/obj/
+results/
+jobs/__pycache__/
+jobs/made/*.o
+jobs/made/made.exe
+jobs/cmake/build/
+jobs/big.f90
+jobs/basic/bin/
+jobs/basic/obj/

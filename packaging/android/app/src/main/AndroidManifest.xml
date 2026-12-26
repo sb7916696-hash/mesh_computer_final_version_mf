@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Mesh-Compute Android donor (source only, never built on this host).
+
+  Permission set is deliberately small. There is no location, no accessibility
+  service, no screen capture, no QUERY_ALL_PACKAGES, no READ_PHONE_STATE and no
+  boot-time autostart beyond the opt-in check in BootReceiver.
+
+  API 34 (Android 14) requires both a declared foregroundServiceType on the
+  service and the matching FOREGROUND_SERVICE_DATA_SYNC permission. API 33
+  requires POST_NOTIFICATIONS at runtime for the ongoing donor notification;
+  without it the service still runs, but the notification is not shown, so the
+  opt-in UI must request it.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Outbound registration and readiness reporting only. No inbound socket. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Used only to decide whether the user's previous opt-in should resume. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Mesh-Compute Agent"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="false">
+
+        <!--
+          exported=false: only this app can start or stop the donor service.
+          stopWithTask=false: swiping the app away must not silently stop a
+          donation the user believes is running; the notification is the
+          control surface.
+        -->
+        <service
+            android:name=".MeshAgentService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+
+        <!--
+          BOOT_COMPLETED is a protected broadcast, so exporting this receiver
+          does not let other apps trigger it. This is the only intent filter on
+          it: no LOCKED_BOOT_COMPLETED, because the opt-in flag lives in
+          credential-encrypted storage and is not readable before first unlock.
+        -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

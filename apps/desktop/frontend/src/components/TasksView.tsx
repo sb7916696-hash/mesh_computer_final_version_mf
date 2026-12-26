@@ -1,3 +1,4 @@
+import RemotePanel from './RemotePanel'
 import { useCallback, useMemo, useState } from 'react'
 import {
   api,
@@ -107,6 +108,7 @@ export default function TasksView({
 
   return (
     <div className="space-y-4">
+      <RemotePanel />
       <Panel>
         <PanelHead
           title="Room task ledger"

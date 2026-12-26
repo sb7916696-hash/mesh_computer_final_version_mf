@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Mesh-Compute resident agent - Task Scheduler definition (schema version 1.2).
+
+  This file is a TEMPLATE. Do not register it directly. install-agent.ps1
+  renders the __MESH_*__ tokens into a UTF-16 copy under %TEMP%, registers that
+  copy with `schtasks /Create /XML`, and deletes it in a finally block.
+
+  Why these settings:
+    LogonTrigger + InteractiveToken keeps the agent inside the user session, so
+    its OS toast notifications can actually be shown. A Windows service runs in
+    session 0 and cannot raise toasts; that is why -Machine is a separate mode.
+    RunLevel LeastPrivilege because the control API is loopback only and the
+    agent needs no administrator rights.
+    ExecutionTimeLimit PT0S means "no limit": this is a resident process, not a
+    batch job, and Task Scheduler must not kill it after the 3 day default.
+    MultipleInstancesPolicy IgnoreNew prevents a second logon or a manual "Run"
+    from starting a duplicate agent on the same control port.
+    RestartOnFailure restarts the process if it exits with a failure code, but
+    is not a supervision loop for a clean exit; the agent is expected to run.
+    RunOnlyIfNetworkAvailable false because a laptop can join the room later and
+    the agent should already be listening when the network appears.
+    StartWhenAvailable true covers a missed logon (for example a resume from
+    sleep or a slow profile load).
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Mesh-Compute</Author>
+    <Description>Mesh-Compute resident device agent. Runs in the logged-on user session so OS notifications work; loopback control API on 127.0.0.1.</Description>
+    <URI>\MeshAgent</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>__MESH_USER__</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__MESH_USER__</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>__MESH_BINARY__</Command>
+      <Arguments>__MESH_ARGUMENTS__</Arguments>
+      <WorkingDirectory>__MESH_DATADIR__</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>

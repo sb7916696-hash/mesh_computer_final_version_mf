@@ -702,34 +702,31 @@ fn pick_best_gguf(wanted: &str, available: &[(String, PathBuf)]) -> Option<(Stri
         .cloned()
 }
 
-/// Start `llama-server` on `0.0.0.0:11434` if installed with a local `.gguf` and
-/// nothing is currently serving `127.0.0.1:11434`.
+/// Use a model server already on :11434, or start `llama-server` for a local
+/// `.gguf` on the mesh's own model port.
+///
+/// It must not be started on :11434: the mesh's LLM address holds that port, so
+/// a server started there is never reached and every prompt timed out.
 pub async fn ensure_local_llama_server_running(wanted_model: Option<&str>) -> Option<(String, String)> {
     let probe = probe_endpoint(DEFAULT_ENDPOINT, None).await;
-    if probe.reachable && !probe.models.is_empty() {
+    // The mesh's own address holds :11434 too and lists models. Sending it a
+    // prompt from here would create a new task for the same prompt, for ever.
+    if probe.reachable && !probe.models.is_empty() && !is_own_gateway(DEFAULT_ENDPOINT).await {
         return Some((DEFAULT_ENDPOINT.to_string(), probe.models[0].id.clone()));
     }
 
-    // Something occupies the port but published no model. That is either a
-    // server still loading, or this daemon's own LLM gateway - which binds
-    // 127.0.0.1:11434 by default and legitimately answers with an empty model
-    // list. Only wait when the occupant is a real model server; otherwise fall
-    // through and start one, which will take the port from the gateway.
-    if port_is_open(LLAMA_PORT) && bare_v1_root_answers().await {
-        tracing::debug!(
-            port = LLAMA_PORT,
-            "a model server holds the LLM port; waiting for it instead of starting another"
-        );
-        if let Some(found) = wait_for_models(24).await {
-            return Some(found);
-        }
-        return None;
-    }
+    let models = discover_local_gguf_models();
+    let (model_name, model_path) = pick_best_gguf(wanted_model.unwrap_or(""), &models)?;
+    let endpoint = format!("http://127.0.0.1:{LLAMA_PORT}");
 
-    // Only ever own one spawned server. A previous one that is still starting
-    // must not be joined by a second copy.
-    if local_server_still_starting() {
-        return wait_for_models(24).await;
+    // Only ever own one spawned server. One already holding the wanted model is
+    // reused; one holding another model is replaced.
+    if local_server_still_running() {
+        let serving = local_model().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if serving == model_name {
+            return wait_for_models(&endpoint, 120).await;
+        }
+        stop_local_llama_server();
     }
 
     let server_bin = find_llama_binary(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })?;
@@ -737,13 +734,14 @@ pub async fn ensure_local_llama_server_running(wanted_model: Option<&str>) -> Op
     let (model_name, model_path) = pick_best_gguf(wanted_model.unwrap_or(""), &models)?;
 
     let mut cmd = std::process::Command::new(&server_bin);
+    cmd.env_remove("LLAMA_ARG_RPC");
     cmd.args([
         "-m",
         model_path.to_string_lossy().as_ref(),
         "--host",
-        "0.0.0.0",
+        "127.0.0.1",
         "--port",
-        "11434",
+        &LLAMA_PORT.to_string(),
         "-c",
         "2048",
         "-ngl",
@@ -760,15 +758,20 @@ pub async fn ensure_local_llama_server_running(wanted_model: Option<&str>) -> Op
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
     match cmd.spawn() {
-        Ok(child) => remember_local_server(child),
+        Ok(child) => {
+            // Otherwise the server outlives the app and keeps the model in memory.
+            crate::rpc_device::close_with_this_process(&child);
+            remember_local_server(child);
+            *local_model().lock().unwrap_or_else(|p| p.into_inner()) = model_name.clone();
+        }
         Err(error) => {
             tracing::warn!(%error, "could not start llama-server");
             return None;
         }
     }
 
-    if let Some(found) = wait_for_models(24).await {
-        tracing::info!(model = %model_name, endpoint = DEFAULT_ENDPOINT, "started local llama-server automatically");
+    if let Some(found) = wait_for_models(&endpoint, 120).await {
+        tracing::info!(model = %model_name, endpoint = %endpoint, "started local llama-server automatically");
         return Some(found);
     }
 
@@ -778,8 +781,32 @@ pub async fn ensure_local_llama_server_running(wanted_model: Option<&str>) -> Op
     None
 }
 
-/// Port the local model server listens on.
-const LLAMA_PORT: u16 = 11434;
+/// Whether `endpoint` is a mesh LLM address, this process's or another's.
+async fn is_own_gateway(endpoint: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    match client.get(format!("{endpoint}/v1/models")).send().await {
+        Ok(response) => response.text().await.is_ok_and(|body| lists_mesh_models(&body)),
+        Err(_) => false,
+    }
+}
+
+fn lists_mesh_models(body: &str) -> bool {
+    body.contains("\"mesh-node:")
+}
+
+/// Port for the model server the mesh starts itself.
+const LLAMA_PORT: u16 = 11436;
+
+/// Which model that server was started with.
+fn local_model() -> &'static std::sync::Mutex<String> {
+    static MODEL: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+    MODEL.get_or_init(Default::default)
+}
 
 /// The server this process started, so it is never started twice and can be
 /// reaped when it fails to come up.
@@ -788,11 +815,11 @@ fn local_llama_child() -> &'static std::sync::Mutex<Option<std::process::Child>>
     CHILD.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Whether a server we started is still running but has not answered yet.
+/// Whether a server we started is still running.
 ///
 /// Synchronous on purpose: the lock is taken and released here, so no caller
 /// can hold a `!Send` guard across an `await`.
-fn local_server_still_starting() -> bool {
+fn local_server_still_running() -> bool {
     let mut guard = local_llama_child()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -829,62 +856,13 @@ pub fn stop_local_llama_server() {
     }
 }
 
-/// Whether anything is listening on `port` of the loopback interface.
-fn port_is_open(port: u16) -> bool {
-    use std::net::{Ipv4Addr, SocketAddr};
-    std::net::TcpStream::connect_timeout(
-        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        Duration::from_millis(250),
-    )
-    .is_ok()
-}
-
-/// Whether the occupant of 11434 is a plain llama.cpp/Ollama server.
-///
-/// Distinguishes a real model server from this daemon's own LLM gateway, which
-/// also binds :11434. A llama.cpp server answers `/` with its build banner and
-/// `/v1/models` with at least one entry; the gateway answers `/v1/models` with
-/// an empty list. Asking `/` is the cheap discriminator: the gateway has no
-/// root document.
-async fn bare_v1_root_answers() -> bool {
-    root_looks_like_model_server(DEFAULT_ENDPOINT).await
-}
-
-/// The discriminator behind [`bare_v1_root_answers`], testable against any
-/// endpoint.
-async fn root_looks_like_model_server(endpoint: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
-        .build()
-    else {
-        return false;
-    };
-    match client
-        .get(format!("{}/", endpoint.trim_end_matches('/')))
-        .header("Accept", "text/html,application/json")
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            // llama.cpp replies 200 with a build banner; Ollama replies
-            // "Ollama is running". The mesh gateway answers 404 or 200-with-
-            // empty-body depending on version, so require a recognisable body.
-            status.is_success()
-                && (body.contains("llama") || body.to_lowercase().contains("ollama is running"))
-        }
-        Err(_) => false,
-    }
-}
-
 /// Poll for a published model, up to `tries * 500 ms`.
-async fn wait_for_models(tries: u32) -> Option<(String, String)> {
+async fn wait_for_models(endpoint: &str, tries: u32) -> Option<(String, String)> {
     for _ in 0..tries {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let p = probe_endpoint(DEFAULT_ENDPOINT, None).await;
+        let p = probe_endpoint(endpoint, None).await;
         if p.reachable && !p.models.is_empty() {
-            return Some((DEFAULT_ENDPOINT.to_string(), p.models[0].id.clone()));
+            return Some((endpoint.to_string(), p.models[0].id.clone()));
         }
     }
     None
@@ -1139,25 +1117,14 @@ mod tests {
     // pin the three rules that prevent it.
 
     #[test]
-    fn port_is_open_sees_a_listening_socket() {
-        // Bind an ephemeral port, then ask the same question the spawn guard
-        // asks before starting a server.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        assert!(port_is_open(port), "a bound port must read as open");
-        drop(listener);
-        assert!(!port_is_open(port), "a released port must read as closed");
-    }
-
-    #[test]
-    fn only_a_running_child_counts_as_still_starting() {
+    fn only_a_running_child_counts() {
         // An exited child must not block a future attempt for ever.
         let mut guard = local_llama_child()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
         drop(guard);
-        assert!(!local_server_still_starting());
+        assert!(!local_server_still_running());
 
         // `cmd /c exit` returns immediately, so `try_wait` reports it finished.
         #[cfg(windows)]
@@ -1174,61 +1141,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(400));
         // The first call notices it exited and forgets it, so a new server may
         // be started rather than waiting on a dead process.
-        assert!(!local_server_still_starting());
-        assert!(!local_server_still_starting());
-    }
-
-    /// A throwaway HTTP server that answers one fixed response, so the spawn
-    /// discriminator can be measured without touching port 11434 - which a
-    /// running coordinator legitimately owns.
-    fn one_shot_server(status: &'static str, body: &'static str) -> std::net::SocketAddr {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        addr
-    }
-
-    #[tokio::test]
-    async fn a_real_model_server_is_recognised() {
-        // llama.cpp answers its root with a build banner.
-        let addr = one_shot_server("200 OK", "llama.cpp server build 4321");
-        assert!(
-            root_looks_like_model_server(&format!("http://{addr}")).await,
-            "a llama.cpp banner must count as a model server, or the spawn guard              would start a duplicate next to it"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_mesh_gateway_is_not_mistaken_for_a_model_server() {
-        // This is the case that matters: the gateway binds the same port by
-        // default. Treating it as a model server would disable auto-start for
-        // ever on every coordinator.
-        let addr = one_shot_server("200 OK", r#"{"data":[],"object":"list"}"#);
-        assert!(
-            !root_looks_like_model_server(&format!("http://{addr}")).await,
-            "an empty model list is the gateway, not a server; a spawn must be allowed"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_silent_port_is_not_a_model_server() {
-        // Nothing listening at all: the caller must be free to start one.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        assert!(!root_looks_like_model_server(&format!("http://127.0.0.1:{port}")).await);
+        assert!(!local_server_still_running());
+        assert!(!local_server_still_running());
     }
 
     #[test]
@@ -1247,9 +1161,15 @@ mod tests {
             .expect("spawn a child to kill");
 
         remember_local_server(child);
-        assert!(local_server_still_starting(), "a live child is still starting");
+        assert!(local_server_still_running(), "a live child is running");
         stop_local_llama_server();
-        assert!(!local_server_still_starting(), "a stopped server is gone");
+        assert!(!local_server_still_running(), "a stopped server is gone");
+    }
+
+    #[test]
+    fn the_mesh_model_list_is_recognised_as_its_own() {
+        assert!(lists_mesh_models(r#"{"data":[{"id":"a.gguf","owned_by":"mesh-node:cluster"}]}"#));
+        assert!(!lists_mesh_models(r#"{"data":[{"id":"a","owned_by":"library"}]}"#));
     }
 
     #[test]

@@ -1,0 +1,62 @@
+# Mesh-Compute resident agent - systemd SYSTEM unit (headless donor).
+#
+# Template: packaging/linux/install-agent.sh --system rewrites the coordinator
+# token and installs this as /etc/systemd/system/mesh-agent.service.
+#
+# NOTIFICATIONS ARE UNAVAILABLE IN THIS MODE. A system unit runs outside any
+# user session and has no session D-Bus, so the agent's toast calls cannot be
+# delivered. That is a documented limitation, not a bug to report. If the
+# machine has a desktop user who wants the toasts, use mesh-agent.service
+# (the user unit) instead.
+#
+# This unit is for machines that exist to donate capacity: a rack box, a build
+# server, a spare laptop with the lid closed. It runs as the unprivileged
+# service account "mesh", with a private state directory and no home access.
+
+[Unit]
+Description=Mesh-Compute resident agent (system donor, no notifications)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mesh
+Group=mesh
+# Creates /var/lib/mesh with the right owner and mode, and implicitly adds it to
+# the writable paths under ProtectSystem=strict.
+StateDirectory=mesh
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/mesh-agent --data-dir /var/lib/mesh --coordinator __MESH_COORDINATOR__
+Environment=RUST_LOG=mesh_agent=info
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+# Cap the donor so a runaway workload cannot take the whole machine. Tune to
+# the host's budget; 50% of RAM and 2 cores is a conservative default.
+MemoryMax=50%
+CPUQuota=200%
+IOSchedulingClass=idle
+Nice=10
+
+# Hardening. ProtectHome=yes hides /home, /root and /run/user entirely; the
+# agent only needs /var/lib/mesh, which StateDirectory creates.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# No PrivateDevices: donors may need /dev/dri for GPU work, and hiding device
+# nodes would silently downgrade rendering and model workloads to CPU.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

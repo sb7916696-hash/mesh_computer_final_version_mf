@@ -219,8 +219,17 @@ pub(crate) fn toast_xml(title: &str, body: &str) -> String {
 /// looks like an entity (`&amp;`) is escaped again rather than being trusted.
 pub(crate) fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            // A program's colours (`ESC [ 31 m`): Windows refuses the whole
+            // notification over one of these.
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            }
+            // Characters XML does not allow in any form.
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -489,6 +498,12 @@ mod tests {
         assert!(!escaped.contains('"'));
         assert!(!escaped.contains('\''));
         assert!(!escaped.contains('&') || escaped.matches("&amp;").count() == 1);
+    }
+
+    #[test]
+    fn xml_escape_drops_colours_and_control_characters() {
+        assert_eq!(xml_escape("\u{1b}[32m\u{2713}\u{1b}[39m built\u{7} in\t4 s\n\u{1b}"), "\u{2713} built in\t4 s\n");
+        assert_eq!(xml_escape("cut off \u{1b}[3"), "cut off ");
     }
 
     #[test]

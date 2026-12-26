@@ -1,0 +1,30 @@
+[package]
+name = "mesh-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs another laptop's program here, with that laptop's files fetched on demand"
+
+[dependencies]
+axum = { workspace = true }
+futures-util = "0.3"
+mesh-exec = { path = "../mesh-exec" }
+mesh-types = { path = "../mesh-types" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v5"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_ProjectedFileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

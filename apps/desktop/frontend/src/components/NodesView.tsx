@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, useEffect, useState } from 'react'
 import {
   api,
   formatBytes,
@@ -46,6 +46,10 @@ function osLabel(node: CoordinatorNode): string {
 }
 
 export default function NodesView({ nodeId }: { nodeId: string | null }) {
+  const [blocked, setBlocked] = useState<string[]>([])
+  useEffect(() => {
+    api.blocked().then(setBlocked).catch(() => {})
+  }, [])
   const fetcher = useCallback(() => api.coordinatorNodes(), [])
   const nodes = useApi(fetcher, 5000)
 
@@ -302,6 +306,18 @@ export default function NodesView({ nodeId }: { nodeId: string | null }) {
                   <span className="text-[11px]" style={{ color: 'var(--ink-4)' }}>
                     none reported
                   </span>
+                )}
+                {api.isDesktop && node.node_id !== nodeId && (
+                  <button
+                    type="button"
+                    className="btn-quiet btn-sm ml-auto"
+                    title="A blocked device cannot send work here or open shared apps"
+                    onClick={() =>
+                      api.blocked(node.node_id, !blocked.includes(node.node_id)).then(setBlocked).catch(() => {})
+                    }
+                  >
+                    {blocked.includes(node.node_id) ? 'Unblock' : 'Block'}
+                  </button>
                 )}
               </div>
             ))}

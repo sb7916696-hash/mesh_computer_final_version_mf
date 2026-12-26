@@ -1048,7 +1048,12 @@ mod tests {
             seconds_remaining: None,
             source: "test".into(),
         });
-        let d = donation_check(&DonationPolicy::default(), &laptop, 0, &req);
+        // Battery use is allowed by default; an owner can switch it off.
+        let plugged_only = DonationPolicy {
+            allow_on_battery: false,
+            ..DonationPolicy::default()
+        };
+        let d = donation_check(&plugged_only, &laptop, 0, &req);
         assert!(!d.accept);
         assert!(d.reason.contains("45%"), "{}", d.reason);
     }

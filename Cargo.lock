@@ -2638,6 +2638,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "mesh-algorithms",
@@ -2645,6 +2646,7 @@ dependencies = [
  "mesh-classifier",
  "mesh-config",
  "mesh-daemon",
+ "mesh-guest",
  "mesh-llm",
  "mesh-net",
  "mesh-notifications",
@@ -2664,10 +2666,12 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "toml 0.8.23",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -2763,6 +2767,7 @@ dependencies = [
  "mesh-config",
  "mesh-discovery",
  "mesh-exec",
+ "mesh-guest",
  "mesh-ha",
  "mesh-llm",
  "mesh-net",
@@ -2844,6 +2849,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-guest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "mesh-exec",
+ "mesh-types",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "mesh-ha"
 version = "0.1.0"
 dependencies = [
@@ -2875,6 +2898,7 @@ name = "mesh-launch"
 version = "0.1.0"
 dependencies = [
  "mesh-types",
+ "mesh-winplat",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -5088,6 +5112,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6370,6 +6400,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

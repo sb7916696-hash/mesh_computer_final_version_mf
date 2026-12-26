@@ -152,6 +152,8 @@ export default function StreamView({ isAdmin }: { isAdmin: boolean }) {
         nodeId,
         preset,
       )
+    } else if (api.isDesktop) {
+      void api.openPlayer(gameName)
     } else {
       setBrowserPlaying({ gameName })
     }
@@ -596,10 +598,25 @@ function GameRow({
 }
 
 /** Browser/desktop fallback player when running outside the Android native shell. */
-function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose: () => void }) {
+export function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose: () => void }) {
   const imgRef = useRef<HTMLImageElement | null>(null)
-  const nodeId = typeof window !== 'undefined' ? localStorage.getItem('mesh_node_id') || '' : ''
-  const src = `${getBrowserCoordinator()}/api/v1/stream/mjpeg?w=1280&h=720&fps=30&q=62&node_id=${encodeURIComponent(nodeId)}`
+  const [target, setTarget] = useState<{ base: string; nodeId: string } | null>(null)
+  useEffect(() => {
+    void api.playerTarget().then(setTarget)
+  }, [])
+  // The host needs a moment to start the game and find its window, so a first
+  // request can arrive before there is anything to show. Retry quietly instead
+  // of leaving a broken-image icon on a black screen.
+  const [attempt, setAttempt] = useState(0)
+  const [live, setLive] = useState(false)
+  const src = target
+    ? `${target.base}/api/v1/stream/mjpeg?w=1280&h=720&fps=30&q=62&node_id=${encodeURIComponent(target.nodeId)}&t=${attempt}`
+    : undefined
+  useEffect(() => {
+    if (live) return
+    const timer = setInterval(() => setAttempt((n) => n + 1), 5000)
+    return () => clearInterval(timer)
+  }, [live])
 
   const sendAbs = (clientX: number, clientY: number) => {
     const el = imgRef.current
@@ -613,10 +630,12 @@ function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose:
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent, down: boolean) => {
-      if (e.key === 'Escape' && down) {
+      // Ctrl+Shift+Q leaves. Escape belongs to the game or app.
+      if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'Q' && down) {
         onClose()
         return
       }
+      e.preventDefault()
       const code = e.key.length === 1 ? e.key.toUpperCase() : e.key.toUpperCase()
       void api.streamInput([{ type: 'key', code, down }]).catch(() => {})
     }
@@ -632,16 +651,26 @@ function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose:
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-black">
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-2 text-white">
-        <span className="text-[12.5px] font-semibold">{gameName} · Live Cloud Stream</span>
-        <button type="button" onClick={onClose} className="btn-secondary btn-sm">
-          Exit Stream
-        </button>
-      </div>
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-2">
+      <button
+        type="button"
+        onClick={onClose}
+        title={`Leave ${gameName} (Ctrl+Shift+Q)`}
+        className="btn-secondary btn-sm absolute right-2 top-2 z-10 opacity-30 hover:opacity-100"
+      >
+        Exit
+      </button>
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+        {!live && (
+          <div className="absolute text-[13px] text-slate-300">
+            Starting the game on the host and waiting for its first frame…
+          </div>
+        )}
         <img
           ref={imgRef}
+          key={attempt}
           src={src}
+          onLoad={() => setLive(true)}
+          onError={() => setLive(false)}
           alt={gameName}
           className="max-h-full max-w-full select-none object-contain"
           draggable={false}
@@ -655,6 +684,7 @@ function BrowserStreamPlayer({ gameName, onClose }: { gameName: string; onClose:
             const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left'
             void api.streamInput([{ type: 'mouse_button', button, down: false }]).catch(() => {})
           }}
+          onWheel={(e) => void api.streamInput([{ type: 'mouse_wheel', delta: e.deltaY < 0 ? 1 : -1 }]).catch(() => {})}
           onContextMenu={(e) => e.preventDefault()}
         />
       </div>
@@ -843,11 +873,13 @@ function GamePicker({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
     void load('')
   }, [load])
 
+  const [asApp, setAsApp] = useState(false)
+
   const add = async (path: string) => {
     setBusy(true)
     setError(null)
     try {
-      await api.streamAddGame(path)
+      await api.streamAddGame(path, asApp)
       onAdded()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -875,6 +907,7 @@ function GamePicker({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
             <p className="mono mt-1 truncate text-[11.5px]" title={browse?.path || 'drives'}>
               {browse?.path || 'This PC'}
             </p>
+            <label className="mt-1 flex items-center gap-1.5 text-[11.5px]"><input type="checkbox" checked={asApp} onChange={(e) => setAsApp(e.target.checked)} />This is an app (Blender, editor): use real mouse and keyboard. It takes over this laptop's screen while in use.</label>
           </div>
           <button type="button" onClick={onClose} className="btn-quiet btn-sm -mr-1" aria-label="Close">
             ✕

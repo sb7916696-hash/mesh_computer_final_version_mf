@@ -1,9 +1,14 @@
+pub mod app_rules;
+pub mod remote;
+pub mod guest;
+pub mod launch;
 pub mod auto_offload;
 pub mod config;
 pub mod control;
 pub mod coordinator;
 pub mod identity;
 pub mod local;
+pub mod moving;
 pub mod notifications;
 pub mod offload;
 pub mod restore;
