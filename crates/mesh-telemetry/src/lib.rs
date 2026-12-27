@@ -409,7 +409,7 @@ mod tests {
         // Real GPU detectors cover NVIDIA (nvidia-smi) and Windows CIM Intel/AMD adapters.
         for gpu in &caps.gpus {
             assert!(
-                matches!(gpu.vendor.as_str(), "nvidia" | "intel" | "amd" | "unknown"),
+                matches!(gpu.vendor.as_str(), "nvidia" | "intel" | "amd" | "generic" | "unknown"),
                 "unexpected GPU vendor {}",
                 gpu.vendor
             );

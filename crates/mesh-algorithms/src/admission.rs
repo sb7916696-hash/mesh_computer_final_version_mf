@@ -911,13 +911,13 @@ mod tests {
         let caps = node(&["native"]);
         let t = task(WorkloadType::Native, TaskRequirements::default());
         let busy = AdmissionContext {
-            active_tasks: 1,
+            active_tasks: 4,
             local_estimate_ms: None,
             remote_estimate_ms: None,
         };
         let d = engine().decide(&t, &caps, &busy);
         assert_eq!(d.constraint.as_deref(), Some("busy"));
-        assert!(d.reason.contains("1 task(s)"), "{}", d.reason);
+        assert!(d.reason.contains("4 task(s)"), "{}", d.reason);
     }
 
     #[test]
@@ -1036,9 +1036,9 @@ mod tests {
         assert!(!donation_check(&disabled, &caps, 0, &req).accept);
 
         let req = TaskRequirements::default();
-        let busy = donation_check(&DonationPolicy::default(), &caps, 1, &req);
+        let busy = donation_check(&DonationPolicy::default(), &caps, 4, &req);
         assert!(!busy.accept);
-        assert!(busy.reason.contains("limit is 1"), "{}", busy.reason);
+        assert!(busy.reason.contains("limit is 4"), "{}", busy.reason);
 
         let mut laptop = node(&["native"]);
         laptop.power = Some(PowerState {

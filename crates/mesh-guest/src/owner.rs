@@ -284,7 +284,11 @@ impl Owner {
     }
 
     /// Open this laptop's files to one job. Output arrives on the receiver.
-    pub fn admit(&self, command: Command, addresses: &[String]) -> (Lease, mpsc::Receiver<Output>) {
+    pub fn admit(&self, mut command: Command, addresses: &[String]) -> (Lease, mpsc::Receiver<Output>) {
+        let texts = [&mut command.exe, &mut command.cwd].into_iter().chain(&mut command.args);
+        for text in texts.chain(command.env.iter_mut().map(|(_, value)| value)) {
+            *text = long_names(text);
+        }
         let mut folders = vec![PathBuf::from(&command.cwd)];
         for arg in &command.args {
             let value = arg.split_once('=').map_or(arg.as_str(), |(_, v)| v).trim_matches('"');
@@ -887,6 +891,34 @@ async fn view_alive(
     owner.viewed(from, &id).map(drop)
 }
 
+/// `text` with short folder names such as `RUNNER~1` in its paths written out.
+/// Windows makes them up for each disk, so the other laptop does not know them.
+pub(crate) fn long_names(text: &str) -> String {
+    use windows::core::PCWSTR;
+    let mut result = text.to_string();
+    let mut from = 0;
+    while let Some(mark) = result[from..].find('~').map(|at| from + at) {
+        from = mark + 1;
+        let end = result[mark..].find(['\\', '/', '"', '\'', ' ', ';', ',', '&', '|', '<', '>']).map_or(result.len(), |at| mark + at);
+        let Some(start) = result[..mark].rfind(r":\").max(result[..mark].rfind(":/")).and_then(|at| at.checked_sub(1)) else { continue };
+        if !result.is_char_boundary(start) {
+            continue;
+        }
+        let short: Vec<u16> = result[start..end].encode_utf16().chain(Some(0)).collect();
+        let mut long = [0u16; 1024];
+        // SAFETY: the name is terminated and the buffer carries its length.
+        let length = unsafe { windows::Win32::Storage::FileSystem::GetLongPathNameW(PCWSTR(short.as_ptr()), Some(&mut long)) } as usize;
+        let Some(long) = long.get(..length).filter(|l| !l.is_empty()).map(String::from_utf16_lossy) else { continue };
+        // Inside a longer command line a new space would cut the path in two.
+        let alone = start == 0 || result[..start].ends_with(['=', ';', '"']);
+        if alone || long.matches(' ').count() == result[start..end].matches(' ').count() {
+            result.replace_range(start..end, &long);
+            from = start + long.len();
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,6 +993,25 @@ mod tests {
         assert_eq!(real_path(r"C\Users\me"), Some(PathBuf::from(r"C:\Users\me")));
         for bad in ["", r"..\x", r"C\..\Windows", r"CD\x", r"C\a:b", r"\\server\x", "C/x"] {
             assert_eq!(real_path(bad), None, "{bad}");
+        }
+    }
+
+    /// Longer user names have one, and Windows uses it for the TEMP folder.
+    #[test]
+    fn short_folder_names_are_written_out() {
+        if !Path::new(r"C:\PROGRA~1").exists() {
+            return;
+        }
+        for (short, long) in [
+            (r"C:\PROGRA~1", r"C:\Program Files"),
+            (r"--out=C:\progra~1\new\a.txt", r"--out=C:\Program Files\new\a.txt"),
+            (r"C:\PROGRA~1\a;D:\b;C:\PROGRA~1\c", r"C:\Program Files\a;D:\b;C:\Program Files\c"),
+            (r#"type "C:\PROGRA~1\a""#, r#"type "C:\Program Files\a""#),
+            (r"type C:\PROGRA~1\a", r"type C:\PROGRA~1\a"),
+            (r"C:\no such folder\X~1", r"C:\no such folder\X~1"),
+            ("~/notes ~1 é:~", "~/notes ~1 é:~"),
+        ] {
+            assert_eq!(long_names(short), long);
         }
     }
 }

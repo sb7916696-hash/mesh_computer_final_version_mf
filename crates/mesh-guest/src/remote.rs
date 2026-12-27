@@ -625,10 +625,14 @@ pub mod tests {
         assert_eq!(wrong, [r"C\web\SRC\a.ts", r"C\web\src\APP.TSX"]);
     }
 
+    fn temp() -> PathBuf {
+        crate::owner::long_names(&std::env::temp_dir().to_string_lossy()).into()
+    }
+
     /// A program told that a file is missing gives up; it must wait instead.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_is_found_though_wifi_drops() {
-        let work = std::env::temp_dir().join(format!("mesh-drop-{}", std::process::id()));
+        let work = temp().join(format!("mesh-drop-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("work.tcl"), "word").unwrap();
         let owner = crate::owner::Owner::start("test-drop").await.unwrap();
@@ -646,7 +650,7 @@ pub mod tests {
     /// A library of many small files must not cost a trip for each.
     #[tokio::test(flavor = "multi_thread")]
     async fn small_files_come_together_and_stay_correct() {
-        let work = std::env::temp_dir().join(format!("mesh-near-{}", std::process::id())).join("site-packages");
+        let work = temp().join(format!("mesh-near-{}", std::process::id())).join("site-packages");
         for n in 0..5 {
             std::fs::create_dir_all(work.join(format!("p{n}"))).unwrap();
             for m in 0..50 {
