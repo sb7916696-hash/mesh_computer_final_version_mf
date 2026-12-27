@@ -3,7 +3,7 @@
 ; Supported OS: Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 (x64)
 
 #define MyAppName "Mesh-Compute"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Mesh-Compute Project"
 #define MyAppURL "https://github.com/mesh-compute/mesh-compute"
 #define MyAppExeName "mesh-desktop.exe"
@@ -100,11 +100,6 @@ Source: "{#SourceDir}\installer\redist\sunshine\*"; DestDir: "{app}\sunshine"; F
 ; and the layer-split path; the daemon finds it in `{app}\llama.cpp`.
 Source: "{#SourceDir}\installer\redist\llama.cpp\*"; DestDir: "{app}\llama.cpp"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; Mobile app for phones and tablets: one all-in-one Mesh-Compute APK with
-; built-in cloud gaming player and touch controls (no separate Moonlight app
-; required). Copy to the phone and install.
-Source: "{#SourceDir}\installer\redist\android\*"; DestDir: "{app}\mobile"; Flags: ignoreversion
-
 ; Moonlight player installer for Windows; run from [Run] unless deselected in
 ; the Players task above.
 Source: "{#SourceDir}\installer\redist\windows\MoonlightSetup-6.2.0.exe"; DestDir: "{app}\redist"; DestName: "MoonlightSetup.exe"; Flags: ignoreversion
@@ -118,12 +113,18 @@ Source: "{#SourceDir}\python\mesh.py"; DestDir: "{app}\python"; Flags: ignorever
 ; Workloads and Test Suite
 Source: "{#SourceDir}\workloads\*"; DestDir: "{app}\workloads"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; The phone app came along up to 1.0.0; it is released by itself once tested.
+Type: files; Name: "{app}\mobile\MeshCompute-v1.0.0.apk"
+Type: files; Name: "{app}\mobile\README.txt"
+Type: dirifempty; Name: "{app}\mobile"
+Type: files; Name: "{group}\Mesh-Compute Mobile App (APK).lnk"
+
 [Icons]
 ; Start Menu Shortcuts
 Name: "{group}\{#MyAppName}"; Filename: "{app}\mesh-desktop.exe"; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Distributed Cluster Control Plane"
 Name: "{group}\Mesh-Compute Server (No GUI)"; Filename: "{app}\start-mesh-server.cmd"; IconFilename: "{app}\icon.ico"; Comment: "Run Mesh-Compute coordinator, LLM server, and game stream server in console log mode without GUI"
 Name: "{group}\Mesh-Compute CLI"; Filename: "cmd.exe"; Parameters: "/K ""{app}\mesh.exe --help"""; IconFilename: "{app}\icon.ico"; Comment: "Mesh-Compute Command Line Interface"
-Name: "{group}\Mesh-Compute Mobile App (APK)"; Filename: "{app}\mobile"; Comment: "Folder with the all-in-one Mesh-Compute Android APK for phones and tablets"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 ; Desktop Shortcut (Direct native GUI launch - No console windows, no tabs)

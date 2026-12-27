@@ -112,6 +112,8 @@ pub struct Remote {
     root: PathBuf,
     links: RwLock<Vec<Link>>,
     listings: Mutex<HashMap<String, (Instant, Listing)>>,
+    /// Folders being asked about, so that each is asked about once at a time.
+    asking: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Small files whose text had to be adjusted for this computer.
     adjusted: Mutex<HashMap<String, Vec<u8>>>,
     /// Small files that came along with one that was asked for.
@@ -172,6 +174,7 @@ impl Remote {
             root,
             links: RwLock::default(),
             listings: Mutex::default(),
+            asking: Mutex::default(),
             adjusted: Mutex::default(),
             near: Mutex::default(),
             read_from: Mutex::default(),
@@ -313,12 +316,15 @@ impl Remote {
         near.remove(&key).filter(|(modified, data)| same(*modified, data)).map(|(_, data)| data)
     }
 
+    fn known(&self, key: &str) -> Option<Listing> {
+        let listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        listings.get(key).filter(|(at, _)| at.elapsed() < life(key)).map(|(_, found)| Arc::clone(found))
+    }
+
     fn listing(&self, dir: &str) -> io::Result<Listing> {
         let key = dir.to_lowercase();
-        if let Some((at, found)) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            if at.elapsed() < life(&key) {
-                return Ok(Arc::clone(found));
-            }
+        if let Some(found) = self.known(&key) {
+            return Ok(found);
         }
         // A folder that is not in its parent need not be asked about.
         if !dir.is_empty() {
@@ -327,6 +333,12 @@ impl Remote {
             if !known.iter().any(|e| e.is_dir && e.name.eq_ignore_ascii_case(name)) {
                 return Err(io::Error::from_raw_os_error(3));
             }
+        }
+        // Programs open many files at once; the first question answers them all.
+        let turn = Arc::clone(self.asking.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default());
+        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = self.known(&key) {
+            return Ok(found);
         }
         let link = self.link()?;
         if life(&key) == INSTALLED_LIFE && !self.plain.load(Ordering::Relaxed) {
@@ -645,6 +657,36 @@ pub mod tests {
         let size = tokio::task::spawn_blocking(move || remote.stat(&path).map(|e| e.size)).await.unwrap();
         assert_eq!(size.unwrap(), 4);
         std::fs::remove_dir_all(&work).ok();
+    }
+
+    /// Listing a full folder takes a while; many questions must not each start it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_at_the_same_time_are_asked_once() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let list = move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let entry = |name: &str, is_dir| Entry { name: name.into(), is_dir, size: 1, modified: 1 };
+            axum::Json(vec![entry("a", true), entry("b.txt", false)])
+        };
+        let app = axum::Router::new().route("/guest/list", axum::routing::get(list));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let remote = Arc::new(Remote::new(temp().join("mesh-once-none"), str::to_string));
+        remote.attach(Link::new(Link::client().unwrap(), base, String::new()));
+        let all: Vec<_> = (0..16)
+            .map(|_| {
+                let remote = remote.clone();
+                tokio::task::spawn_blocking(move || remote.stat(r"a\a\b.txt").map(|e| e.size))
+            })
+            .collect();
+        for one in all {
+            assert_eq!(one.await.unwrap().unwrap(), 1);
+        }
+        // The drives, `a` and `a\a`.
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
 
     /// A library of many small files must not cost a trip for each.

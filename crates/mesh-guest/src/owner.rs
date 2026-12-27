@@ -180,7 +180,9 @@ impl Job {
     /// Whether the runner may know about `path` at all.
     fn may_read(&self, path: &Path) -> bool {
         let full = lower(path);
-        if mesh_exec::pv_lite::is_windows_system_path(path)
+        // What is kept here for other laptops' jobs is theirs, not ours to show.
+        if crate::in_store(path)
+            || mesh_exec::pv_lite::is_windows_system_path(path)
             || mesh_exec::pv_lite::check_sensitive_path(path, &[]).is_some()
         {
             return false;
@@ -393,16 +395,26 @@ async fn command(State(owner): State<Owner>, headers: HeaderMap) -> Reply<Json<C
 /// `quick` trusts the folder's own record of its files instead of opening each
 /// one. That record lags behind for files being written.
 fn contents(job: &Job, dir: &Path, quick: bool) -> std::io::Result<Vec<Entry>> {
-    Ok(std::fs::read_dir(dir)?
-        .flatten()
-        .filter(|e| job.may_read(&e.path()))
-        // Follow links, so a linked folder looks like a folder.
-        .filter_map(|e| {
-            let own = e.metadata().ok().filter(|m| quick && !m.is_symlink());
-            let meta = own.or_else(|| std::fs::metadata(e.path()).ok())?;
-            Some(entry(e.file_name().to_string_lossy().into_owned(), &meta))
-        })
-        .collect())
+    let look = |all: &[std::fs::DirEntry]| -> Vec<Entry> {
+        all.iter()
+            .filter(|e| job.may_read(&e.path()))
+            // Follow links, so a linked folder looks like a folder.
+            .filter_map(|e| {
+                let own = e.metadata().ok().filter(|m| quick && !m.is_symlink());
+                let meta = own.or_else(|| std::fs::metadata(e.path()).ok())?;
+                Some(entry(e.file_name().to_string_lossy().into_owned(), &meta))
+            })
+            .collect()
+    };
+    let all: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    // TEMP can hold thousands, and opening them one after another takes seconds.
+    let part = all.len().div_ceil(8).max(100);
+    Ok(std::thread::scope(|s| {
+        let parts: Vec<_> = all.chunks(part).skip(1).map(|part| s.spawn(move || look(part))).collect();
+        let mut found = all.chunks(part).next().map(look).unwrap_or_default();
+        found.extend(parts.into_iter().flat_map(|p| p.join().unwrap_or_default()));
+        found
+    }))
 }
 
 /// A folder and the folders in it, by path. Libraries are looked through
@@ -933,6 +945,7 @@ mod tests {
         for hidden in [
             r"C:\Windows\System32\kernel32.dll",
             r"C:\Users\me\.ssh\id_rsa",
+            r"C:\ProgramData\MeshGuest\other1\C\work\a.txt",
             r"C:\Users\me\Documents\bank.xlsx",
             r"C:\Users\me\Pictures\a.jpg",
             r"C:\Users\me\OneDrive - College\marks.xlsx",
@@ -1013,5 +1026,23 @@ mod tests {
         ] {
             assert_eq!(long_names(short), long);
         }
+    }
+
+    /// Looked at by several threads, but nothing lost and nothing twice.
+    #[test]
+    fn a_very_full_folder_is_listed_whole() {
+        let work = std::env::temp_dir().join(format!("mesh-full-{}", std::process::id()));
+        std::fs::create_dir_all(work.join("folder")).unwrap();
+        for n in 0..1000 {
+            std::fs::write(work.join(format!("{n}.txt")), "x".repeat(n % 7)).unwrap();
+        }
+        std::fs::write(work.join("secret.pem"), "x").unwrap();
+        let job = Job::new(Command::default(), 1, vec![work.clone()], mpsc::channel(1).0);
+        let found = contents(&job, &work, false).unwrap();
+        let by_name: HashMap<_, _> = found.iter().map(|e| (e.name.clone(), e)).collect();
+        assert_eq!((found.len(), by_name.len()), (1001, 1001));
+        assert!(by_name["folder"].is_dir);
+        assert!((0..1000).all(|n| by_name[&format!("{n}.txt")].size == n % 7));
+        std::fs::remove_dir_all(&work).ok();
     }
 }
